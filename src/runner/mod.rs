@@ -263,6 +263,18 @@ pub enum MessageType {
     ClearBlocksResponse(bool),
 
     UsableMemoryLeft(EngineConfig),
+    /// The runner→master report of the final (post-MMU-clamp) `num_blocks`, so the
+    /// master's `BlockManager` (the scheduler) uses the same block count the runner
+    /// actually allocated (avoiding the block-table out-of-bounds error from a
+    /// master/runner divergence). The `live_free` and the `total_vram` are the
+    /// runner's physical memory view (the cuMemGetInfo, the rank's own), reported so
+    /// the master's memory map can reconcile the per-rank live free (rank 0 is
+    /// probed directly, the other ranks arrive here).
+    NumBlocksReport {
+        num_blocks: usize,
+        live_free: u64,
+        total_vram: u64,
+    },
     /// shutdown subprocesses
     Shutdown,
 }
@@ -276,7 +288,7 @@ pub fn send_local(
     let serialized = if use_json {
         serde_json::to_vec(message).expect("JSON serialization failed")
     } else {
-        bincode::serialize(message).expect("Bincode serialization failed")
+        rmp_serde::to_vec(message).expect("MsgPack serialization failed")
     };
 
     for stream in streams.iter_mut() {
@@ -313,10 +325,10 @@ pub fn receive_local(stream: &mut LocalStream, use_json: bool) -> std::io::Resul
             )
         })?
     } else {
-        bincode::deserialize(&serialized).map_err(|err| {
+        rmp_serde::from_slice(&serialized).map_err(|err| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("Bincode deserialization failed: {err}"),
+                format!("MsgPack deserialization failed: {err}"),
             )
         })?
     };
@@ -452,7 +464,7 @@ macro_rules! def_broadcast_message_to_runners {
                         .collect();
 
                     let mut values = local_results?;
-                    let serialized = bincode::serialize(&request).expect("Bincode serialization failed");
+                    let serialized = rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
 
                     for tcp_stream in remote_streams.iter_mut() {
                         crate::utils::multi_node::send_tcp(tcp_stream, &serialized)?;
@@ -460,8 +472,8 @@ macro_rules! def_broadcast_message_to_runners {
 
                     for tcp_stream in remote_streams.iter_mut() {
                         let data = crate::utils::multi_node::recv_tcp(tcp_stream)?;
-                        let response: MessageType = bincode::deserialize(&data)
-                            .expect("Bincode deserialization failed");
+                        let response: MessageType = rmp_serde::from_slice(&data)
+                            .expect("MsgPack deserialization failed");
                         match response {
                             $resp_variant(value) => values.push(value),
                             MessageType::Error(err) => {
@@ -728,6 +740,21 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
             send_local(
                 &mut vec![stream.try_clone()?],
                 &MessageType::InitAck(true),
+                false,
+            )?;
+            // Report the runner's final (post-MMU-clamp) num_blocks + the physical memory
+            // view (the live free, the total VRAM) to the master, so the master's
+            // BlockManager uses the same block count the runner allocated (the no
+            // the block-table out-of-bounds) + the master's memory map reconciles the
+            // per-rank live free.
+            let (num_blocks, live_free, total_vram) = runner.memory_report();
+            send_local(
+                &mut vec![stream.try_clone()?],
+                &MessageType::NumBlocksReport {
+                    num_blocks,
+                    live_free,
+                    total_vram,
+                },
                 false,
             )?;
             runner
