@@ -2,6 +2,7 @@ use crate::core::engine::LLMEngine;
 use crate::core::engine::StreamItem;
 use crate::core::engine::GLOBAL_RT;
 use crate::core::GenerationOutput;
+use crate::core::qos::QosConfig;
 use crate::server::run_server;
 use crate::transfer::{PdConfig, PdMethod, PdRole};
 use crate::utils::chat_template::Message;
@@ -308,9 +309,9 @@ impl EngineConfig {
         pd_server_prefix_cache_ratio=None, pd_client_prefix_cache_ratio=None, yarn_scaling_factor=None,
         disable_reasoning=false, disable_cuda_graph=false, prefill_chunk_size=Some(8192),
         num_nodes=1, node_rank=0, master_addr=None, master_port=29500,
-        enable_tool_grammar=false, num_speculative_tokens=None,
-        draft_model=None,))]
-    pub fn new(
+enable_tool_grammar=false, num_speculative_tokens=None,
+         draft_model=None, lora=None,))]
+    pub fn from_args(
         model_id: Option<String>,
         weight_path: Option<String>,
         weight_file: Option<String>,
@@ -413,7 +414,9 @@ impl EngineConfig {
             master_port,
             num_speculative_tokens,
             draft_model,
+            lora: lora.unwrap_or_default(),
             enable_tool_grammar,
+            qos: QosConfig::default(),
         }
     }
 }
