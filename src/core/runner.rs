@@ -5,6 +5,18 @@ use crate::models::layers::distributed::Comm;
 use crate::models::layers::linear::set_linear_is_prefill;
 use crate::models::layers::VarBuilderX;
 use crate::models::qwen3_5_mtp::Qwen3_5MtpHead;
+use crate::core::lora::{
+    activate_tenant, active_tenant, deactivate_tenant, ensure_tenant_loaded,
+    global_adapter_count, global_adapter_modules, init_global_site_registry, init_lora_registry,
+    lora_execution, set_active_tenant, set_global_registry, set_lora_execution, LoraExecution,
+    LoraRegistry, DEFAULT_LORA_MAX_BYTES,
+};
+use crate::core::mem_budget::{apply_kv_cache_cap, GpuReserve, PoolBudget};
+use crate::models::layers::moe_offload::budget::grow_to_budget;
+use crate::speculative::{DFlashDrafter, uses_dflash, uses_builtin_mtp};
+use crate::speculative::metadata::SpecSeqInfo;
+use crate::speculative::dflash::init_dflash_drafter;
+use crate::speculative::spec_stats::spec_stats_update_ff;
 use crate::server::EmbeddingStrategy;
 use crate::transfer::Transfer;
 #[cfg(all(feature = "cuda", feature = "graph"))]
@@ -13,6 +25,22 @@ use crate::utils::graph::{
 };
 use crate::utils::guidance::ParserFactory;
 use crate::utils::guided_decoding::{GuidedDecoding, GuidedDecodingRequest};
+use crate::utils::loop_detect::KickStore;
+use crate::utils::KvCacheBackend;
+use attention_rs::{
+    reset_paged_attention_layer_counter, get_turboquant_mode, TurboquantMode,
+    with_turboquant_layer,
+};
+#[cfg(feature = "flashinfer")]
+use attention_rs::has_flashinfer_fp8_e4m3;
+#[cfg(all(feature = "flashattn", not(feature = "flashinfer")))]
+use attention_rs::cuda_utils::sm_version;
+#[cfg(feature = "flashinfer")]
+use attention_rs::flashinfer::{decode_plan, prefill_plan};
+#[cfg(feature = "flashinfer")]
+use attention_rs::mla::{mla_decode_plan, mla_prefill_plan};
+use crate::utils::env::{debug_llg, max_reasoning_tokens, moe_offload_auto, qos_enabled, spec_mask_offload, spec_parallel_draft, vob_sampling};
+use crate::utils::kvcache_allocator::KVCacheAllocation;
 use crate::utils::image::compute_image_slice;
 use crate::utils::logits_processor::{LogitsProcessor, Sampling};
 use crate::utils::progress::ProgressLike;
@@ -42,6 +70,7 @@ use crate::{
 };
 use attention_rs::cache;
 #[cfg(feature = "flashinfer")]
+use crate::utils::kvcache_allocator::uses_flashinfer_workspace;
 use attention_rs::FlashInferMetadata;
 use attention_rs::InputMetadata;
 use candle_core::{DType, Device, Result, Tensor, D};
@@ -49,7 +78,7 @@ use interprocess::local_socket::Stream as LocalStream;
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Cached sampling parameters computed once during prefill, reused during decode
 #[derive(Clone, Debug)]
@@ -84,10 +113,50 @@ fn guided_decoding_requests<'a>(
             GuidedDecodingRequest {
                 seq_id: *seq_id,
                 grammar: sampling_params.grammar.as_ref(),
+                reasoning_start_ids: &sampling_params.guidance_reasoning_start_ids,
                 reasoning_end_ids: &sampling_params.guidance_reasoning_end_ids,
+                tool_call_start_ids: &sampling_params.guidance_tool_call_start_ids,
+                tool_call_end_ids: &sampling_params.guidance_tool_call_end_ids,
+                newline_tokens: &sampling_params.guidance_newline_tokens,
+                reasoning_budget: sampling_params.reasoning_budget,
             }
         })
         .collect()
+}
+
+/// The reasoning-budget promotion bias (the pure ramp function, the testable
+/// core of the `apply_reasoning_bias`). Given the reasoning token `count` + the
+/// `budget`, returns the logit addend for the end-of-reasoning token:
+/// - 0.0 when `count > budget / 4` (the budget is far, no steering)
+/// - a quadratic ramp from 0 to 10.0 as `count` goes from `budget - budget/4`
+///   to `budget` (the smooth transition)
+/// - 10.0 when `count >= budget` (the budget exhausted, force the end token)
+/// The `10.0` is a strong but not infinite push (the model can still override
+/// with a sufficiently high logit for a non-end token); the `budget / 4`
+/// threshold means the ramp starts at the last quarter of the budget.
+fn reasoning_bias_value(count: usize, budget: usize) -> f32 {
+    if budget == 0 {
+        return 0.0; // no budget (no steering)
+    }
+    let remaining = budget.saturating_sub(count);
+    let threshold = budget / 4; // the ramp starts at the last quarter of the budget
+    if remaining == 0 {
+        10.0 // the budget exhausted, force the end token
+    } else if remaining <= threshold {
+        // The quadratic ramp: 0 at `remaining == threshold`, 10.0 at `remaining == 1`.
+        let t = (threshold - remaining) as f32 / (threshold - 1).max(1) as f32;
+        10.0 * t * t
+    } else {
+        0.0 // the budget is far, no steering
+    }
+}
+
+/// Whether the reasoning budget is exhausted (the count has reached or passed the
+/// budget). When true, the end-of-reasoning token is HARD-FORCED (all other
+/// tokens are masked out), not just biased. This is the guarantee that the
+/// reasoning region terminates at the budget regardless of the model's logits.
+pub(crate) fn reasoning_budget_exhausted(count: usize, budget: usize) -> bool {
+    budget > 0 && count >= budget
 }
 
 pub enum Model {
@@ -120,7 +189,7 @@ impl Model {
         positions: &Tensor,
         kv_caches: Option<&Vec<(Tensor, Tensor)>>,
         input_metadata: &InputMetadata,
-        embeded_inputs: bool,
+        embedded_inputs: bool,
         target_layer_ids: &[usize],
     ) -> Result<(Tensor, Vec<Tensor>)> {
         match self {
@@ -129,7 +198,7 @@ impl Model {
                 positions,
                 kv_caches,
                 input_metadata,
-                embeded_inputs,
+                embedded_inputs,
                 target_layer_ids,
             ),
             Model::Qwen3_5MoE(m) => m.forward_collecting_layers(
@@ -137,7 +206,7 @@ impl Model {
                 positions,
                 kv_caches,
                 input_metadata,
-                embeded_inputs,
+                embedded_inputs,
                 target_layer_ids,
             ),
             Model::Qwen4(m) => m.forward_collecting_layers(
@@ -145,7 +214,7 @@ impl Model {
                 positions,
                 kv_caches,
                 input_metadata,
-                embeded_inputs,
+                embedded_inputs,
                 target_layer_ids,
             ),
             Model::Qwen3VL(m) => m.forward_collecting_layers(
@@ -153,7 +222,7 @@ impl Model {
                 positions,
                 kv_caches,
                 input_metadata,
-                embeded_inputs,
+                embedded_inputs,
                 target_layer_ids,
             ),
             _ => candle_core::bail!(
@@ -187,6 +256,15 @@ pub struct ModelRunner {
     cpu_tq_cache: Option<Vec<CpuTqLayerCache>>,
     pub(crate) device: Device,
     config: EngineConfig,
+    /// The KV cache allocator (the model-aware workspace + graph budget, the
+    /// per_block_bytes geometry). Stored so the runtime KV pool grow (the
+    /// `grow_kv_pool`) can re-plan the allocation without rebuilding the
+    /// allocator from the econfig.
+    kv_allocator: KVCacheAllocator,
+    /// The model compute dtype (the F16/BF16/F32, the no the KV cache dtype). Stored
+    /// so the runtime KV pool grow (the `grow_kv_pool`) can re-init the cache with
+    /// the correct dtype (the no the `init_kv_cache` needs it).
+    dtype: DType,
     #[cfg(all(feature = "cuda", feature = "graph"))]
     pub decode_capturer: GraphCapturer<CudaGraphWrapper<CudaGraphFn>>,
     #[cfg(all(feature = "cuda", feature = "graph"))]
@@ -206,11 +284,43 @@ pub struct ModelRunner {
     /// Number of speculative tokens to draft per step
     pub(crate) mtp_num_speculative: usize,
     /// Optional external DFlash2 drafter.
-    pub(crate) dflash_drafter: Option<crate::speculative::DFlashDrafter>,
+    pub(crate) dflash_drafter: Option<DFlashDrafter>,
+    /// The per-instance LoRA registry (the multi-tenant adapter set, the Punica
+    /// shared-base + per-tenant delta). Empty when no adapter is configured.
+    /// The `Mutex` allows the on-demand load (the `ensure_tenant_loaded`, the
+    /// write path) to mutate the registry; the read path (the `apply_lora_delta`)
+    /// locks it briefly.
+pub(crate) lora_registry: Arc<Mutex<LoraRegistry>>,
+    /// The per-tenant decode graph capturers (the LoRA + the CUDA graph). Each
+    /// loaded LoRA tenant gets its own captured decode graph (the base model +
+    /// that tenant's delta baked in at capture time), so a graph-replayed decode
+    /// for that tenant is fast + correct. The base model (no tenant) uses the
+    /// `decode_capturer`. The empty when no LoRA tenant is loaded (the prior
+    /// single-graph behavior).
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    pub tenant_decode_capturers: Mutex<HashMap<String, GraphCapturer<CudaGraphWrapper<CudaGraphFn>>>>,
+    /// The max number of sequences for the graph capture (the `graph_capture_max_num_seqs`
+    /// from the constructor). Stored so the per-tenant graph capture (the
+    /// `warmup_capture`) can build per-tenant `GraphCapturer`s with the same batch
+    /// sizing as the base capturer.
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    graph_capture_max_num_seqs: usize,
+    /// The model's hidden size (the `Config.hidden_size`), stored for the per-tenant
+    /// graph capture (the `GraphCapturer::new` needs it). The `EngineConfig` does not
+    /// carry the hidden size, so it is stored separately from the model config.
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    graph_hidden_size: usize,
+    /// The per-seq anti-loop kicks (the sampling constraint, bridged from the engine).
+    kick_store: parking_lot::RwLock<KickStore>,
 }
 
 impl ModelRunner {
     // Mamba slots track concurrent sequence states (not KV token blocks).
+
+    /// The guidance state (the grammar mask + the draft-position projection).
+    pub(crate) fn guided_decoding(&self) -> &GuidedDecoding {
+        &self.guided_decoding
+    }
 
     pub(crate) fn is_mla_model(&self) -> bool {
         // Classical MLA only (FlashInfer MLA plans). DeepSeek V4 is a separate
@@ -222,13 +332,13 @@ impl ModelRunner {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn kv_backend(&self) -> crate::utils::KvCacheBackend {
+    pub(crate) fn kv_backend(&self) -> KvCacheBackend {
         match self.model_type {
-            ModelType::DeepSeekV4 => crate::utils::KvCacheBackend::DeepSeekV4,
+            ModelType::DeepSeekV4 => KvCacheBackend::DeepSeekV4,
             ModelType::GLM4MoeLite | ModelType::DeepSeek | ModelType::GLM5 => {
-                crate::utils::KvCacheBackend::Mla
+                KvCacheBackend::Mla
             }
-            _ => crate::utils::KvCacheBackend::Flash,
+            _ => KvCacheBackend::Flash,
         }
     }
 
@@ -244,8 +354,148 @@ impl ModelRunner {
         self.config.block_size
     }
 
+    /// The runner's final (post-MMU-clamp) KV block count. The worker reports this
+    /// to the master (the `NumBlocksReport`) so the master's `BlockManager` uses the
+    /// same block count the runner actually allocated (avoiding the block-table
+    /// out-of-bounds error from a master/runner `num_blocks` divergence).
+    pub fn num_blocks(&self) -> usize {
+        self.config.num_blocks
+    }
+
+    /// The runner's physical memory report (the `num_blocks`, the live free VRAM, the
+    /// total VRAM). The live free + the total come from the device's cuMemGetInfo (the
+    /// rank's own driver view, the no the master's probe). The master uses this to
+    /// reconcile the per-rank memory map (the rank 0 is probed directly, the other
+    /// ranks arrive here via the NumBlocksReport). The (0, 0) on the non-CUDA build
+    /// (the no driver, the computed-free fallback on the master side).
+    pub fn memory_report(&self) -> (usize, u64, u64) {
+        #[cfg(feature = "cuda")]
+        {
+            use candle_core::cuda_backend::cudarc::driver::sys;
+            let dev = self.device.as_cuda_device().ok();
+            if dev.is_some() {
+                let mut free: usize = 0;
+                let mut total: usize = 0;
+                unsafe {
+                    sys::lib()
+                        .cuMemGetInfo_v2(&mut free as *mut usize, &mut total as *mut usize)
+                        .result()
+                        .ok();
+                }
+                return (self.config.num_blocks, free as u64, total as u64);
+            }
+            (self.config.num_blocks, 0, 0)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            (self.config.num_blocks, 0, 0)
+        }
+    }
+
+    /// Grow the KV pool by `delta_blocks` (the runtime elastic grow, the map's
+    /// `grow_all` actuator). The new pool is a superset of the old (the block
+    /// indices 0..old_num_blocks are unchanged, the live blocks keep their
+    /// indices, not a data migration). The grow is only safe when the pool is
+    /// drained (the no live blocks, the boot-time or the post-full-eviction); with
+    /// live blocks the re-init would drop their KV data (the corruption). The
+    /// caller (the relief ladder) drains the pool (the evict + the demote) before
+    /// the grow.
+    ///
+    /// The FlashInfer plan is not re-built here: the `FlashInferKvParams` (the
+    /// head count, the page size) is unchanged by a pool grow (the model is
+    /// fixed), and the FlashInfer plan (the `num_pages`) is rebuilt lazily on the
+    /// next decode (the `decode_plan_info.is_none()` check). The NIXL re-
+    /// registration is the pd-branch concern (the no the lora grow).
+    ///
+    /// Returns the new block count (the `Ok(0)` when the grow is refused, the DSV4
+    /// backend, the no idle VRAM). The `Err` when the reallocation fails (the OOM,
+    /// the no a partial grow).
+    pub fn grow_kv_pool(&mut self, delta_blocks: usize) -> Result<usize> {
+        if delta_blocks == 0 {
+            return Ok(0);
+        }
+        // The DSV4 hybrid page pool is engine-owned (the attach_hybrid_page_pool,
+        // the Arc shared with the model layers). It is not re-allocatable here (the
+        // model holds the Arc, not a swap-out). The grow is a no-op for the DSV4
+        // backend (the pool is sized at boot, not runtime elastic).
+        if self.kv_allocator.kv_backend() == crate::utils::KvCacheBackend::DeepSeekV4 {
+            return Ok(0);
+        }
+        let old_num_blocks = self.config.num_blocks;
+        let new_num_blocks = old_num_blocks.saturating_add(delta_blocks);
+        // The new allocation (the larger num_gpu_blocks, not the CPU swap change, the
+        // host pool is not a device grow target).
+        let mut new_econfig = self.config.clone();
+        new_econfig.num_blocks = new_num_blocks;
+        let allocation = crate::utils::kvcache_allocator::KVCacheAllocation {
+            num_gpu_blocks: new_num_blocks,
+            #[cfg(feature = "cuda")]
+            num_cpu_blocks: (new_econfig.num_blocks as f32 * new_econfig.cpu_mem_fold.unwrap_or(0.5))
+                as usize,
+            #[cfg(not(feature = "cuda"))]
+            num_cpu_blocks: 1,
+            max_num_seqs: new_econfig.max_num_seqs,
+            max_model_len: new_econfig.max_model_len.unwrap_or(32768),
+            kvcache_memory_bytes: new_econfig.kvcache_memory_bytes,
+            max_num_batched_tokens: new_econfig.max_num_batched_tokens,
+            max_kv_cache_tokens: new_econfig.max_kv_cache_tokens,
+        };
+        // The re-init the GPU pool (the new, larger tensors). The old pool is dropped
+        // (the live blocks' data is in the old tensors, not a copy). The grow is only
+        // safe when the pool is drained (the caller's job, the no a silent data loss).
+        let (new_gpu, new_cpu) = self
+            .kv_allocator
+            .init_kv_cache(&allocation, self.dtype, &self.device, self.config.pd_config.as_ref())
+            .map_err(|e| {
+                crate::log_error!("KV pool grow failed: {e}");
+                e
+            })?;
+        // The swap the pools (the old is dropped, the new is live). The DSV4 re-attach
+        // (the engine-owned Arc, not the re-init).
+        let mut gpu_kv_cache = new_gpu;
+        if let Model::DeepSeekV4(v4) = &self.model {
+            if let GpuKvCache::DeepSeekV4(pool_arc) = &gpu_kv_cache {
+                v4.attach_hybrid_page_pool(pool_arc.clone());
+            }
+            gpu_kv_cache = GpuKvCache::DeepSeekV4(v4.hybrid_pool_arc());
+        }
+        *self.gpu_kv_cache.lock().unwrap_or_else(|e| e.into_inner()) = gpu_kv_cache;
+        *self.cpu_kv_cache.lock().unwrap_or_else(|e| e.into_inner()) = new_cpu;
+        // The update the config (the master/runner agreement, the no the block-table
+        // out-of-bounds divergence).
+        self.config.num_blocks = new_num_blocks;
+        crate::log_info!(
+            "KV pool grown: {} -> {} blocks (the delta {})",
+            old_num_blocks,
+            new_num_blocks,
+            delta_blocks
+        );
+        Ok(new_num_blocks)
+    }
+
+    /// The cached per-request sampling strategy (the target's post-sampling
+    /// distribution for the lossless rejection-sampling verify). The `None`
+    /// when no per-request override is cached (the model's base sampling).
+    pub(crate) fn cached_sampling(&self) -> Option<CachedSamplingParams> {
+        self.cached_sampling.read().clone()
+    }
+
+    /// Whether this runner is the rank-0 shard (the authoritative NCCL all-reduce
+    /// makes all ranks agree, so rank-0 logs are the single source of truth).
+    pub(crate) fn is_first_rank(&self) -> bool {
+        self.is_first_rank
+    }
+
+    /// The dynamic-K break-even threshold (the `QosConfig.spec_draft_break_even`, the
+    /// runner-side access to the private `config` field, the no the mtp.rs reaching
+    /// into `self.config`). The runner uses this to compute the per-seq next-K (the
+    /// rolling prefix-curve knee).
+    pub(crate) fn spec_break_even(&self) -> f64 {
+        self.config.qos.spec_draft_break_even as f64
+    }
+
     #[cfg(feature = "flashinfer")]
-    pub(crate) fn flashinfer_kv_params(&self) -> Option<crate::utils::FlashInferKvParams> {
+    pub(crate) fn flashinfer_kv_params(&self) -> Option<FlashInferKvParams> {
         self.flashinfer_kv_params
     }
 
@@ -342,10 +592,10 @@ impl ModelRunner {
         llg_factory: Option<Arc<ParserFactory>>,
         stream: Option<LocalStream>,
     ) -> Result<Self> {
-        attention_rs::reset_paged_attention_layer_counter();
+        reset_paged_attention_layer_counter();
         let requested_num_speculative = econfig.num_speculative_tokens.unwrap_or(0);
-        let uses_dflash = crate::speculative::uses_dflash(econfig);
-        let uses_builtin_mtp = crate::speculative::uses_builtin_mtp(econfig) && !uses_dflash;
+        let uses_dflash = uses_dflash(econfig);
+        let uses_builtin_mtp = uses_builtin_mtp(econfig) && !uses_dflash;
         let is_mtp_model_type = Self::is_mtp_model_type(&model_type);
         let has_mtp_config = config.mtp_num_hidden_layers.unwrap_or(0) > 0;
         let has_mtp_weights = Self::has_mtp_weights(vb, config);
@@ -360,12 +610,28 @@ impl ModelRunner {
             config.mtp_enabled = builtin_mtp_enabled;
         }
         // Size GDN MTP snapshot buffers for worst-case packed verify:
-        // max_num_seqs * (speculative_tokens + 1).
+        // spec_parallel_draft * (speculative_tokens + 1). The shared cap
+        // (env::spec_parallel_draft, the 0 = single-seq) is what the MTP + DFlash
+        // dispatch gates batch to (core/engine.rs), so the buffer always holds
+        // the verify batch (the no the GDN narrow OOB).
         if config.mtp_enabled {
             let spec_tokens = requested_num_speculative.max(1);
-            let max_seqs = econfig.max_num_parallel_reqs.max(1);
+            // Size the verify buffer to the admission capacity (the max concurrent
+            // sequences), capped by the draft cap when the env is set. No static
+            // fallback to max_num_seqs.
+            let admission_cap = econfig.max_num_parallel_reqs.max(1);
+            let draft_cap = spec_parallel_draft().unwrap_or(usize::MAX);
+            let max_seqs = admission_cap.min(draft_cap);
             config.mtp_max_verify_tokens = max_seqs.saturating_mul(spec_tokens.saturating_add(1));
         }
+
+        // Initialize the global LoRA site registry (the centralized
+        // site registration) before the model is built. The model constructors
+        // register their LoRA sites into this registry via the
+        // register_lora_site (called from each wrapped linear's
+        // with_lora_module). The registry is a OnceLock (set once, no
+        // re-set), so this is a no-op if already set.
+        init_global_site_registry();
 
         let model = crate::build_model!(
             model_type,
@@ -457,9 +723,13 @@ impl ModelRunner {
             None
         };
 
-        // XINFER_MOE_OFFLOAD=auto: grow expert slots into free VRAM before the KV cache is sized.
-        #[cfg(feature = "cuda")]
-        crate::models::layers::moe_offload::budget::grow_to_free_vram()?;
+// The centralized GPU memory budget (the MMU) carve is performed AFTER the
+        // allocator is created + the `UsableMemoryLeft` update (see below), so it
+        // uses the FINAL econfig (the MoE/LoRA/GDN pool needs) + a single free-VRAM
+        // probe shared with the allocator. The priority order (the CUDA best
+        // practice: the models stay resident, the swappable pools are sized by
+        // importance): graph workspace → MoE-offload experts → LoRA bank → GDN
+        // slots → KV cache (the elastic remainder).
 
         let allocator = if let Some(s) = stream {
             use crate::runner::{receive_local, send_local, MessageType};
@@ -482,18 +752,91 @@ impl ModelRunner {
             econfig.kvcache_dtype = allocator.resolved_kvcache_dtype();
             config.kvcache_dtype = econfig.kvcache_dtype;
             let device_ids = econfig.device_ids.clone().unwrap_or(vec![0]);
-            match allocator.plan(&device_ids, econfig) {
-                Ok(_) => {
-                    crate::log_info!("KVCache allocation successfully planned!");
-                }
-                Err(e) => {
-                    candle_core::bail!("KVCache allocation failed: {}", e);
-                }
-            }
-            allocator
+match allocator.plan(&device_ids, econfig) {
+                 Ok(_) => {
+                     crate::log_info!("KVCache allocation successfully planned!");
+                 }
+                 Err(e) => {
+                     candle_core::bail!("KVCache allocation failed: {}", e);
+                 }
+             }
+             allocator
         };
 
-        let allocation = crate::utils::kvcache_allocator::KVCacheAllocation {
+        // The centralized GPU memory budget (the MMU) carve, performed AFTER the
+        // allocator is created + the `UsableMemoryLeft` update, so it uses the
+        // FINAL econfig (the MoE/LoRA/GDN pool needs) + a single free-VRAM probe
+        // shared with the allocator. The priority order (the CUDA best practice:
+        // the models stay resident, the swappable pools are sized by importance):
+        // measured graph workspace → measured transient workspace → MoE-offload
+        // experts → LoRA bank → GDN slots → KV cache (the elastic remainder).
+        let device_ids = econfig.device_ids.clone().unwrap_or(vec![0]);
+        let total_free = allocator.get_available_memory(&device_ids).unwrap_or(0);
+        // The measured GPU reserve (the single source of truth, shared with the
+        // master via the allocator). The graph slice is the model-aware
+        // `cuda_graph_bytes` (zero for non-graph builds, no VRAM idled); the
+        // workspace is the model-aware `compute_workspace_budget` (scales with
+        // the actual prefill chunk + model width, not a percentage of F).
+        let is_hybrid_mamba_model = match &model {
+            Model::Qwen3_5(_) | Model::Qwen3_5MoE(_) | Model::Qwen4(_) => true,
+            Model::Qwen3VL(m) => m.uses_hybrid_mamba_text_model(),
+            _ => false,
+        };
+        let graph_capture_batch = if is_hybrid_mamba_model {
+            hybrid_mamba_graph_capture_max_batch(econfig.max_num_parallel_reqs)
+        } else {
+            econfig.max_num_parallel_reqs.max(1)
+        };
+        let max_model_len = econfig.max_model_len.unwrap_or(32768);
+        let reserve = GpuReserve::compute(&allocator, graph_capture_batch, max_model_len);
+        let mut budget = PoolBudget::new(total_free, &reserve);
+        // The MoE-offload experts grow into the remainder, but the KV cache keeps
+        // its admission-demand floor (so the MoE carve does not nullify the floor,
+        // the D4 interaction). The floor is computed against the full remainder
+        // (before the MoE carve), so it is always satisfiable.
+        let moe_expert_cap = if moe_offload_auto() {
+            let moe_cap = budget.remainder();
+            budget.cap(moe_cap) as usize
+        } else {
+            0
+        };
+        let lora_bank_cap = if econfig.lora.adapters.is_empty() {
+            0
+        } else {
+            let lora_need = econfig.lora.max_bytes.unwrap_or(DEFAULT_LORA_MAX_BYTES) as u64;
+            budget.cap(lora_need) as usize
+        };
+        let gdn_slots_cap = if is_hybrid_mamba_model {
+            let gdn_need = econfig.mamba_memory_bytes as u64;
+            budget.cap(gdn_need) as usize
+        } else {
+            0
+        };
+        let kv_cache_cap = budget.remainder();
+        crate::log_info!(
+            "{}",
+            budget.report(&[
+                ("graphs", reserve.graph_bytes),
+                ("workspace", reserve.workspace_bytes),
+                ("moe_experts", moe_expert_cap as u64),
+                ("lora_bank", lora_bank_cap as u64),
+                ("gdn_slots", gdn_slots_cap as u64),
+                ("kv_cache", kv_cache_cap),
+            ])
+        );
+        // XINFER_MOE_OFFLOAD=auto: grow expert slots into the budget's MoE slice.
+        #[cfg(feature = "cuda")]
+        grow_to_budget(moe_expert_cap)?;
+
+        // The KV cache is the elastic last pool of the memory budget. Cap its
+        // block count at the budget's KV slice (so the KV pool does not over-
+        // commit the GPU alongside the MoE + LoRA + GDN pools). Uses the same
+        // shared helper the master applies (engine.rs), so the master's and the
+        // runner's `num_blocks` always agree (avoiding the block-table out-of-
+        // bounds divergence).
+        apply_kv_cache_cap(&budget, econfig);
+
+        let allocation = KVCacheAllocation {
             num_gpu_blocks: econfig.num_blocks,
             #[cfg(feature = "cuda")]
             num_cpu_blocks: (econfig.num_blocks as f32 * econfig.cpu_mem_fold.unwrap_or(0.5))
@@ -507,12 +850,7 @@ impl ModelRunner {
             max_kv_cache_tokens: econfig.max_kv_cache_tokens,
         };
 
-        let is_hybrid_mamba_model = match &model {
-            Model::Qwen3_5(_) | Model::Qwen3_5MoE(_) | Model::Qwen4(_) => true,
-            Model::Qwen3VL(m) => m.uses_hybrid_mamba_text_model(),
-            _ => false,
-        };
-        let mamba_cache_capacity = if is_hybrid_mamba_model {
+        let mut mamba_cache_capacity = if is_hybrid_mamba_model {
             econfig
                 .mamba_cache_capacity
                 .unwrap_or_else(|| {
@@ -524,6 +862,21 @@ impl ModelRunner {
         } else {
             0
         };
+        // The GDN/mamba slots are capped at the memory budget's GDN slice (so
+        // the mamba pool does not over-commit the GPU alongside the KV + MoE +
+        // LoRA pools). The cap is in slots (the gdn_slots_cap bytes divided by the
+        // per-slot byte size).
+        if is_hybrid_mamba_model && gdn_slots_cap > 0 && econfig.mamba_slot_bytes > 0 {
+            let gdn_slot_cap = gdn_slots_cap / econfig.mamba_slot_bytes;
+            if mamba_cache_capacity > gdn_slot_cap {
+                crate::log_info!(
+                    "GDN slots capped by the memory budget: {} -> {}",
+                    mamba_cache_capacity,
+                    gdn_slot_cap
+                );
+                mamba_cache_capacity = gdn_slot_cap;
+            }
+        }
 
         #[cfg(all(feature = "cuda", feature = "graph"))]
         let graph_capture_max_num_seqs = if is_hybrid_mamba_model {
@@ -548,6 +901,24 @@ impl ModelRunner {
                 }
             }
         }
+
+        // The LoRA + the CUDA graph interaction: the LoRA delta is applied inside the
+        // wrapped linears' forward (the `if let Some(delta)` branch), which is a
+        // runtime data-dependent branch the CUDA graph cannot capture. The graph
+        // is captured with the base model (no tenant active), so a graph-
+        // replayed decode runs the base-model path. For a LoRA tenant, that
+        // tenant's decode must run on a per-tenant captured graph (the base model
+        // + that tenant's delta baked in at capture time), not the base graph.
+        //
+        // The strategy: the graph capture stays enabled (not the global disable
+        // that killed the base-model throughput). At capture time (the
+        // `warmup_capture`), after the base graph is captured, a per-tenant graph
+        // is captured for each loaded LoRA tenant (the tenant set active during
+        // that capture, so the delta is baked in). At replay time (the `run`),
+        // the runner selects the graph matching the active tenant (the base graph
+        // when no tenant, the tenant's graph when that tenant is active). A tenant
+        // with no captured graph (e.g. loaded after capture) falls back to the
+        // eager path for that tenant only.
 
         let prefix_cache_enabled = econfig.prefix_cache.unwrap_or(false);
         let mut mamba_prefix_capacity =
@@ -578,28 +949,28 @@ impl ModelRunner {
                 model.preallocate_mamba_cache(mamba_cache_capacity)?;
                 model.set_mamba_prefix_cache_capacity(mamba_prefix_capacity);
                 if config.mtp_enabled {
-                    model.preallocate_mtp_hidden_buffer(econfig.max_num_parallel_reqs.max(8))?;
+                    model.preallocate_mtp_hidden_buffer(econfig.max_num_parallel_reqs.max(1))?;
                 }
             }
             Model::Qwen3_5MoE(model) => {
                 model.preallocate_mamba_cache(mamba_cache_capacity)?;
                 model.set_mamba_prefix_cache_capacity(mamba_prefix_capacity);
                 if config.mtp_enabled {
-                    model.preallocate_mtp_hidden_buffer(econfig.max_num_parallel_reqs.max(8))?;
+                    model.preallocate_mtp_hidden_buffer(econfig.max_num_parallel_reqs.max(1))?;
                 }
             }
             Model::Qwen4(model) => {
                 model.preallocate_mamba_cache(mamba_cache_capacity)?;
                 model.set_mamba_prefix_cache_capacity(mamba_prefix_capacity);
                 if config.mtp_enabled {
-                    model.preallocate_mtp_hidden_buffer(econfig.max_num_parallel_reqs.max(8))?;
+                    model.preallocate_mtp_hidden_buffer(econfig.max_num_parallel_reqs.max(1))?;
                 }
             }
             Model::Qwen3VL(model) => {
                 model.preallocate_mamba_cache(mamba_cache_capacity)?;
                 model.set_mamba_prefix_cache_capacity(mamba_prefix_capacity);
                 if config.mtp_enabled {
-                    model.preallocate_mtp_hidden_buffer(econfig.max_num_parallel_reqs.max(8))?;
+                    model.preallocate_mtp_hidden_buffer(econfig.max_num_parallel_reqs.max(1))?;
                 }
             }
             _ => {}
@@ -657,34 +1028,10 @@ impl ModelRunner {
         };
 
         #[cfg(feature = "flashinfer")]
-        let has_heterogeneous_head_dim =
-            matches!(model_type, ModelType::Gemma3) || matches!(model_type, ModelType::Gemma4);
-
-        // FlashInfer prefill/decode kernels only support specific GQA group
-        // sizes (see attention-rs flashinfer.rs); e.g. Qwen3.8-Flash-Next has
-        // 24 Q heads / 2 KV heads (group 12) which is unsupported — fall back
-        // to the native flash paged-attention path instead of failing at
-        // decode-plan time.
-        #[cfg(feature = "flashinfer")]
-        let flashinfer_gqa_supported = {
-            let world = comm.world_size();
-            let qo_heads = config.num_attention_heads / world;
-            let kv_heads = if config.num_key_value_heads >= world {
-                config.num_key_value_heads / world
-            } else {
-                1 // replicated KV mode
-            };
-            let group = qo_heads / kv_heads.max(1);
-            matches!(group, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 16 | 32 | 64)
-        };
-
-        #[cfg(feature = "flashinfer")]
-        let skip_flashinfer_init = config.kvcache_dtype.is_turboquant()
-            || (config.kvcache_dtype.is_fp8_keys() && !attention_rs::has_flashinfer_fp8_e4m3())
-            || has_heterogeneous_head_dim
-            || !flashinfer_gqa_supported
-            // V4 never consumes FlashInfer attention; skip its MLA workspace.
-            || matches!(model_type, ModelType::DeepSeekV4);
+        // The FlashInfer usage decision is the shared predicate (the
+        // uses_flashinfer_workspace, the kvcache_allocator), so the runner's
+        // plan initialization and the budget's workspace reserve always agree.
+        let skip_flashinfer_init = !uses_flashinfer_workspace(econfig, config);
         #[cfg(feature = "flashinfer")]
         let flashinfer_kv_params = if skip_flashinfer_init {
             None
@@ -734,7 +1081,7 @@ impl ModelRunner {
                 let sm = device
                     .as_cuda_device()
                     .ok()
-                    .and_then(|d| attention_rs::cuda_utils::sm_version(d))
+                    .and_then(|d| sm_version(d))
                     .unwrap_or(0);
                 sm == 90 // FP8 requires SM90
             } else {
@@ -769,7 +1116,7 @@ impl ModelRunner {
                 if requested_num_speculative == 0 {
                     (None, 0)
                 } else if builtin_mtp_enabled {
-                    match crate::models::qwen3_5_mtp::Qwen3_5MtpHead::new(
+                    match Qwen3_5MtpHead::new(
                         vb,
                         comm.clone(),
                         config,
@@ -814,7 +1161,7 @@ impl ModelRunner {
             (None, 0)
         };
         let dflash_drafter =
-            crate::speculative::dflash::init_dflash_drafter(econfig, comm.clone(), &device)?;
+            init_dflash_drafter(econfig, comm.clone(), &device)?;
         // DFlash2 reuses the MTP verify CUDA-graph capturer. When only DFlash2 is
         // enabled, borrow num_speculative for capture/replay sizing.
         if mtp_num_speculative == 0 {
@@ -823,23 +1170,50 @@ impl ModelRunner {
                 if econfig.num_speculative_tokens.is_none() {
                     econfig.num_speculative_tokens = Some(drafter.num_speculative_tokens);
                 }
-                let max_seqs = econfig.max_num_parallel_reqs.max(1);
+                let admission_cap = econfig.max_num_parallel_reqs.max(1);
+                let draft_cap = spec_parallel_draft().unwrap_or(usize::MAX);
+                let max_seqs = admission_cap.min(draft_cap);
                 config.mtp_max_verify_tokens =
                     max_seqs.saturating_mul(drafter.num_speculative_tokens.saturating_add(1));
             }
         }
         if let Some(drafter) = dflash_drafter.as_ref() {
+            // The DFlash verify batch is capped by spec_parallel_draft (the MTP/DFlash
+            // parity, core/engine.rs), so the buffer must hold that many seqs ×
+            // verify_len (the no the single-seq verify_len, which under-sized the
+            // 2-slot default batch and silently disables the verify via the
+            // qwen3_5.rs:564 guard).
+            let admission_cap = econfig.max_num_parallel_reqs.max(1);
+            let draft_cap = spec_parallel_draft().unwrap_or(usize::MAX);
+            let dflash_slots = admission_cap.min(draft_cap);
             let verify_len = drafter.num_speculative_tokens + 1;
+            let batch_verify_len = dflash_slots.saturating_mul(verify_len);
             let layer_ids = drafter.target_layer_ids();
             match &model {
-                Model::Qwen3_5(m) => m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?,
+                Model::Qwen3_5(m) => m.preallocate_dflash_verify_buffers(layer_ids, batch_verify_len)?,
                 Model::Qwen3_5MoE(m) => {
-                    m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?
+                    m.preallocate_dflash_verify_buffers(layer_ids, batch_verify_len)?
                 }
-                Model::Qwen4(m) => m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?,
-                Model::Qwen3VL(m) => m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?,
+                Model::Qwen4(m) => m.preallocate_dflash_verify_buffers(layer_ids, batch_verify_len)?,
+                Model::Qwen3VL(m) => m.preallocate_dflash_verify_buffers(layer_ids, batch_verify_len)?,
                 _ => {}
             }
+        }
+
+        // The per-instance LoRA registry (the multi-tenant adapter set, the Punica
+        // shared-base + per-tenant delta). Computed before the struct (the device is
+        // still available). Empty when no adapter is configured (the prior operation).
+        // The `Mutex` allows the on-demand load (the ensure_tenant_loaded) to mutate
+        // the registry; the read path locks it briefly.
+        let lora_registry = Arc::new(Mutex::new(
+            init_lora_registry(econfig, &device, dtype, Some(lora_bank_cap as u64))?,
+        ));
+        // Set the process-wide registry (the wrapped linears consult it during
+        // the forward pass). The same `Arc<Mutex>` is stored in the runner (no
+        // a second copy). When the registry is empty (no LoRA configured), the
+        // global is not set (the layers take the fast path, no lookup).
+        if !lora_registry.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            set_global_registry(lora_registry.clone());
         }
 
         Ok(Self {
@@ -849,6 +1223,8 @@ impl ModelRunner {
             cpu_tq_cache,
             device,
             config: econfig.clone(),
+            kv_allocator: allocator.clone(),
+            dtype,
             #[cfg(all(feature = "cuda", feature = "graph"))]
             decode_capturer: GraphCapturer::new(
                 wrapper,
@@ -885,18 +1261,32 @@ impl ModelRunner {
             cached_sampling: RwLock::new(None),
             seq_tokens: RwLock::new(HashMap::new()),
             restored_prefix_sequences: RwLock::new(HashSet::new()),
-            guided_decoding: GuidedDecoding::new(llg_factory),
+            guided_decoding: GuidedDecoding::new(llg_factory, comm.rank() == 0),
             transfer,
             is_first_rank: comm.rank() == 0,
             model_type,
             mtp_head,
             mtp_num_speculative,
             dflash_drafter,
+            lora_registry,
+            #[cfg(all(feature = "cuda", feature = "graph"))]
+            tenant_decode_capturers: Mutex::new(HashMap::new()),
+            #[cfg(all(feature = "cuda", feature = "graph"))]
+            graph_capture_max_num_seqs,
+            #[cfg(all(feature = "cuda", feature = "graph"))]
+            graph_hidden_size: config.hidden_size,
+            kick_store: parking_lot::RwLock::new(KickStore::new()),
         })
     }
 
     pub fn has_dflash_drafter(&self) -> bool {
         self.dflash_drafter.is_some()
+    }
+
+    /// Whether the instance has a LoRA registry (the multi-tenant adapters loaded).
+    /// The `true` when at least one tenant is registered (the `--lora` set).
+    pub fn has_lora(&self) -> bool {
+        !self.lora_registry.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Initialize MTP head for speculative decoding.
@@ -1014,6 +1404,494 @@ impl ModelRunner {
         }
     }
 
+/// Speculative fast-forward decode: sample the base token (the current `run`,
+    /// which does NOT commit it — the single `gate_commit` is the only FSM
+    /// advance). Returns `[base_token]` per sequence; the grammar-forced
+    /// continuation (the ff run) is appended by the `gate_commit` (the `ff=true`
+    /// ordered-queue writer, the seal), which commits the base, reads the ff from
+    /// the post-base settled state, + commits the ff — all in acquisition order.
+    pub fn run_speculative_ff(&self, seqs: Seqs) -> Result<Vec<Vec<u32>>> {
+        let base_tokens = self.run(seqs, false)?;
+        // The base token only. The grammar-forced continuation (the ff run) is
+        // appended by the single `gate_commit` (the `ff=true` ordered-queue writer,
+        // the seal), which commits the base, reads the ff from the post-base settled
+        // state, + commits the ff — all in acquisition order. Doing it here would
+        // double-commit (the ff committed twice: once here, once in the gate).
+        let outputs: Vec<Vec<u32>> = base_tokens.iter().map(|t| vec![*t]).collect();
+        Ok(outputs)
+    }
+
+/// The single ordered-queue writer: every token-production path funnels through
+    /// here, just before the sequence append, so the sequence can never hold a token
+    /// the FSM rejected.
+    ///
+    /// `ff` selects the ordered-queue writer: when true (the spec-FF path) the base
+    /// run is committed, the grammar-forced continuation is read from the settled
+    /// state, and the continuation is committed - all in acquisition order, so the
+    /// queue [base, ff...] is appended as one serialized stream. When false (the
+    /// plain/MTP/DFlash paths) the whole run is committed as-is.
+    pub fn gate_commit(
+        &self,
+        seq_ids: &[usize],
+        runs: &[Vec<u32>],
+        ff: bool,
+        seq_infos: &[SpecSeqInfo],
+    ) -> (Vec<Vec<u32>>, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) {
+        let mut reasoning_deltas: Vec<usize> = Vec::with_capacity(runs.len());
+        let mut ff_deltas: Vec<usize> = Vec::with_capacity(runs.len());
+        let mut ff_drafted: Vec<usize> = Vec::with_capacity(runs.len());
+        let mut mask_fail_streaks: Vec<usize> = Vec::with_capacity(runs.len());
+        let gated = runs.iter()
+            .enumerate()
+            .map(|(i, run)| {
+                let sid = seq_ids[i];
+                // Capture the reasoning count before the commit (the delta is the
+                // reasoning tokens committed this step).
+                let count_before = self.guided_decoding.reasoning_token_count(sid);
+                // The generation order: the anchor (the run[0], the model-sampled
+                // token), then the ff literals (the grammar-forced, the no the model),
+                // then the drafts (the run[1..], the model-proposed speculative tokens).
+                // The FSM is advanced in that order (the anchor, the ff, the drafts),
+                // so the committed state matches the generation trajectory (the no the
+                // draft proposed from the pre-ff state, the no the ff appended after the
+                // drafts). The sequence queue is assembled in the same order.
+                //
+                // Step 1: commit the anchor (the run[0]). The anchor is always legal
+                // (the model sampled it from the masked distribution), so the legal
+                // prefix is the anchor itself.
+                let n_anchor = self.guided_decoding.commit_run(sid, &run[..1.min(run.len())]);
+                let mut queue = run[..n_anchor].to_vec();
+                if n_anchor < run.len().min(1) {
+                    self.guided_decoding.resync(sid);
+                }
+                // Step 2: commit the ff literals (the grammar-forced continuation from the
+                // post-anchor state). The ff KV is written by the run_ff_forward (the no
+                // the un-backed commit). On a ff KV failure, the FSM rolls back to the
+                // pre-ff boundary (the no the committed-but-un-backed desync) + the ff is
+                // not queued (the no the sequence entry).
+                if ff {
+                    let pre_ff_boundary = self.guided_decoding.llm_tokens_len(sid);
+                    let ff_run = self.guided_decoding.commit_ff_run(sid);
+                    if !ff_run.is_empty() {
+                        let ff_kv_ok = seq_infos
+                            .get(i)
+                            .map(|info| self.run_ff_forward(info, &ff_run).is_ok())
+                            .unwrap_or(false);
+                        if ff_kv_ok {
+                            queue.extend(ff_run.clone());
+                            spec_stats_update_ff("SpecFF", sid, ff_run.len(), ff_run.len());
+                            ff_deltas.push(ff_run.len());
+                            ff_drafted.push(ff_run.len());
+                            if debug_llg() && self.is_first_rank {
+                                crate::log_info!(
+                                    "[llg] seq {sid}: ff accepted {} token(s) into the sequence {:?}",
+                                    ff_run.len(),
+                                    ff_run
+                                );
+                            }
+                        } else {
+                            self.guided_decoding.resync_to(sid, pre_ff_boundary);
+                            spec_stats_update_ff("SpecFF", sid, ff_run.len(), 0);
+                            ff_deltas.push(0);
+                            ff_drafted.push(ff_run.len());
+                        }
+                    } else {
+                        ff_deltas.push(0);
+                        ff_drafted.push(0);
+                    }
+                } else {
+                    ff_deltas.push(0);
+                    ff_drafted.push(0);
+                }
+                // Step 3: commit the drafts (the run[1..], the model-proposed speculative
+                // tokens) from the ff-advanced state. The legal prefix is the accepted
+                // drafts. The drafts are queued after the ff (the no the generation order).
+                if run.len() > 1 {
+                    let n_drafts = self.guided_decoding.commit_run(sid, &run[1..]);
+                    queue.extend(run[1..][..n_drafts].to_vec());
+                    if n_drafts < run.len() - 1 {
+                        self.guided_decoding.resync(sid);
+                    }
+                }
+                // The reasoning-budget hard stop: when the reasoning budget is exhausted
+                // (the count-based, grammar-free check), force-inject the
+                // terminator run through the gate as one atomic `commit_run`, so
+                // no sampled token lands between its parts. The budget check is
+                // count-based (the `reasoning_token_count`), NOT phase-gated,
+                // so it fires with or without a grammar (the env-var-only case).
+                if self.guided_decoding.reasoning_budget_exhausted(sid) {
+                    let terminator = self.guided_decoding.reasoning_terminator(sid);
+                    if !terminator.is_empty() {
+                        let n_term = self.guided_decoding.commit_run(sid, &terminator);
+                        queue.extend(terminator[..n_term].to_vec());
+                        crate::log_info!(
+                            "[reasoning-bias] seq {sid}: budget exhausted, injected reasoning terminator ({n_term} tokens) through the gate"
+                        );
+                    }
+                }
+                // The reasoning delta for this step (the tokens committed while in the
+                // Reasoning phase). The engine uses this to increment the Sequence's
+                // reasoning_token_count (the always-present owner, the no the optional
+                // GuidanceState).
+                let count_after = self.guided_decoding.reasoning_token_count(sid);
+                reasoning_deltas.push(count_after.saturating_sub(count_before));
+                // The loop-kick at the gate (the no the sample-site kick): when a loop
+                // is confirmed (the kick_store has an active kick for this seq), the
+                // gate rejects the looping tokens (the run's trailing matches the repeating
+                // unit) + forces the break token (the seed). This is the looping
+                // tokens from being added to the sequence, on ALL paths (the MTP, the
+                // DFlash, the plain) — the gate is the single FSM-advance point where
+                // every path converges. The sample-site kick (the apply_loop_kicks, the
+                // -inf logits bias) is the soft steering; this is the hard backstop.
+                if let Some(kick) = self.kick_store.read().get(sid) {
+                    let unit_len = kick.unit.len();
+                    if unit_len > 0 && queue.len() >= unit_len {
+                        // The run's tail matches the repeating unit (the loop is still
+                        // active). Truncate the queue at the loop boundary + force the
+                        // break token (the seed).
+                        let tail = &queue[queue.len() - unit_len..];
+                        if tail == &kick.unit[..] {
+                            let boundary = queue.len() - unit_len;
+                            queue.truncate(boundary);
+                            // The seed token (the seed, the first ~20% of the unit) is
+                            // forced through the gate (the no the loop continuing).
+                            let n_seed = self.guided_decoding.commit_run(sid, &kick.seed);
+                            queue.extend(kick.seed[..n_seed].to_vec());
+                            crate::log_info!(
+                                "[llg] seq {sid}: loop-kick at the gate — truncated {unit_len} looping token(s) + forced the break seed ({n_seed} tokens)"
+                            );
+                        }
+                    }
+                }
+                queue
+            })
+            .collect();
+        // The mask-fail re-decode bound (the no infinite stall on a terminally-stuck
+        // FSM): after this step's commit, the per-seq mask-fail streak reflects whether
+        // the seq made progress (the `commit_run` cleared it) or mask-failed again (the
+        // `mask_fail` bumped it). When the streak hits `MAX_MASK_FAIL_STREAK`, the
+        // The per-seq mask-fail streak (the raw count, the no the bound decision -- the
+        // engine applies the model-dependent bound: 1 for hybrid-mamba (the re-decode
+        // desyncs the in-place mamba state, the no a safe re-decode), 32 for paged-
+        // attention (the KV is idempotent, the re-decode is safe up to the bound).
+        // This rides the `GateCommitResponse` IPC (the no a Thread-only check,
+        // production is all IPC on CUDA).
+        for &sid in seq_ids {
+            mask_fail_streaks.push(self.guided_decoding.mask_fail_streak(sid));
+        }
+        (gated, reasoning_deltas, ff_deltas, ff_drafted, mask_fail_streaks)
+    }
+
+    /// Bridge the anti-loop kick from the engine (the FULL repeating unit +
+    /// the seed + the period). The kick is applied at the next sampling step (the
+    /// LogitsProcessor consults the kick_store). The unit is the whole cycle --
+    /// excluding all P tokens at the trigger position is what breaks the loop (the
+    /// no single-forbid-token whack-a-mole).
+    pub fn set_loop_kick(&self, seq_id: usize, unit: Vec<u32>, seed: Vec<u32>, period: u32) {
+        use crate::utils::loop_detect::LoopSpan;
+        self.kick_store.write().apply(
+            seq_id,
+            &LoopSpan {
+                period,
+                unit,
+                seed,
+            },
+        );
+    }
+
+    /// Clear the anti-loop kick for a sequence (the loop cleared).
+    pub fn clear_loop_kick(&self, seq_id: usize) {
+        self.kick_store.write().remove(seq_id);
+    }
+
+    /// Apply the active anti-loop kicks as a sampling constraint (the per-row
+    /// exclusion of the loop's tokens, before sampling). The FULL
+    /// repeating unit (all P tokens) is set to -inf at the trigger position (the
+    /// no single forbid token -- a period-P loop needs the whole cycle excluded to
+    /// break); the seed tokens (the first ~20%) get an ADDITIONAL penalty scaled by
+    /// the period (the longer the loop, the harder the kick). This is a sampling
+    /// intervention, not a grammar-mask perturbation, so the mask stays a pure
+    /// function of the settled FSM state. No-op when no kick is active for the batch.
+    fn apply_loop_kicks(&self, logits: &Tensor, seq_ids: &[usize]) -> Tensor {
+        // The kick applies REGARDLESS of the full-envelope grammar (the
+        // prior llg_full skip assumed the grammar breaks the loop -- falsified by
+        // the 20261013 log, where a period-24 loop ran 50+ steps under
+        // XINFER_LLG_FULL=1). The repetition defense is orthogonal to the grammar
+        // constraint (the loop tokens are all grammar-legal).
+        let kicks = self.kick_store.read();
+        let any_kick = seq_ids.iter().any(|&sid| kicks.is_active(sid));
+        if !any_kick {
+            return logits.clone();
+        }
+        let (b, v) = logits.dims2().expect("logits is 2-D");
+        let device = logits.device();
+        let mut flat: Vec<f32> = vec![0.0f32; b * v];
+        for (i, &sid) in seq_ids.iter().enumerate() {
+            if let Some(kick) = kicks.get(sid) {
+                // The SOFT unit exclusion (the no hard -inf): a finite penalty that
+                // steers away from the loop but CANNOT empty the grammar's allow-set.
+                // The kick is applied to the logits BEFORE the grammar mask (the VOB /
+                // the where_cond), so a hard -inf here would zero out the forced
+                // singleton at a grammar-forcing position (the mask allows only that
+                // token, the kick -inf'd it -> the empty candidate set -> the Stage B
+                // degenerate guard -> token 0 -> the stuck state). A finite penalty
+                // keeps the forced token sampleable (it's the only candidate, so it
+                // wins regardless of the penalty) while still deprioritizing the loop
+                // at free-choice positions. The penalty scales with the caught period
+                // (the longer the loop, the harder the steer, the no a magic constant).
+                let unit_penalty = -(kick.period as f32) * 2.0;
+                for &unit_tok in &kick.unit {
+                    if (unit_tok as usize) < v {
+                        let cell = &mut flat[i * v + unit_tok as usize];
+                        if *cell > unit_penalty {
+                            *cell = unit_penalty;
+                        }
+                    }
+                }
+                // The seed penalty (the scaling-by-caught-length, the additive
+                // hardening on the unit's trigger tokens).
+                let penalty = -(kick.period as f32) * 4.0;
+                for &seed_tok in &kick.seed {
+                    if (seed_tok as usize) < v {
+                        let cell = &mut flat[i * v + seed_tok as usize];
+                        if *cell > penalty {
+                            *cell = penalty;
+                        }
+                    }
+                }
+            }
+        }
+drop(kicks);
+        let penalty_tensor = Tensor::from_vec(flat, (b, v), device).expect("penalty tensor");
+        logits.add(&penalty_tensor).expect("add penalty to logits")
+    }
+
+    /// The KV-backed ff forward (the batched ff fast-forward): a prefill-style forward
+    /// over the grammar-forced ff span (the `[ff_0..ff_n]`, the positions
+    /// `seq.len()+1 .. seq.len()+1+n_ff`), writing the ff tokens' KV into the cache.
+    /// The ff tokens are deterministic (the grammar forces them, the no sampling) --
+    /// this forward is purely to materialize their KV (the attention over them for
+    /// subsequent positions). The base token's KV is already written by the prior
+    /// decode forward; this covers only the ff span.
+    ///
+    /// The `seq_info` must have its block_table pre-allocated to cover
+    /// `seq_info.len + 1 + ff_tokens.len()` positions (the base + the ff span, the
+    /// `pre_allocate_ff_blocks`), else the `compute_slot_mappings` bails (the missing
+    /// KV block). Returns the ff span's logits (the no the caller samples them -- they
+    /// are the deterministic ff tokens, the forward is for the KV write only).
+    pub fn run_ff_forward(
+        &self,
+        seq_info: &SpecSeqInfo,
+        ff_tokens: &[u32],
+    ) -> Result<Option<Tensor>> {
+        if ff_tokens.is_empty() {
+            return Ok(None); // the no ff span (the no forward, the no KV write)
+        }
+        let block_size = self.block_size();
+        let ff_span_len = ff_tokens.len();
+        // The ff span positions are [seq.len()+1, seq.len()+1+ff_span_len) (the base is
+        // at seq.len(), already written by the prior decode forward). The
+        // `compute_slot_mappings` uses `seq_info.len + i`, so I pass an offset
+        // `SpecSeqInfo` (the len = seq.len()+1) to shift the span to the ff positions.
+        let ff_seq_info = SpecSeqInfo {
+            id: seq_info.id,
+            len: seq_info.len + 1, // the base is at seq.len (the prior decode wrote it)
+            block_table: seq_info.block_table.clone(),
+            k: ff_span_len,
+        };
+        let slot_mappings = self.compute_slot_mappings(&ff_seq_info, ff_span_len, block_size, "ff")?;
+        let input_ids = Tensor::from_vec(
+            ff_tokens.iter().map(|&t| t as i64).collect::<Vec<_>>(),
+            (ff_span_len,),
+            self.device(),
+        )?;
+        let positions = Tensor::from_vec(
+            ((seq_info.len + 1)..(seq_info.len + 1 + ff_span_len)).map(|p| p as i64).collect::<Vec<_>>(),
+            (ff_span_len,),
+            self.device(),
+        )?;
+        let metadata = self.build_ff_metadata(&seq_info, &slot_mappings, ff_span_len)?;
+        // The ff forward is a PREFILL-style forward over the ff span (the `is_prefill`
+        // linear mode, the no the decode mode). The ff tokens are grammar-derived (the
+        // `ff_tokens` from the `GuidanceState`), NOT model-derived -- so the forward is
+        // the SAME for every model (the `model_call!` dispatch, the no a model-specific
+        // ff path). The image param is `None` (the image was consumed in the base
+        // prefill, the ff span is a pure text continuation).
+        let prefill_guard = set_linear_is_prefill(true);
+        let kv_cache = self.get_kv_cache();
+        let kv_pairs = kv_cache.as_pairs();
+        let logits = crate::model_call!(
+            &self.model,
+            forward,
+            (&input_ids, &positions, kv_pairs, &metadata),
+            {
+                Qwen3 => false,
+                Qwen3MoE => false,
+                Qwen3_5 => false,
+                Qwen3_5MoE => false,
+                Qwen4 => false,
+                LLaMa => false,
+                LLaMa4 => None,
+                Phi4 => false,
+                GLM4 => false,
+                GLM4MoE => false,
+                GLM4MoeLite => false,
+                DeepSeek => false,
+                DeepSeekV4 => false,
+                GLM5 => false,
+                Mistral3VL => None,
+                Gemma3 => None,
+                Gemma4 => false,
+                Qwen3VL => None,
+                MiniMax => false,
+            }
+        )?;
+        // The prefill-mode guard must outlive the forward (the `set_linear_is_prefill`
+        // is a thread-local the linear layers read); drop it explicitly after the
+        // forward so the mode resets (the no a dangling guard, the no an unused-var
+        // warning -- the guard is named, not underscored).
+        drop(prefill_guard);
+        drop(kv_cache);
+        Ok(Some(logits))
+    }
+
+    /// The reasoning-budget promotion (the sampling bias, the no the grammar mask).
+    /// For each sequence with a `reasoning_budget` set + a non end token,
+    /// adds a positive logit bias to the end-of-reasoning token that ramps up as
+    /// the reasoning count approaches the budget. This steers the model to
+    /// transition from reasoning to the smoothly (the no the hard grammar
+    /// cutoff). The bias is:
+    /// - `0.0 when `remaining > threshold` (the budget is far, no steering)
+    /// - ramping from 0 to `max_bias` as `remaining` goes from `threshold` to 0
+    ///   (the quadratic ramp, the smooth transition)
+    /// - `max_bias` when `remaining <= 0` (the budget exhausted, force the end token)
+    /// The `threshold` is `budget / 4` (the ramp starts at the last quarter of
+    /// the budget). The `max_bias` is 10.0 (a strong but not infinite push; the
+    /// model can still override with a sufficiently high logit for a non-end token).
+    /// No-op when no sequence has a budget + a reasoning end token.
+    fn apply_reasoning_bias(&self, logits: &Tensor, seqs: &Seqs, seq_ids: &[usize]) -> Tensor {
+        // The per-seq budget (the request's `reasoning_budget`, falling back to the
+        // XINFER_MAX_REASONING_TOKENS env) + the reasoning end token (the
+        // `guidance_reasoning_end_ids`). One control path: the env var sets the
+        // default budget, a per-request value overrides it.
+        //
+        // The hot-path cost is O(batch) (one map over the seqs to gather the
+        // per-seq budget + end token), not O(batch^2) (the prior nested `find`).
+        let env_budget = max_reasoning_tokens();
+        // The per-seq (budget, end_token) gathered in one pass (the O(batch), the no
+        // the prior O(batch^2) nested find). The `None` entry means no bias for that
+        // seq (the no budget or the no end token).
+        let per_seq: Vec<Option<(usize, u32)>> = match seqs {
+            Seqs::SeqRefs(refs) => refs
+                .iter()
+                .map(|s| {
+                    let bp = s.sampling_params.reasoning_budget.or(env_budget);
+                    match (bp, s.sampling_params.guidance_reasoning_end_ids.first().copied()) {
+                        (Some(b), Some(e)) => Some((b, e)),
+                        _ => None,
+                    }
+                })
+                .collect(),
+            Seqs::DecodeVec(v) => v
+                .iter()
+                .map(|s| {
+                    let bp = s.sampling_params.reasoning_budget.or(env_budget);
+                    match (bp, s.sampling_params.guidance_reasoning_end_ids.first().copied()) {
+                        (Some(b), Some(e)) => Some((b, e)),
+                        _ => None,
+                    }
+                })
+                .collect(),
+        };
+        // No seq has a budget + an end token: the no-op fast path (no flat
+        // allocation, no per-seq loop).
+        if per_seq.iter().all(|e| e.is_none()) {
+            return logits.clone();
+        }
+        let (b, v) = logits.dims2().expect("logits is 2-D");
+        let device = logits.device();
+        let mut flat: Vec<f32> = vec![0.0f32; b * v];
+        // Track whether any seq actually gets a non-zero bias. When none do (the
+        // counts are all below the ramp threshold), skip the GPU allocation + the
+        // add entirely (the no-op fast path) — a full [batch, vocab] F32 tensor
+        // every step would waste GPU memory + is what OOMs under memory pressure.
+        let mut any_nonzero = false;
+        for (i, &sid) in seq_ids.iter().enumerate() {
+            let Some(entry) = per_seq.get(i) else { continue };
+            let Some((budget, end_token)) = entry else { continue };
+            let budget = *budget;
+            let end_token = *end_token;
+            if (end_token as usize) >= v {
+                continue; // the end token is out of vocab range (the no-op)
+            }
+            // The reasoning count (runs in both phases; the single-phase full-envelope
+            // counts every generated token, so the bias is live there too).
+            let count = self.guided_decoding.reasoning_token_count(sid);
+            // SOFT RAMP ONLY: steer toward the end token as the budget approaches.
+            // The hard stop (the forced terminator injection) lives in the gate
+            // (the `gate_commit`), not here — keeping the two tiers separate means
+            // the ramp never double-emits the EOR with the gate's injection.
+            let bias = reasoning_bias_value(count, budget);
+            if bias > 0.0 {
+                flat[i * v + end_token as usize] = bias;
+                any_nonzero = true;
+static BIAS_RAMP_LOGGED: OnceLock<Mutex<HashSet<usize>>> =
+    OnceLock::new();
+        let set = BIAS_RAMP_LOGGED.get_or_init(|| Mutex::new(HashSet::new()));
+                if set.lock().unwrap().insert(sid) {
+                    crate::log_info!(
+                        "[reasoning-bias] seq {sid}: ramp active (count={count}, budget={budget}, bias={bias:.2}), steering end-of-reasoning token {end_token}"
+                    );
+                }
+            }
+        }
+        // The no seq has a non-zero bias (the counts are all below the ramp
+        // threshold): return the logits unchanged, no GPU allocation.
+        if !any_nonzero {
+            return logits.clone();
+        }
+        let bias_tensor = Tensor::from_vec(flat, (b, v), device).expect("bias tensor");
+        logits.add(&bias_tensor).expect("add reasoning bias to logits")
+    }
+
+    /// Resolve the per-sequence sampling strategy (the Q / top_p / top_k per
+    /// batch row) for the QoS-gated per-seq sampling.
+    fn resolve_perseq_sampling(
+        seqs: &Seqs,
+        logits: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let b = match seqs {
+            Seqs::SeqRefs(s) => s.len(),
+            Seqs::DecodeVec(v) => v.len(),
+        };
+        let device = logits.device();
+        let mut temps = Vec::with_capacity(b);
+        let mut top_ps = Vec::with_capacity(b);
+        let mut top_ks = Vec::with_capacity(b);
+        match seqs {
+            Seqs::SeqRefs(s) => {
+                for seq in *s {
+                    let sp = &seq.sampling_params;
+                    temps.push(sp.temperature.unwrap_or(0.7));
+                    top_ps.push(sp.top_p.unwrap_or(0.95));
+                    top_ks.push(sp.top_k.unwrap_or(32) as u32);
+                }
+            }
+            Seqs::DecodeVec(v) => {
+                for seq in v.iter() {
+                    let sp = &seq.sampling_params;
+                    temps.push(sp.temperature.unwrap_or(0.7));
+                    top_ps.push(sp.top_p.unwrap_or(0.95));
+                    top_ks.push(sp.top_k.unwrap_or(32) as u32);
+                }
+            }
+        }
+        let temperature_d = Tensor::from_vec(temps, (b,), device)?;
+        let top_p_d = Tensor::from_vec(top_ps, (b,), device)?;
+        let top_k_d = Tensor::from_vec(top_ks, (b,), device)?;
+        Ok((temperature_d, top_p_d, top_k_d))
+    }
+
     #[allow(unused)]
     pub fn run(&self, seqs: Seqs, is_prefill: bool) -> Result<Vec<u32>> {
         #[cfg(feature = "nvtx")]
@@ -1030,7 +1908,16 @@ impl ModelRunner {
         } else {
             match &seqs {
                 Seqs::SeqRefs(seqs) => self.prepare_decode(*seqs)?,
-                Seqs::DecodeVec(decode_seqs) => self.prepare_decode(decode_seqs.iter())?,
+                Seqs::DecodeVec(decode_seqs) => {
+                    // The engine-stamped reasoning count (the no the optional
+                    // GuidanceState, which is not populated on the MTP/spec-decode path).
+                    for ds in decode_seqs.iter() {
+                        let eor = ds.sampling_params.guidance_reasoning_end_ids.first().copied().unwrap_or(0);
+                        let newline = ds.sampling_params.guidance_newline_tokens.clone();
+                        self.guided_decoding.set_reasoning_count(ds.id, ds.reasoning_token_count, eor, newline);
+                    }
+                    self.prepare_decode(decode_seqs.iter())?
+                }
             }
         };
 
@@ -1040,47 +1927,244 @@ impl ModelRunner {
             }
         }
 
+        // LoRA tenant selection (the per-request adapter, the Punica shared-base +
+        // per-tenant delta). Each sequence in the batch carries its own `lora_tenant`
+        // (the `SamplingParams.lora_tenant`), so one forward pass can serve rows from
+        // different tenants (the batched multi-tenant). The `LoraExecution`
+        // carries the per-row tenant ids; the wrapped linears consult it via
+        // `apply_lora_delta` (the batched delta when set, the single-tenant
+        // `active_tenant` otherwise). The `None` row (no tenant) uses the base
+        // model. This is set BEFORE the graph-replay block so the decode path can
+        // select the per-tenant captured graph (the tenant's delta baked in).
+        let (row_tenants, row_stacks): (Vec<Option<String>>, Vec<Vec<String>>) = match &seqs {
+            Seqs::SeqRefs(seqs) => (
+                seqs.iter().map(|s| s.sampling_params.lora_tenant.clone()).collect(),
+                seqs.iter().map(|s| s.sampling_params.lora_tenants.clone()).collect(),
+            ),
+            Seqs::DecodeVec(seqs) => (
+                seqs.iter().map(|s| s.sampling_params.lora_tenant.clone()).collect(),
+                seqs.iter().map(|s| s.sampling_params.lora_tenants.clone()).collect(),
+            ),
+        };
+        // The distinct tenants across both the single-tenant + the stacked paths
+        // (the on-demand load + the activate cover all of them).
+        let mut distinct_tenants: Vec<String> = row_tenants
+            .iter()
+            .filter_map(|t| t.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for stack in &row_stacks {
+            for t in stack {
+                if !distinct_tenants.contains(t) {
+                    distinct_tenants.push(t.clone());
+                }
+            }
+        }
+        // On-demand load: ensure each distinct tenant's adapter is
+        // resident before the forward. No-op when the tenant is already resident
+        // or the source is unknown (base model fallback).
+        for tenant in &distinct_tenants {
+            ensure_tenant_loaded(tenant);
+        }
+        // Two-tier LRU: activate each distinct tenant for this
+        // batch (the in-batch bank slot). The active set is capped by the
+        // max_active; the over-cap LRU active tenant is deactivated
+        // (the bank slot freed, the weights stay registered).
+        for tenant in &distinct_tenants {
+            activate_tenant(tenant);
+        }
+        // Reject the request if any active tenant loaded 0 adapter modules (the
+        // adapter was configured but its modules did not map to this model's
+        // LoRA sites, or the tensor discovery failed). Running the base model
+        // silently would mask the misconfiguration; the operator must fix the
+        // adapter or remove it. The `allow_base_fallback` (the server-side)
+        // governs UNKNOWN adapter names (the 404 vs the fallback); a KNOWN
+        // adapter that loaded 0 modules is a hard error (no silent base).
+        for tenant in &distinct_tenants {
+            let count = global_adapter_count(tenant);
+            if count == 0 {
+                crate::log_error!(
+                    "[LoRA] tenant '{tenant}' has 0 adapter modules resident; rejecting the request (the adapter loaded no modules — check the startup checkpoint layout + the model's LoRA sites)"
+                );
+                candle_core::bail!(
+                    "LoRA tenant '{tenant}' loaded 0 adapter modules; the request cannot run with the adapter. Fix the adapter checkpoint (the tensor naming) or the model's LoRA site registration, then restart."
+                );
+            }
+        }
+        // The concise residency proof (the count + the distinct layer count, not
+        // the full module dump). Logged ONCE per (seq_id, tenant) pair,
+        // process-wide (the static proven set, not the thread_local which
+        // re-proves per thread). So the per-decode-step tenant activation does
+        // not spam the log. The full module list is logged once at startup (the
+        // init_lora_registry). Gated to rank-0 only (not the 4× per-rank spam
+        // in a TP run — all ranks see the same tenant, so rank-0's log is the
+        // representative one).
+        if self.is_first_rank {
+static PROVEN: OnceLock<Mutex<HashSet<(usize, String)>>> =
+            OnceLock::new();
+        let proven = PROVEN.get_or_init(|| Mutex::new(HashSet::new()));
+            let seq_ids: Vec<usize> = match &seqs {
+                Seqs::SeqRefs(seqs) => seqs.iter().map(|s| s.id()).collect(),
+                Seqs::DecodeVec(seqs) => seqs.iter().map(|s| s.id).collect(),
+            };
+            for &seq_id in &seq_ids {
+                let tenant = match &seqs {
+                    Seqs::SeqRefs(seqs) => seqs.iter().find(|s| s.id() == seq_id).and_then(|s| s.sampling_params.lora_tenant.clone()),
+                    Seqs::DecodeVec(seqs) => seqs.iter().find(|s| s.id == seq_id).and_then(|s| s.sampling_params.lora_tenant.clone()),
+                };
+                let Some(tenant) = tenant else { continue }; // no tenant for this seq (the base model)
+                let first_proof = proven.lock().unwrap().insert((seq_id, tenant.clone()));
+                if first_proof {
+                    let count = global_adapter_count(&tenant);
+                    let modules = global_adapter_modules(&tenant);
+                    let layer_count = modules.iter()
+                        .filter_map(|m| m.strip_prefix("layers.").and_then(|rest| rest.split('.').next()))
+                        .collect::<HashSet<_>>()
+                        .len();
+                    crate::log_info!(
+                        "[LoRA] seq {seq_id} tenant '{tenant}' active: {count} adapter module(s) across {layer_count} layer(s), delta will be applied"
+                    );
+                }
+            }
+        }
+        let any_stack = row_stacks.iter().any(|s| !s.is_empty());
+        if distinct_tenants.len() <= 1 && !any_stack {
+            // The single tenant (or no tenant): the thread-local fast path.
+            set_active_tenant(distinct_tenants.first().cloned());
+            set_lora_execution(None);
+        } else {
+            // The multi-tenant batch OR the stacked (additive multi-adapter) case:
+            // the per-row mapping (the LoraExecution). The stacked path is used
+            // when any row carries a non-empty tenant stack.
+            set_active_tenant(None);
+            set_lora_execution(Some(LoraExecution {
+                row_tenants,
+                row_stacks,
+            }));
+        }
+
         #[cfg(all(feature = "cuda", feature = "graph"))]
         {
             let input_batch = input_ids.dim(0)?;
             let require_exact_graph = input_metadata.mamba_slot_mapping.is_some();
-            let can_replay = if require_exact_graph {
-                self.decode_capturer.is_exact_captured(input_batch)
+            // The decode capturer: the per-tenant capturer when a single
+            // tenant is active + a graph was captured for it (the tenant's delta
+            // baked in), otherwise the base capturer (no tenant, or a tenant
+            // with no captured graph). The per-tenant graph is the fast base model
+            // + that tenant's LoRA delta (captured with the tenant active), so
+            // the replay is fast + correct for that tenant.
+            let active_tenant = active_tenant();
+            // Hold the lock across the replay (the capturer is borrowed from the
+            // map, so dropping it early would be a use-after-drop). The guard is dropped at the end of
+            // the block.
+            let mut tenant_capturers = self.tenant_decode_capturers.lock().unwrap_or_else(|e| e.into_inner());
+            let use_tenant_capturer = active_tenant
+                .as_ref()
+                .and_then(|t| tenant_capturers.get(t))
+                .is_some();
+            let capturer = if use_tenant_capturer {
+                // The active_tenant is guaranteed Some here (the use_tenant_capturer
+                // check passed, which requires the tenant to be in the map).
+                tenant_capturers
+                    .get(active_tenant.as_ref().unwrap())
+                    .unwrap()
             } else {
-                self.decode_capturer.is_captured(input_batch)
+                &self.decode_capturer
+            };
+            let can_replay = if require_exact_graph {
+                capturer.is_exact_captured(input_batch)
+            } else {
+                capturer.is_captured(input_batch)
             };
             if !is_prefill && can_replay {
                 let logits = match &self.model {
                     Model::Qwen3_5(model) => {
                         let _guard = model.lock_mamba_cache_for_graph();
-                        self.decode_capturer
-                            .replay(&input_ids, &positions, &input_metadata)?
+                        capturer.replay(&input_ids, &positions, &input_metadata)?
                     }
                     Model::Qwen3_5MoE(model) => {
                         let _guard = model.lock_mamba_cache_for_graph();
-                        self.decode_capturer
-                            .replay(&input_ids, &positions, &input_metadata)?
+                        capturer.replay(&input_ids, &positions, &input_metadata)?
                     }
                     Model::Qwen4(model) => {
                         let _guard = model.lock_mamba_cache_for_graph();
-                        self.decode_capturer
-                            .replay(&input_ids, &positions, &input_metadata)?
+                        capturer.replay(&input_ids, &positions, &input_metadata)?
                     }
                     Model::Qwen3VL(model) => {
                         if let Some(_guard) = model.lock_mamba_cache_for_graph() {
-                            self.decode_capturer
-                                .replay(&input_ids, &positions, &input_metadata)?
+                            capturer.replay(&input_ids, &positions, &input_metadata)?
                         } else {
-                            self.decode_capturer
-                                .replay(&input_ids, &positions, &input_metadata)?
+                            capturer.replay(&input_ids, &positions, &input_metadata)?
                         }
                     }
-                    _ => self
-                        .decode_capturer
-                        .replay(&input_ids, &positions, &input_metadata)?,
+                    _ => capturer.replay(&input_ids, &positions, &input_metadata)?,
                 };
                 let output_ids = self.sample(&logits, seqs, is_prefill)?;
                 return Ok(output_ids);
+            }
+            // The lazy per-tenant capture (R5): when a tenant is active but
+            // has no captured graph (the bounded `warmup_capture` skipped it, or
+            // it was loaded after capture), capture it now on first use so the
+            // subsequent decodes for that tenant are graph-replayed (the fast
+            // path). The capture is one-time per tenant (no repeated
+            // captures); the VRAM is committed only for tenants actually in the
+            // active set.
+            if !is_prefill
+                && !use_tenant_capturer
+                && active_tenant.is_some()
+                && tenant_capturers.get(active_tenant.as_ref().unwrap()).is_none()
+            {
+                let tenant = active_tenant.as_ref().unwrap().clone();
+                let kv_guard = self.get_kv_cache();
+                let kv_pairs = kv_guard.as_pairs();
+                set_active_tenant(Some(tenant.clone()));
+                let wrapper = crate::graph_wrapper!(
+                    &self.model,
+                    &self.device,
+                    {
+                        Qwen3 => EmbedInputs,
+                        Qwen3MoE => EmbedInputs,
+                        Qwen3_5 => EmbedInputs,
+                        Qwen3_5MoE => EmbedInputs,
+                        Qwen4 => EmbedInputs,
+                        LLaMa => EmbedInputs,
+                        LLaMa4 => NoneArg,
+                        Phi4 => EmbedInputs,
+                        GLM4 => EmbedInputs,
+                        GLM4MoE => EmbedInputs,
+                        GLM4MoeLite => EmbedInputs,
+                        DeepSeek => EmbedInputs,
+                        DeepSeekV4 => EmbedInputs,
+                        GLM5 => EmbedInputs,
+                        Mistral3VL => NoneArg,
+                        Gemma3 => NoneArg,
+                        Gemma4 => EmbedInputs,
+                        Qwen3VL => NoneArg,
+                        MiniMax => EmbedInputs,
+                    }
+                );
+                let mut capturer = GraphCapturer::new(
+                    wrapper,
+                    self.graph_capture_max_num_seqs,
+                    self.config.max_model_len.unwrap_or(32768),
+                    self.config.block_size,
+                    self.graph_hidden_size,
+                    #[cfg(feature = "flashinfer")]
+                    &self.flashinfer_kv_params,
+                    matches!(
+                        self.model_type,
+                        ModelType::GLM4MoeLite | ModelType::DeepSeek | ModelType::GLM5
+                    ),
+                );
+                if capturer.capture(&self.device, kv_pairs).is_ok() {
+                    crate::log_info!(
+                        "Captured the per-tenant decode graph for LoRA tenant '{tenant}' (lazy, on first use)"
+                    );
+                    tenant_capturers.insert(tenant.clone(), capturer);
+                }
+                set_active_tenant(None);
+                drop(kv_guard);
             }
         }
 
@@ -1090,7 +2174,7 @@ impl ModelRunner {
                 if input_metadata.is_mla {
                     if fm.mla_decode_plan_info.is_none() {
                         if let Some(params) = self.flashinfer_kv_params {
-                            fm.mla_decode_plan_info = Some(attention_rs::mla::mla_decode_plan(
+                            fm.mla_decode_plan_info = Some(mla_decode_plan(
                                 &self.device,
                                 params.kv_dtype,
                                 &fm.indptr_host,
@@ -1103,7 +2187,7 @@ impl ModelRunner {
                     }
                 } else if fm.decode_plan_info.is_none() {
                     if let Some(params) = self.flashinfer_kv_params {
-                        fm.decode_plan_info = Some(attention_rs::flashinfer::decode_plan(
+                        fm.decode_plan_info = Some(decode_plan(
                             &self.device,
                             params.kv_dtype,
                             params.out_dtype,
@@ -1148,7 +2232,16 @@ impl ModelRunner {
         let _prefill_guard = set_linear_is_prefill(is_prefill);
         let kv_guard = self.get_kv_cache();
         let kv_pairs = kv_guard.as_pairs();
-        let logits = if let Some(drafter) = self.dflash_drafter.as_ref() {
+        // The DFlash drafter is a separate base model (not the LoRA target). When a
+        // LoRA tenant is active, the DFlash draft would not match the LoRA-applied
+        // target (the verify would reject the drafts), so the DFlash path is disabled
+        // for LoRA tenants (fall to the MTP/plain path, which DOES get the
+        // LoRA delta via the wrapped target linears).
+        let dflash_active = self.dflash_drafter.is_some()
+            && active_tenant().is_none()
+            && lora_execution().map_or(true, |exec| exec.distinct_tenants() == 0);
+        let logits = if dflash_active {
+            let drafter = self.dflash_drafter.as_ref().unwrap();
             let target_layer_ids = drafter.target_layer_ids();
             let (logits, hidden_states) = self.model.forward_collecting_layers(
                 &input_ids,
@@ -1213,6 +2306,12 @@ impl ModelRunner {
         let output_ids = self.sample(&logits, seqs, is_prefill)?;
         #[cfg(feature = "nvtx")]
         nvtx::range_pop!();
+        // Two-tier LRU: deactivate the batch's tenants after the
+        // forward (the bank slots freed, the weights stay registered). No-op
+        // when no tenant was activated (the base model, the empty distinct set).
+        for tenant in &distinct_tenants {
+            deactivate_tenant(tenant);
+        }
         Ok(output_ids)
     }
 
@@ -1472,7 +2571,7 @@ impl ModelRunner {
 
             if self.is_mla_model() {
                 if let Some(params) = self.flashinfer_kv_params {
-                    mla_prefill_plan_info = Some(attention_rs::mla::mla_prefill_plan(
+                    mla_prefill_plan_info = Some(mla_prefill_plan(
                         &self.device,
                         &cu_seqlens_q_host_u32,
                         &indptr_host,
@@ -1487,7 +2586,7 @@ impl ModelRunner {
 
             if !self.is_mla_model() {
                 if let Some(params) = self.flashinfer_kv_params {
-                    prefill_plan_info = Some(attention_rs::flashinfer::prefill_plan(
+                    prefill_plan_info = Some(prefill_plan(
                         &self.device,
                         &cu_seqlens_q_host_u32,
                         &indptr_host,
@@ -1808,12 +2907,12 @@ impl ModelRunner {
 
                 let sampling = if user_wants_greedy {
                     if self.is_first_rank && seqs[0].num_cached_tokens == 0 {
-                        crate::log_warn!("Using greedy decoding (temperature=0.0)");
+                        crate::log_info!("Using greedy decoding (temperature=0.0)");
                     }
                     Sampling::ArgMax
                 } else if has_user_config {
                     if self.is_first_rank && seqs[0].num_cached_tokens == 0 {
-                        crate::log_warn!(
+                        crate::log_info!(
                             "Using user's sampling params: temp={:?}, top_k={:?}, top_p={:?}, freq_penalty={:?}, pres_penalty={:?}",
                             user_params.temperature,
                             user_params.top_k,
@@ -1830,7 +2929,7 @@ impl ModelRunner {
                 } else if has_valid_sampling_cfg {
                     let cfg = self.config.generation_cfg.as_ref().unwrap();
                     if self.is_first_rank && seqs[0].num_cached_tokens == 0 {
-                        crate::log_warn!(
+                        crate::log_info!(
                             "Using sampling from generation_config: temp={:?}, top_k={:?}, top_p={:?}, freq_penalty={:?}, pres_penalty={:?}",
                             cfg.temperature,
                             cfg.top_k,
@@ -1911,14 +3010,71 @@ impl ModelRunner {
             logits.to_owned()
         };
 
-        let guided_requests = guided_decoding_requests(&seqs, &seq_ids);
-        let guided_positions: Vec<usize> = guided_requests
+        // Apply the active anti-loop kicks (the sampling constraint, the per-row
+        // penalty on the logits before sampling). No-op when no kick is active.
+        let logits = self.apply_loop_kicks(&logits, &seq_ids);
+
+        // Apply the reasoning-budget promotion (the sampling bias on the
+        // end-of-reasoning token, not the grammar mask). No-op when no
+        // sequence has a budget + a reasoning end token.
+        let logits = self.apply_reasoning_bias(&logits, &seqs, &seq_ids);
+
+        let all_requests = guided_decoding_requests(&seqs, &seq_ids);
+        let guided_positions: Vec<usize> = all_requests
             .iter()
             .enumerate()
             .filter_map(|(index, request)| request.grammar.is_some().then_some(index))
             .collect();
         let tokens = if guided_positions.is_empty() {
-            self.sample_processed_logits(&logits, &cached_params.sampling)?
+            if qos_enabled() && !is_prefill {
+                // The QoS-gated per-sequence sampling (the §2.4, the additive path): each
+                // sequence samples with its own strategy (the per-batch temperature / top_p /
+                // top_k), instead of the single shared cached_params strategy.
+                let (temperature_d, top_p_d, top_k_d) =
+                    Self::resolve_perseq_sampling(&seqs, &logits)?;
+                self.logit_processor
+                    .sample_with_strategy_perseq(&logits, &temperature_d, &top_p_d, &top_k_d)?
+            } else {
+                self.sample_processed_logits(&logits, &cached_params.sampling)?
+            }
+        } else if vob_sampling() {
+            // The §2.3 VOB-bitset sampling path (the 8× less data than the F32 mask).
+            // The `build_vob_words` computes the per-seq VOB bitset (the compact allowed-token
+            // set), the `sample_with_vob` runs it via the fused bitwise-AND sampler (the no
+            // F32 mask round-trip). The VOB path is selected when the grammar is active (the
+            // `guided_positions` is non-empty) + the `XINFER_VOB_SAMPLING` env is set.
+            let vob_words = self
+                .guided_decoding
+                .build_vob_words(&all_requests, logits.dim(1)?, logits.device())?;
+            // The QoS contract: when QoS is active, each sequence samples with its own
+            // per-request strategy (the temperature / top_p / top_k from the QoS
+            // controller) fused with the VOB grammar mask in one kernel pair (the
+            // `sample_with_vob_perseq`). Without QoS, the shared base strategy is used
+            // (the `sample_with_vob`, the prior behavior). This is what makes the
+            // per-sequence-accurate sampling hold for grammar-constrained (the
+            // agentic tool-calling) requests, not just the unguided ones.
+            let tokens = if qos_enabled() && !is_prefill {
+                let (temperature_d, top_p_d, top_k_d) =
+                    Self::resolve_perseq_sampling(&seqs, &logits)?;
+                self.logit_processor.sample_with_vob_perseq(
+                    &logits,
+                    vob_words.as_ref(),
+                    &temperature_d,
+                    &top_p_d,
+                    &top_k_d,
+                )?
+            } else {
+                self.logit_processor.sample_with_vob(
+                    &logits,
+                    &cached_params.sampling,
+                    vob_words.as_ref(),
+                )?
+            };
+            // The single FSM advance happens in the gate (the `gate_commit`, the
+            // seal). The sample site does NOT commit + does NOT read the ff run
+            // (the `compute_mask` already advanced the parser once to build the
+            // singleton VOB; a second advance here desynced the committed stream).
+            tokens
         } else {
             let guided_indices = Tensor::from_vec(
                 guided_positions.iter().map(|&index| index as u32).collect(),
@@ -1928,23 +3084,92 @@ impl ModelRunner {
             let original_guided_logits = logits.index_select(&guided_indices, 0)?;
             let guided_requests: Vec<_> = guided_positions
                 .iter()
-                .map(|&index| guided_requests[index])
+                .map(|&index| all_requests[index])
                 .collect();
-            let (guided_logits, guided_step) = self
-                .guided_decoding
-                .apply(&original_guided_logits, &guided_requests)?;
-            let sample_logits = if guided_positions.len() == seq_ids.len() {
-                guided_logits
+            let guided_tokens: Vec<u32> = if spec_mask_offload() {
+                // GPU offload: build mask directly (single compute_mask_or_eos call).
+                // Do NOT call apply() here - it consumes ff_tokens_cache as a side effect,
+                // causing the second compute_mask_or_eos in build_allow_mask to see a
+                // different parser state. The FSM commit for the produced token is done
+                // once, at the terminal ingress (gate_commit), just before the append.
+                if vob_sampling() {
+                    // VOB bitset path: 8x less data than F32 mask.
+                    let vob_words = self
+                        .guided_decoding
+                        .build_vob_words_flat(&all_requests, logits.dim(1)?)
+                        .map(|words| {
+                            // The flat buffer is laid out as [batch, ceil(vocab/32)]
+                            // (build_vob_words_flat allocates the ceil width). The
+                            // reshape must use the SAME ceil width, or a vocab not
+                            // divisible by 32 misaligns every row after the first
+                            // (the kernel reads vob + b*ceil(V/32), the sampler
+                            // validates vw == V.div_ceil(32)).
+                            candle_core::Tensor::from_vec(
+                                words,
+                                (all_requests.len(), logits.dim(1)?.div_ceil(32)),
+                                logits.device(),
+                            )
+                        })
+                        .transpose()?;
+                    let tokens = self.logit_processor.sample_with_vob(
+                        &logits,
+                        &cached_params.sampling,
+                        vob_words.as_ref(),
+                    )?;
+                    // The sample site does NOT read the ff run (the `compute_mask`
+                    // already advanced the parser once; the gate is the single commit).
+                    tokens
+                } else {
+                    let mask = self
+                        .guided_decoding
+                        .build_allow_mask(&all_requests, logits.dim(1)?, logits.device())?;
+                    // A None mask is safe here: build_allow_mask now panics on any
+                    // grammar-active row that FAILS to produce a mask (R5), so a None
+                    // return means either no row has a grammar, or every grammar row
+                    // genuinely allows all tokens (the mask_allows_all, the no gating
+                    // needed). Both are correct to sample unmasked.
+                    let tokens = if qos_enabled() {
+                        // the QoS-gated per-sequence strategy (the additive path): each row
+                        // samples with its own temperature / top_p / top_k.
+                        let (temperature_d, top_p_d, top_k_d) =
+                            Self::resolve_perseq_sampling(&seqs, &logits)?;
+                        match mask.as_ref() {
+                            Some(m) => self.logit_processor.sample_with_strategy_perseq_masked(
+                                &logits, m, &temperature_d, &top_p_d, &top_k_d,
+                            )?,
+                            None => self.logit_processor.sample_with_strategy_perseq(
+                                &logits, &temperature_d, &top_p_d, &top_k_d,
+                            )?,
+                        }
+                    } else {
+                        self.logit_processor.sample_with_strategy_masked(
+                            &logits,
+                            &cached_params.sampling,
+                            mask.as_ref(),
+                        )?
+                    };
+                    // The sample site does NOT read the ff run (the `compute_mask`
+                    // already advanced the parser once; the gate is the single commit).
+                    tokens
+                }
             } else {
-                let guided_delta = (&guided_logits - &original_guided_logits)?;
-                logits.index_add(&guided_indices, &guided_delta, 0)?
+                // Original path: apply() computes masked logits via index_add.
+                let (guided_logits, _guided_step) = self
+                    .guided_decoding
+                    .apply(&original_guided_logits, &guided_requests)?;
+                let sample_logits = if guided_positions.len() == seq_ids.len() {
+                    guided_logits
+                } else {
+                    let guided_delta = (&guided_logits - &original_guided_logits)?;
+                    logits.index_add(&guided_indices, &guided_delta, 0)?
+                };
+                let tokens =
+                    self.sample_processed_logits(&sample_logits, &cached_params.sampling)?;
+                // The sample site does NOT read the ff run (the `apply()` ->
+                // `compute_mask` already advanced the parser once; the gate is the single commit).
+                tokens
             };
-            let mut tokens =
-                self.sample_processed_logits(&sample_logits, &cached_params.sampling)?;
-            self.guided_decoding
-                .apply_fast_forward(&seq_ids, &mut tokens);
-            self.guided_decoding.commit(&seq_ids, &tokens, guided_step);
-            tokens
+            guided_tokens
         };
 
         // Track tokens for sequences when penalties are enabled
@@ -1985,6 +3210,16 @@ impl ModelRunner {
         }
     }
 
+    /// The per-phase token tally (the `[reasoning, text, tool_call]` breakdown) for a seq,
+    /// read from the runner's `GuidedDecoding` (the `GuidanceState.phase_token_counts`).
+    /// The caller (the engine's `notify_runner_finished`) must read this BEFORE
+    /// `finished` (which removes the seq's `GuidanceState`), then stamp it onto the
+    /// sequence's `sched_stats` (the Decoded summary + the /metrics export). The
+    /// `[0; 3]` when the seq had no grammar (the unguided, the no per-phase breakdown).
+    pub fn phase_token_counts(&self, id: usize) -> [usize; 3] {
+        self.guided_decoding.phase_token_counts(id)
+    }
+
     pub fn get_model_vocab_size(&self) -> usize {
         match &self.model {
             Model::Qwen3(model) => model.get_vocab_size(),
@@ -2022,6 +3257,93 @@ impl ModelRunner {
         let kv_pairs = kv_cache_lock.as_pairs();
         self.decode_capturer.capture(&self.device, kv_pairs)?;
 
+        // The per-tenant decode graphs (the LoRA + the CUDA graph): for each
+        // loaded LoRA tenant, capture a dedicated decode graph with that tenant's
+        // delta baked in (the tenant set active during the capture, so the
+        // wrapped linears' `apply_lora_delta` branch is taken + frozen into the
+        // graph). The base graph (captured above, no tenant active) serves
+        // the no-tenant requests. Each tenant graph is stored in
+        // `tenant_decode_capturers`, keyed by the tenant id, so the decode path
+        // can select the matching graph at replay time.
+        #[cfg(all(feature = "cuda", feature = "graph"))]
+        {
+            // The per-tenant graph capture is bounded by the active set (the
+            // `max_active` bank slots), not the loaded set (avoiding the O(tenants)
+            // unbounded capture that exhausts VRAM or stalls boot, the D5 defect).
+            // The tenants beyond the cap are captured lazily on first use (the
+            // runner falls back to eager for an uncaptured tenant, the prior
+            // behavior), so VRAM is only committed for tenants actually in the
+            // active set.
+            let (tenant_names, max_active) = {
+                let reg = self.lora_registry.lock().unwrap_or_else(|e| e.into_inner());
+                (reg.tenant_names(), reg.max_active())
+            };
+            let capture_limit = if max_active > 0 {
+                max_active
+            } else {
+                tenant_names.len()
+            };
+            for tenant in tenant_names.iter().take(capture_limit) {
+                set_active_tenant(Some(tenant.clone()));
+                let wrapper = crate::graph_wrapper!(
+                    &self.model,
+                    &self.device,
+                    {
+                        Qwen3 => EmbedInputs,
+                        Qwen3MoE => EmbedInputs,
+                        Qwen3_5 => EmbedInputs,
+                        Qwen3_5MoE => EmbedInputs,
+                        Qwen4 => EmbedInputs,
+                        LLaMa => EmbedInputs,
+                        LLaMa4 => NoneArg,
+                        Phi4 => EmbedInputs,
+                        GLM4 => EmbedInputs,
+                        GLM4MoE => EmbedInputs,
+                        GLM4MoeLite => EmbedInputs,
+                        DeepSeek => EmbedInputs,
+                        DeepSeekV4 => EmbedInputs,
+                        GLM5 => EmbedInputs,
+                        Mistral3VL => NoneArg,
+                        Gemma3 => NoneArg,
+                        Gemma4 => EmbedInputs,
+                        Qwen3VL => NoneArg,
+                        MiniMax => EmbedInputs,
+                    }
+                );
+                let mut capturer = GraphCapturer::new(
+                    wrapper,
+                    self.graph_capture_max_num_seqs,
+                    self.config.max_model_len.unwrap_or(32768),
+                    self.config.block_size,
+                    self.graph_hidden_size,
+                    #[cfg(feature = "flashinfer")]
+                    &self.flashinfer_kv_params,
+                    matches!(
+                        self.model_type,
+                        ModelType::GLM4MoeLite | ModelType::DeepSeek | ModelType::GLM5
+                    ),
+                );
+                if capturer.capture(&self.device, kv_pairs).is_ok() {
+                    crate::log_info!(
+                        "Captured the per-tenant decode graph for LoRA tenant '{tenant}'"
+                    );
+                    self.tenant_decode_capturers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(tenant.clone(), capturer);
+                }
+            }
+            if capture_limit < tenant_names.len() {
+                crate::log_info!(
+                    "LoRA tenant graph capture bounded to {} of {} loaded tenants (the active set); the remaining {} are captured lazily on first use",
+                    capture_limit,
+                    tenant_names.len(),
+                    tenant_names.len() - capture_limit
+                );
+            }
+            set_active_tenant(None);
+        }
+
         if self.mtp_num_speculative > 0 {
             // self.decode_capturer.model.sync()?;
             if let Some(mtp_cap) = &mut self.mtp_capturer {
@@ -2030,8 +3352,14 @@ impl ModelRunner {
                 } else {
                     "MTP"
                 };
+                // Capture a verify graph for EVERY draft length 1..=mtp_num_speculative
+                // (the verify_len = k + 1 for each k). The dynamic-K path (the
+                // per-seq spec_k in 0..=mtp_num_speculative) then always has a
+                // captured graph to replay (the no a non-graph forward fallback).
+                // Each length is its own capture session (the start_capture/forward/
+                // end_capture), stored in the outputs BTreeMap keyed by verify_len.
                 crate::log_info!(
-                    "Capturing {} verify graphs for up to {} draft tokens...",
+                    "Capturing {} verify graphs for K = 1..={}",
                     label,
                     self.mtp_num_speculative
                 );
@@ -2051,10 +3379,10 @@ impl ModelRunner {
     }
 
     pub fn swap_kvcache(&self, mappings: HashMap<usize, usize>, swap_in: bool) -> Result<bool> {
-        let tq_mode = attention_rs::get_turboquant_mode();
+        let tq_mode = get_turboquant_mode();
         let tq_full = matches!(
             tq_mode,
-            Some(attention_rs::TurboquantMode::Turbo4) | Some(attention_rs::TurboquantMode::Turbo3)
+            Some(TurboquantMode::Turbo4) | Some(TurboquantMode::Turbo3)
         );
 
         if !tq_full {
@@ -2096,7 +3424,7 @@ impl ModelRunner {
             let num_layers = cpu_tq.len();
             for layer_idx in 0..num_layers {
                 let cpu_layer = &cpu_tq[layer_idx];
-                attention_rs::with_turboquant_layer(layer_idx, |gpu_layer, _| -> Result<()> {
+                with_turboquant_layer(layer_idx, |gpu_layer, _| -> Result<()> {
                     if swap_in {
                         cache::swap_blocks(&cpu_layer.v_absmax, &gpu_layer.v_absmax, &mappings)?;
                         cache::swap_blocks(&cpu_layer.v_quant, &gpu_layer.v_quant, &mappings)?;
@@ -2254,7 +3582,7 @@ impl ModelRunner {
 
 #[cfg(test)]
 mod tests {
-    use super::{guided_decoding_requests, Seqs};
+    use super::{guided_decoding_requests, reasoning_bias_value, reasoning_budget_exhausted, Seqs};
     use crate::core::sequence::DecodeSequence;
     use crate::utils::config::SamplingParams;
     use llguidance::api::TopLevelGrammar;
@@ -2275,6 +3603,8 @@ mod tests {
             block_table_last: 0,
             block_tables: vec![0],
             sampling_params,
+            spec_k: 0,
+            reasoning_token_count: 0,
         }
     }
 
@@ -2300,5 +3630,47 @@ mod tests {
         assert_eq!(requests[3].seq_id, 13);
         assert!(requests[3].grammar.is_some());
         assert_eq!(requests[3].reasoning_end_ids, &[7, 8]);
+    }
+
+    /// The reasoning-budget promotion ramp (the pure function, the no the runner
+    /// setup). The inclusive: the bias is 0 when the budget is far, ramps up
+    /// quadratically in the last quarter, + is 10.0 when the budget is
+    /// exhausted. The exclusive: a zero budget is always 0 (no steering).
+    #[test]
+    fn reasoning_bias_value_ramp() {
+        // The zero budget: no steering.
+        assert_eq!(reasoning_bias_value(0, 0), 0.0);
+        assert_eq!(reasoning_bias_value(5, 0), 0.0);
+        // The budget far (the count well under the threshold): no steering.
+        // The budget=100, the threshold=25, the count=0 → the remaining=100 > 25 → 0.0.
+        assert_eq!(reasoning_bias_value(0, 100), 0.0);
+        assert_eq!(reasoning_bias_value(50, 100), 0.0); // the remaining=50 > 25
+        // The ramp zone (the count in the last quarter): the quadratic ramp.
+        // The budget=100, the threshold=25. The count=75 → the remaining=25 → threshold → t=0 → 0.0.
+        assert_eq!(reasoning_bias_value(75, 100), 0.0);
+        // The count=87 → the remaining=13, the t=(25-13)/(25-1)=12/24=0.5 → 10*0.25=2.5.
+        assert!((reasoning_bias_value(87, 100) - 2.5).abs() < 1e-5, "the ramp midpoint");
+        // The count=99 → the remaining=1, the t=(25-1)/24=1.0 → 10*1.0=10.0.
+        assert!((reasoning_bias_value(99, 100) - 10.0).abs() < 1e-5, "the ramp top");
+        // The budget exhausted (the count >= the budget): the force (the 10.0).
+        assert_eq!(reasoning_bias_value(100, 100), 10.0);
+        assert_eq!(reasoning_bias_value(150, 100), 10.0);
+    }
+
+    /// The reasoning-budget exhaustion check (the hard-force trigger). The inclusive:
+    /// the count at or above the budget is exhausted (the force fires). The
+    /// exclusive: the count below the budget is not exhausted (the soft ramp),
+    /// + a zero budget is never exhausted (no steering).
+    #[test]
+    fn reasoning_budget_exhausted_triggers_hard_force() {
+        // The inclusive: count >= budget is exhausted.
+        assert!(reasoning_budget_exhausted(32, 32), "count == budget is exhausted");
+        assert!(reasoning_budget_exhausted(50, 32), "count > budget is exhausted");
+        // The exclusive: count < budget is not exhausted.
+        assert!(!reasoning_budget_exhausted(31, 32), "count just under the budget is not exhausted");
+        assert!(!reasoning_budget_exhausted(0, 32), "count 0 is not exhausted");
+        // The zero budget is never exhausted (no steering configured).
+        assert!(!reasoning_budget_exhausted(0, 0), "a zero budget is never exhausted");
+        assert!(!reasoning_budget_exhausted(5, 0), "a zero budget is never exhausted");
     }
 }

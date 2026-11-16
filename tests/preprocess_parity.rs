@@ -22,7 +22,7 @@ use candle_core::DType;
 
 use xinfer::core::engine::LLMEngine;
 use xinfer::utils::chat_template::Message;
-use xinfer::utils::config::{EngineConfig, SamplingParams};
+use xinfer::utils::config::{EngineConfig, LoraConfig, SamplingParams};
 
 fn integration_enabled() -> bool {
     std::env::var("XINFER_INTEGRATION_TEST")
@@ -37,6 +37,7 @@ fn build_econfig() -> EngineConfig {
         .unwrap_or(0);
     EngineConfig::new(
         Some("Qwen/Qwen3-0.6B".to_string()), // model_id
+        None,                                // reasoning_grammars
         None,                                // weight_path
         None,                                // weight_file
         None,                                // hf_token
@@ -76,6 +77,7 @@ fn build_econfig() -> EngineConfig {
         false,                               // enable_tool_grammar
         None,                                // num_speculative_tokens
         None,                                // draft_model
+        LoraConfig::default(),        // lora
     )
 }
 

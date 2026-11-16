@@ -7,10 +7,12 @@ pub mod parser;
 pub mod server;
 pub mod streaming;
 use crate::core::engine::LLMEngine;
+use crate::telemetry::Telemetry;
 use crate::server::streaming::Streamer;
 use crate::transfer::PdRole;
 use crate::utils::chat_template::Message;
 use crate::utils::config::{EngineConfig, SamplingParams};
+use crate::utils::env::qos_enabled;
 use crate::utils::guidance::GuidanceTokens;
 use crate::utils::image::{
     compute_tokens_per_image, get_tensor_raw_data, load_image_from_base64, load_image_from_url,
@@ -109,6 +111,15 @@ pub struct ChatCompletionRequest {
     /// Values: "none", "low", "medium", "high", or "xhigh".
     #[serde(default, alias = "reasoning")]
     pub reasoning_effort: Option<String>,
+    /// The reasoning token budget (the max reasoning tokens before the model is
+    /// steered to the end-of-reasoning token). When set, the runner applies a
+    /// sampling bias to the end-of-reasoning token that ramps up as the
+    /// reasoning count approaches this budget (the smooth transition, not the
+    /// hard grammar cutoff). The `None` means no budget (the unbounded
+    /// reasoning, the prior behavior). Aliased as `thinking_budget` for the
+    /// OpenAI-compatible clients.
+    #[serde(default, alias = "thinking_budget")]
+    pub reasoning_budget: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,6 +284,18 @@ pub struct ResponseFormat {
     pub format_type: String,
     #[serde(default)]
     pub json_schema: Option<ResponseFormatJsonSchema>,
+    /// The regex pattern (the `response_format.type == "regex"`).
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// The allowed choices (the `response_format.type == "choice"`).
+    #[serde(default)]
+    pub choices: Option<Vec<String>>,
+    /// The raw grammar body (the `response_format.type == "grammar"`).
+    #[serde(default)]
+    pub grammar: Option<String>,
+    /// The grammar dialect (the `lark` default).
+    #[serde(default)]
+    pub grammar_type: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -898,9 +921,48 @@ pub struct Args {
     #[arg(long, default_value = None)]
     pub draft_model: Option<String>,
 
+    /// LoRA adapter source (HuggingFace id or local directory), repeatable. Each
+    /// occurrence is a `NAME=SOURCE` pair (for example
+    /// `--lora finance=/adapters/finance` or `--lora legal=hf-ai/legal-qa-lora`).
+    /// The name is the API-facing adapter key (used as `model: ":name` in
+    /// requests); the source is resolved by the common model loader (HF download    /// download, cache, or local directory). When absent, no LoRA is loaded and
+    /// the engine runs the base model with zero overhead.
+    #[arg(long = "lora", num_args = 1.., default_value = None)]
+    pub lora: Vec<String>,
+
+    /// Maximum number of concurrently resident LoRA adapters.
+    #[arg(long, default_value = None)]
+    pub lora_max_tenants: Option<usize>,
+
+    /// Maximum number of distinct LoRA tenants in a single batch.
+    #[arg(long, default_value = None)]
+    pub lora_max_active: Option<usize>,
+
+    /// Maximum resident LoRA adapter bytes (GPU memory bound).
+    #[arg(long, default_value = None)]
+    pub lora_max_bytes: Option<u64>,
+
+    /// LoRA eviction policy: "lru" (default) or "fifo".
+    #[arg(long, default_value = None)]
+    pub lora_eviction_policy: Option<String>,
+
+    /// Pinned LoRA tenants that are never evicted (SLA guarantee). Repeatable.
+    #[arg(long = "lora-pin", num_args = 1.., default_value = None)]
+    pub lora_pin: Vec<String>,
+
+    /// Allow an unknown adapter name to fall back to the base model. When false
+    /// (the default), an unknown adapter name returns a 404.
+    #[arg(long, default_value = "false")]
+    pub lora_allow_base_fallback: bool,
+
     /// Enable grammar-based generation: tool grammar, structured outputs, and client constraints
     #[arg(long, default_value = "false")]
     pub enable_tool_grammar: bool,
+
+    /// Path to a user-defined reasoning-grammar YAML file (the levels map to inner
+    /// Lark expressions). Loaded into the global registry at startup.
+    #[arg(long, default_value = None)]
+    pub reasoning_grammars: Option<String>,
 }
 
 impl Args {
@@ -1513,6 +1575,10 @@ pub async fn run_server(
     let has_vision = Arc::new(has_vision);
     let exposed_model_id = resolve_engine_model_id(&econfig).unwrap_or_else(|| model_name.clone());
     let exposed_max_model_len = resolved_max_model_len;
+    // The LoRA adapter names (the /v1/models listing). The base model +
+    // each adapter (the composite `base:adapter` id) are listed so the client can
+    // discover the selectable names. The empty when no adapter is loaded.
+    let lora_adapter_names: Vec<String> = econfig.lora.adapters.iter().map(|(name, _)| name.clone()).collect();
 
     let is_pd_server = if let Some(cfg) = &econfig.pd_config {
         matches!(cfg.role, PdRole::Server)
@@ -1571,22 +1637,44 @@ pub async fn run_server(
                 } else {
                     vec!["text", "embedding"]
                 };
+                // The base model + each LoRA adapter (the composite `base:adapter` id).
+                // The client selects the adapter via the `model` field (the
+                // `base:adapter` form); the base alone has no adapter. Each adapter
+                // entry carries a `parent` field (the base model id, the vLLM/SGLang
+                // convention) so the adapter-to-base relationship is explicit. Any
+                // subset of the listed adapters may be composed additively via the
+                // `base:a+b` model form (the multi-adapter delta).
+                let mut data = vec![json!({
+                    "id": exposed_model_id,
+                    "object": "model",
+                    "created": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as i64,
+                    "owned_by": "xinfer",
+                    "permission": [],
+                    "modalities": m,
+                    "max_model_len": exposed_max_model_len,
+                    "parent": null,
+                })];
+                for adapter_name in &lora_adapter_names {
+                    data.push(json!({
+                        "id": format!("{exposed_model_id}:{adapter_name}"),
+                        "object": "model",
+                        "created": std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as i64,
+                        "owned_by": "xinfer",
+                        "permission": [],
+                        "modalities": m,
+                        "max_model_len": exposed_max_model_len,
+                        "parent": exposed_model_id,
+                    }));
+                }
                 Json(json!({
                     "object": "list",
-                    "data": [
-                        {
-                            "id": exposed_model_id,
-                            "object": "model",
-                            "created": std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
-                                .as_millis() as i64,
-                            "owned_by": "xinfer",
-                            "permission": [],
-                            "modalities": m,
-                            "max_model_len": exposed_max_model_len,
-                        }
-                    ]
+                    "data": data
                 }))
             }),
         )
@@ -1599,8 +1687,40 @@ pub async fn run_server(
         )
         .route("/v1/embeddings", post(server::create_embeddings))
         .route("/v1/usage", get(server::get_usage))
+        .route("/v1/lora", get(server::list_lora_adapters))
+        .route("/v1/lora/load", post(server::load_lora_adapter))
+        .route("/v1/lora/unload", post(server::unload_lora_adapter))
         .route("/tokenize", post(server::tokenize))
         .route("/detokenize", post(server::detokenize))
+        // The Prometheus /metrics endpoint (the QoS-gated, the no the endpoint when
+        // QoS is off). The scrape returns the global counters (the cumulative), the
+        // per-seq gauges (the 60s aging), the scheduler resource gauges (the KV/mamba/
+        // swap occupancy), + the static build info. The QoS controller's live gauges
+        // (the gain/ITL/histogram) are published by the periodic background task.
+        .route(
+            "/metrics",
+            get(|state: axum::extract::State<std::sync::Arc<ServerData>>| async move {
+                if !qos_enabled() {
+                    return (
+                        axum::http::StatusCode::NOT_FOUND,
+                        "the /metrics endpoint is only available when QoS is enabled",
+                    )
+                        .into_response();
+                }
+                // The publish the live QoS + scheduler resource gauges to the
+                // registry before the scrape (the no the values). The monolith
+                // engine calls publish_telemetry directly (the no the actor
+                // branch's fire-and-forget SchedMessage::PublishTelemetry RPC,
+                // which was the F-QoS-3 stale-gauges defect).
+                state.engine.read().publish_telemetry();
+                let body = Telemetry::global().scrape();
+                axum::http::Response::builder()
+                    .header(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+                    .into_response()
+            }),
+        )
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024)) // 100MB body size limit
         .layer(cors)
         .with_state(Arc::new(server_data));
@@ -1990,7 +2110,9 @@ mod tests {
             reasoning_end_ids: vec![102],
             tool_call_start_ids: Vec::new(),
             tool_call_end_ids: Vec::new(),
+            newline_tokens: Vec::new(),
             add_bos_token: false,
+            add_eos_token: false,
         };
 
         normalize_reasoning_controls(&mut params, &guidance_tokens);
@@ -2012,7 +2134,9 @@ mod tests {
             reasoning_end_ids: Vec::new(),
             tool_call_start_ids: Vec::new(),
             tool_call_end_ids: Vec::new(),
+            newline_tokens: Vec::new(),
             add_bos_token: false,
+            add_eos_token: false,
         };
 
         normalize_reasoning_controls(&mut params, &guidance_tokens);
@@ -2033,7 +2157,9 @@ mod tests {
             reasoning_end_ids: vec![102],
             tool_call_start_ids: Vec::new(),
             tool_call_end_ids: Vec::new(),
+            newline_tokens: Vec::new(),
             add_bos_token: false,
+            add_eos_token: false,
         };
 
         normalize_reasoning_controls(&mut params, &guidance_tokens);

@@ -1,4 +1,5 @@
 // src/core/sequence.rs
+use crate::core::qos::{QosClass, SchedSeqStats};
 use crate::utils::config::SamplingParams;
 use crate::utils::image::ImageData;
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,35 @@ pub struct Sequence {
     pub is_tool_call_end: bool,
     pub hit_stop_sequence: bool,
     pub stop_sequence: Option<String>,
+    /// QoS class (Latency vs Throughput), set at request arrival; drives priority
+    /// admission, class-weighted chunk sizing, and reservations.
+    #[serde(default)]
+    pub qos_class: QosClass,
+    /// Per-sequence scheduling/contention stats, accumulated by the scheduler and
+    /// reported at sequence end. Owned on the sequence (no locks).
+    #[serde(default)]
+    pub sched_stats: SchedSeqStats,
+    /// The adaptive prefill chunk size stamped by the scheduler for this step
+    /// (`None` = use the static `effective_prefill_chunk_size`). Travels with the
+    /// sequence clone across the process boundary so the runner's `prepare_prefill`
+    /// and the scheduler's `filter_prefill_finished` agree on how many tokens were
+    /// processed this step.
+    #[serde(default)]
+    pub active_prefill_chunk: Option<usize>,
+    /// The per-seq dynamic speculative-draft K for this step (the no global K).
+    /// Set by the scheduler's `prepare_step_view` (the per-seq knee of the rolling
+    /// prefix-acceptance curve); travels with the sequence clone + the `DecodeSequence`
+    /// IPC so the runner drafts exactly this many tokens (the no fixed ceiling).
+    /// 0 = SD not enabled for this seq (the plain decode).
+    #[serde(default)]
+    pub spec_k: usize,
+    /// The count of reasoning tokens admitted so far (the `Reasoning` phase only).
+    /// Owned by the engine's `Sequence`, stamped onto the `DecodeSequence` clone
+    /// at `prepare_step_view` (the same pattern as `spec_k`). The runner reads
+    /// this (not the optional `GuidanceState`) so the reasoning budget is live
+    /// on every sampling path (the MTP, DFlash, plain).
+    #[serde(default)]
+    pub reasoning_token_count: usize,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -63,6 +93,16 @@ pub struct DecodeSequence {
     pub block_table_last: u32,
     pub block_tables: Vec<u32>,
     pub sampling_params: SamplingParams,
+    /// The per-seq dynamic speculative-draft K for this step (the no global K).
+    /// 0 = SD not enabled (the plain decode).
+    #[serde(default)]
+    pub spec_k: usize,
+    /// The count of reasoning tokens admitted so far (the `Reasoning` phase only).
+    /// Stamped by the engine at `prepare_step_view` (the same pattern as `spec_k`).
+    /// The runner reads this for the reasoning-budget check (the no the optional
+    /// `GuidanceState`, which is not populated on the MTP/spec-decode path).
+    #[serde(default)]
+    pub reasoning_token_count: usize,
 }
 
 impl DecodeSequence {
@@ -79,6 +119,8 @@ impl DecodeSequence {
             block_table_last,
             block_tables: sequence.block_table.clone(),
             sampling_params: sequence.sampling_params.clone(),
+            spec_k: sequence.spec_k,
+            reasoning_token_count: sequence.reasoning_token_count,
         }
     }
 
@@ -187,6 +229,11 @@ impl Sequence {
             is_tool_call_end: false,
             hit_stop_sequence: false,
             stop_sequence: None,
+            qos_class: QosClass::default(),
+            sched_stats: Default::default(),
+            active_prefill_chunk: None,
+            spec_k: 0,
+            reasoning_token_count: 0,
         }
     }
 
@@ -393,8 +440,8 @@ mod tests {
         let mut seq = test_sequence(10_000);
         seq.mamba_prefix_warmup_tokens = Some(5_824);
 
-        let encoded = bincode::serialize(&seq).unwrap();
-        let decoded: Sequence = bincode::deserialize(&encoded).unwrap();
+        let encoded = rmp_serde::to_vec(&seq).unwrap();
+        let decoded: Sequence = rmp_serde::from_slice(&encoded).unwrap();
 
         assert_eq!(decoded.len(), seq.len());
         assert_eq!(decoded.mamba_prefix_warmup_tokens, None);

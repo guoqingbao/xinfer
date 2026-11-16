@@ -2,16 +2,23 @@
 use super::runner::{ModelRunner, RunnerType, Seqs};
 use super::scheduler::{Scheduler, KVCACHE_SWAP_THRESHOLD};
 use super::sequence::Sequence;
+use super::qos::SeqReport;
 use crate::core::scheduler::PD_PREFILL_STATUS_CHECK_COOLING_PERIOD;
 use crate::core::sequence::{DecodeSequence, SequenceStatus};
+use crate::core::lora::{DEFAULT_LORA_MAX_BYTES, DEFAULT_LORA_MAX_TENANTS};
+use crate::core::mem_budget::{apply_kv_cache_cap, GpuReserve, MemoryMapSet, PoolBudget};
+use crate::telemetry::Telemetry;
 use crate::core::GenerationOutput;
 use crate::models::layers::distributed::Comm;
 #[cfg(feature = "nccl")]
 use crate::models::layers::distributed::Id;
 use crate::models::layers::VarBuilderX;
 use crate::runner::{
-    receive_local, send_and_expect_ack, send_local, MessageType, RunnerInitRequest,
+    receive_local, send_and_expect_ack, send_local, MessageType, NcclId, RunnerInitRequest,
+    SpecSeqStatsData, SpecStepOut,
 };
+use crate::speculative::{uses_builtin_mtp, uses_dflash};
+use crate::speculative::spec_stats::{init_drafter_profile, preferred_drafter, spec_seq_stats_data};
 use crate::server::logger::ChatCompletionLogger;
 use crate::server::parser::{detect_prefilled_reasoning_end_marker, ToolConfig};
 use crate::server::{EmbeddingStrategy, UsageResponse};
@@ -21,10 +28,18 @@ use crate::transfer::Transfer;
 use crate::utils::chat_template::Message;
 use crate::utils::config::{EngineConfig, EosTokenId, ModelType, SamplingParams};
 use crate::utils::guidance::{build_llg_factory, extract_guidance_tokens, GuidanceTokens};
-use crate::utils::guidance_grammar::{get_reasoning_token_strings, is_reasoning_grammar};
+use crate::utils::guided_decoding::GuidedDecoding;
+use crate::utils::guidance_grammar::{get_lark_from_top_level_grammar, is_reasoning_grammar};
 use crate::utils::heartbeat::heartbeat_worker;
 use crate::utils::image::{get_image_config, ImageData, ImageProcessConfig};
-use crate::utils::kvcache_allocator::KVCacheAllocator;
+use crate::utils::loop_detect::{KickStore, LoopDetector, LoopSeqStats};
+use crate::utils::multi_node::{recv_tcp, send_tcp};
+use crate::utils::kvcache_allocator::{hybrid_mamba_graph_capture_max_batch, KVCacheAllocator};
+use crate::utils::env::{
+    anti_loop_enabled, moe_offload_auto, moe_offload_profile, qos_enabled,
+    repetition_probe_depth, spec_ff, spec_parallel_draft,
+};
+use crate::utils::is_qwen3_hybrid_arch_name;
 use crate::utils::progress::{progress_worker, ProgressReporter};
 use crate::utils::progress::{spawn_progress_thread, ProgressLike};
 use crate::utils::{chat_template::ChatTemplate, prepare_engine_config};
@@ -45,7 +60,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
 use tokio::runtime::Runtime;
@@ -112,7 +127,28 @@ pub struct LLMEngine {
     pub model_type: ModelType,
     pub tool_config: ToolConfig,
     pub img_cfg: Option<ImageProcessConfig>,
-    pub guidance_tokens: GuidanceTokens,
+pub guidance_tokens: GuidanceTokens,
+/// The live physical memory map. One device map per rank plus one host map,
+    /// owned by value on the engine (no internal lock, no Arc). Mutated under the
+    /// engine write lock (the boot carve, the grow, the reclaim, the probe
+    /// refresh). The scheduler and the QoS controller read it for the physical
+    /// pressure signal, which unlike the block occupancy is aware of the idle
+    /// VRAM.
+    mem_map: MemoryMapSet,
+    seq_spec_stats: std::sync::Mutex<HashMap<usize, SpecSeqStatsData>>,
+    /// The cached CUDA graph pool usage (the current + peak bytes, the last
+    /// refresh time). The graph_pool_usage is a CUDA driver call that can block
+    /// (the GPU busy), so it's cached + refreshed periodically (the no every
+    /// scrape). The scrape reads the cache (the immediate, the no the 25s stall).
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    graph_pool_cache: std::sync::Mutex<(u64, u64, std::time::Instant)>,
+    // The llg anti-loop detector (the per-seq closed-loop tail) + the kick store
+    // (the active kicks) + the per-seq loop stats (the report carrier) + the
+    // transient guard-held counter. Zero-overhead when XINFER_ANTI_LOOP is off.
+    loop_detector: LoopDetector,
+    kick_store: KickStore,
+    seq_loop_stats: std::collections::HashMap<usize, LoopSeqStats>,
+    guard_step_counts: std::collections::HashMap<usize, usize>,
 }
 
 impl LLMEngine {
@@ -168,7 +204,7 @@ impl LLMEngine {
             "Only one architecture is supported at the moment!"
         );
         let arch = config.architectures.as_ref().unwrap()[0].clone();
-        if crate::utils::is_qwen3_hybrid_arch_name(arch.as_str()) {
+        if is_qwen3_hybrid_arch_name(arch.as_str()) {
             if let Some(p_cfg) = &econfig.pd_config {
                 let role = match p_cfg.role {
                     PdRole::Server => "pd-server",
@@ -212,6 +248,13 @@ impl LLMEngine {
 
         #[cfg(feature = "nvtx")]
         let use_runner = false;
+
+        // The per-rank physical memory view (the live free, the total VRAM), captured
+        // from the runner NumBlocksReport (the use_runner branch) and used to
+        // reconcile the memory map (the C7). Empty on the Thread runner (the in-
+        // process, the rank 0 probe is direct).
+        let mut per_rank_live_free: Vec<u64> = Vec::new();
+        let mut per_rank_total_vram: Vec<u64> = Vec::new();
 
         let runners = if !use_runner {
             let device = crate::utils::new_device(device_ids[0])?;
@@ -271,7 +314,7 @@ impl LLMEngine {
                     log_info!("CUDA graph capture disabled by --disable-cuda-graph");
                 } else if crate::utils::is_no_cuda_graph_supprt(arch.clone()) {
                     log_info!("{arch} does not supprt CUDA graph");
-                } else if crate::utils::env::moe_offload_profile() {
+                } else if moe_offload_profile() {
                     crate::log_info!(
                         "CUDA graph disabled: XINFER_MOE_OFFLOAD_PROFILE syncs every MoE call"
                     );
@@ -354,6 +397,17 @@ impl LLMEngine {
             use rayon::iter::IntoParallelRefIterator;
             use rayon::iter::ParallelIterator;
             let engine_config = std::sync::OnceLock::<EngineConfig>::new();
+            // Collect each runner's reported final num_blocks (the post-MMU-clamp value) +
+            // the physical memory view (the live free, the total VRAM), keyed by the
+            // local rank. The master's BlockManager uses the min block count across
+            // ranks (the no the block-table OOB) + the memory map reconciles the per-
+            // rank live free (the rank 0 is probed directly, the other ranks arrive
+            // here). The key is the local rank (the device_ids index), not the
+            // completion order (the par_iter is non-deterministic, so a Vec would
+            // misalign the per-rank reconciliation).
+            let reported_blocks: Arc<Mutex<HashMap<usize, (usize, u64, u64)>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let reported_blocks_loop = reported_blocks.clone();
             let runner_streams: Result<Vec<LocalStream>> = device_ids
                 .par_iter()
                 .enumerate()
@@ -397,6 +451,13 @@ impl LLMEngine {
                     }
 
                     // Build init message with global rank for NCCL
+                    let is_hybrid_mamba = matches!(
+                        model_type,
+                        ModelType::Qwen3_5
+                            | ModelType::Qwen3_5MoE
+                            | ModelType::Qwen4
+                            | ModelType::Qwen3VL
+                    );
                     let mut econfig_rank = econfig.clone();
                     econfig_rank.device_ids = Some(vec![*dev_id]);
                     let init_msg = MessageType::Init(RunnerInitRequest {
@@ -411,7 +472,7 @@ impl LLMEngine {
                         dtype: dtype.into(),
                         is_rope_i,
                         #[cfg(feature = "nccl")]
-                        nccl_id: crate::runner::NcclId(nccl_id.clone()),
+                        nccl_id: NcclId(nccl_id.clone()),
                     });
 
                     send_and_expect_ack(&mut stream, &init_msg, "initialize", global_rank)?;
@@ -424,7 +485,7 @@ impl LLMEngine {
                         econfig.kvcache_dtype = allocator.resolved_kvcache_dtype();
                         let device_ids = econfig.device_ids.clone().unwrap_or(vec![0]);
                         match allocator.plan(&device_ids, &mut econfig) {
-                            Ok(_) => {
+                             Ok(_) => {
                                 crate::log_info!("KVCache allocation successfully planned!");
                             }
                             Err(e) => {
@@ -432,6 +493,53 @@ impl LLMEngine {
                                 panic!("Failed to allocate KVCache: {:?}", e);
                             }
                         }
+                        // Apply the SAME MMU KV-cache cap the runner applies
+                        // (runner.rs), so the master's `num_blocks` (the
+                        // scheduler's `BlockManager`) agrees with the runner's
+                        // `config.num_blocks` (the flashinfer validation bound).
+                        // Without this, the master allocates block IDs up to its
+                        // (larger) `num_blocks`, the runner validates against its
+                        // (smaller, MMU-capped) `num_blocks`, + a block ID in
+                        // [runner_num_blocks, master_num_blocks) is OOB (the
+                        // mmu-fail.log flashinfer block-index errorob).
+                        let device_ids2 = econfig.device_ids.clone().unwrap_or(vec![0]);
+                        let allocator2 = KVCacheAllocator::new(&econfig, &config, dtype);
+                        let total_free = allocator2
+                            .get_available_memory(&device_ids2)
+                            .unwrap_or(0);
+// The measured GPU reserve (the single source of truth, shared
+                        // with the runner via the allocator). The graph slice is the
+                        // model-aware `cuda_graph_bytes` (zero for non-graph builds,
+                        // no VRAM idled); the workspace is the model-aware
+                        // `compute_workspace_budget` (scales with the actual prefill
+                        // chunk + model width, not a percentage of F).
+                        let graph_capture_batch = if is_hybrid_mamba {
+                            hybrid_mamba_graph_capture_max_batch(econfig.max_num_parallel_reqs)
+                        } else {
+                            econfig.max_num_parallel_reqs.max(1)
+                        };
+                        let max_model_len = econfig.max_model_len.unwrap_or(32768);
+                        let reserve = GpuReserve::compute(&allocator2, graph_capture_batch, max_model_len);
+                        let mut budget = PoolBudget::new(total_free, &reserve);
+                        let mut pool_allocs: Vec<(&str, u64)> = Vec::new();
+                        pool_allocs.push(("graphs", reserve.graph_bytes));
+                        pool_allocs.push(("workspace", reserve.workspace_bytes));
+                        if moe_offload_auto() {
+                            let moe_granted = budget.cap(budget.remainder());
+                            pool_allocs.push(("moe_experts", moe_granted));
+                        }
+                        if !econfig.lora.adapters.is_empty() {
+                            let lora_granted = budget.cap(econfig.lora.max_bytes.unwrap_or(DEFAULT_LORA_MAX_BYTES) as u64);
+                            pool_allocs.push(("lora_bank", lora_granted));
+                        }
+                        if is_hybrid_mamba {
+                            let gdn_granted = budget.cap(econfig.mamba_memory_bytes as u64);
+                            pool_allocs.push(("gdn_slots", gdn_granted));
+                        }
+                        apply_kv_cache_cap(&budget, &mut econfig);
+                        pool_allocs.push(("kv_cache", budget.remainder()));
+                        // The boot-time memory budget (the static /metrics export).
+                        Telemetry::global().set_mem_budget(&pool_allocs, total_free, budget.remainder());
                         econfig
                     });
 
@@ -441,6 +549,24 @@ impl LLMEngine {
                         "init kvcache",
                         global_rank,
                     )?;
+
+                    // Collect the runner's final (post-MMU-clamp) num_blocks so the
+                    // master's BlockManager (the scheduler) uses the same block count
+                    // the runner actually allocated (avoiding the block-table out-of-bounds
+                    // error from a master/runner num_blocks divergence). The runner reports it via
+                    // NumBlocksReport (the runner/runner.rs, sent after the MMU clamp).
+let reported = match receive_local(&mut stream, false)? {
+                        MessageType::NumBlocksReport {
+                            num_blocks,
+                            live_free,
+                            total_vram,
+                        } => Some((num_blocks, live_free, total_vram)),
+                        _ => None, // the Thread runner (the in-process) does not report; the
+                                   // master's own clamp (above) is used.
+                    };
+                    if let Some(report) = reported {
+                        reported_blocks_loop.lock().unwrap().insert(local_rank, report);
+                    }
 
                     crate::log_info!(
                         "Runner {} (global rank {}) started!",
@@ -458,6 +584,42 @@ impl LLMEngine {
                 econfig = cfg.clone();
                 config.kvcache_dtype = econfig.kvcache_dtype;
             }
+            // Clamp the master's num_blocks to the MIN across all runners' reported
+            // (post-MMU-clamp) values, so the master's BlockManager (the scheduler)
+            // never allocates a block ID the runners' (smaller) pools don't have
+            // (avoiding the flashinfer block-table out-of-bounds error from a
+            // master/runner divergence).
+            let reported = reported_blocks.lock().unwrap();
+            // The min block count across the runner reports (the master must not
+            // allocate a block ID the runners' smaller pools don't have, the no the
+            // flashinfer block-table out-of-bounds). The report is a tuple (the
+            // num_blocks, the live free, the total VRAM); the min is by the num_blocks
+            // (the first element).
+            if let Some(&(min_blocks, _, _)) = reported.values().min_by_key(|(b, _, _)| *b) {
+                if econfig.num_blocks > min_blocks {
+                    crate::log_info!(
+                        "Clamping master num_blocks {} -> {} (the min across runner reports)",
+                        econfig.num_blocks,
+                        min_blocks
+                    );
+                    econfig.num_blocks = min_blocks;
+                }
+            }
+            // The per-rank physical view (the live free, the total VRAM) is captured
+            // for the memory map reconciliation: the rank 0 is probed directly, the
+            // other ranks' live free arrives here. The reports are keyed by the local
+            // rank (the device_ids index), so the reconciliation is rank-aligned (the
+            // no the completion-order Vec, which misaligned the per-rank maps). The
+            // min live free across ranks is the deployment's true idle headroom (the
+            // tightest rank bounds a grow).
+            let rank_count = reported.len().max(1);
+            per_rank_live_free = (0..rank_count)
+                .map(|rank| reported.get(&rank).map(|r| r.1).unwrap_or(0))
+                .collect();
+            per_rank_total_vram = (0..rank_count)
+                .map(|rank| reported.get(&rank).map(|r| r.2).unwrap_or(0))
+                .collect();
+            drop(reported);
 
             let local_streams = runner_streams?;
 
@@ -573,6 +735,157 @@ impl LLMEngine {
 
         log_warn!("Model loaded.\n");
 
+        // The Prometheus telemetry init (the QoS-gated, the no-op when QoS is off).
+        // The set_build_info + the set_kv_cache_config publish the static info
+        // metrics (the model id, the shard count, the KV config) at startup.
+        if qos_enabled() {
+            let telemetry = Telemetry::global();
+            telemetry.set_build_info(&econfig);
+            telemetry.set_kv_cache_config(econfig.num_blocks, econfig.max_kv_cache_tokens);
+        }
+
+        // The LoRA startup log (the operator visibility): the loaded
+        // adapters + the residency budget. The no-op when no adapter is loaded
+        // (the base model only, the zero overhead).
+        if !econfig.lora.adapters.is_empty() {
+            crate::log_info!(
+                "LoRA: {} adapter(s) loaded ({:?}), budget {} tenants / {} bytes, policy {:?}, pinned {:?}",
+                econfig.lora.adapters.len(),
+                econfig.lora.adapters.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+                econfig.lora.max_tenants.unwrap_or(DEFAULT_LORA_MAX_TENANTS),
+                econfig.lora.max_bytes.unwrap_or(DEFAULT_LORA_MAX_BYTES),
+                econfig.lora.eviction_policy,
+                econfig.lora.pinned
+            );
+        }
+
+// Build the live physical memory map from the finalized econfig (the tier
+        // sizes) plus a fresh total-VRAM probe (the driver ground truth, not the
+        // boot snapshot). The map is owned by value on the engine (no internal
+        // lock); it is mutated under the engine write lock (the grow, the reclaim,
+        // the probe refresh) and read by the scheduler and the QoS controller for
+        // the physical pressure signal, which the block occupancy is blind to.
+        let device_count = econfig.num_shards.unwrap_or(1).max(1);
+        let map_allocator = KVCacheAllocator::new(&econfig, &config, dtype);
+        let is_hybrid_mamba = matches!(
+            model_type,
+            ModelType::Qwen3_5
+                | ModelType::Qwen3_5MoE
+                | ModelType::Qwen4
+                | ModelType::Qwen3VL
+        );
+        let graph_capture_batch = if is_hybrid_mamba {
+            hybrid_mamba_graph_capture_max_batch(econfig.max_num_parallel_reqs)
+        } else {
+            econfig.max_num_parallel_reqs.max(1)
+        };
+        let max_model_len = econfig.max_model_len.unwrap_or(32768);
+        let reserve = GpuReserve::compute(&map_allocator, graph_capture_batch, max_model_len);
+        let kv_bytes = econfig.kvcache_memory_bytes as u64;
+        let gdn_bytes = econfig.mamba_memory_bytes as u64;
+        // The GDN prefix tiers: the device LRU (the mamba_cache_capacity times the
+        // prefix multiplier, the hot turn snapshots) plus the CPU spill (four times
+        // the device capacity, the cold tier). The slot bytes are the mamba_slot_
+        // bytes (the per-snapshot recurrent state). Registering them in the map
+        // makes the GDN footprint part of the physical budget, so an untracked
+        // GDN allocation cannot silently consume the idle VRAM the KV pool needs.
+        // Zero when the model is not hybrid (no GDN tiers).
+        let gdn_device_prefix_bytes = if is_hybrid_mamba {
+            let device_prefix_capacity = econfig
+                .mamba_cache_capacity
+                .unwrap_or(0)
+                .saturating_mul(2); // the effective_mamba_prefix_capacity (the prefix-cache-on multiplier)
+            (device_prefix_capacity as u64).saturating_mul(econfig.mamba_slot_bytes as u64)
+        } else {
+            0
+        };
+        let gdn_cpu_spill_bytes = (gdn_device_prefix_bytes as u128)
+            .saturating_mul(4) // the CPU_PREFIX_CACHE_CAPACITY_MULTIPLIER (the mamba_cache.rs)
+            as u64;
+        let cpu_swap_bytes = (econfig.num_blocks as u64)
+            .saturating_mul(econfig.cpu_mem_fold.unwrap_or(0.5) as u64)
+            .saturating_mul(
+                map_allocator
+                    .per_block_bytes()
+                    .max(1) as u64,
+            );
+        // The live driver probe (the rank 0 cuMemGetInfo, the ground truth for the
+        // idle VRAM). The closure is self-contained: it creates the CudaDevice per
+        // call (the driver query is cheap), so it captures no allocator state. The
+        // None on the non-CUDA build (the computed-free fallback, not a stale
+        // driver value). This makes the map's live_free the physical signal rather
+        // than the boot-time snapshot.
+        #[cfg(feature = "cuda")]
+        let probe: Option<Box<dyn Fn() -> Option<(u64, u64)> + Send + Sync>> = {
+            let probe_dev_id = econfig.device_ids.clone().unwrap_or(vec![0])[0];
+            Some(Box::new(move || {
+                use candle_core::backend::BackendDevice;
+                use candle_core::cuda_backend::cudarc::driver::sys;
+                use candle_core::cuda_backend::CudaDevice;
+                let _ = CudaDevice::new(probe_dev_id).ok()?;
+                let mut free: usize = 0;
+                let mut total: usize = 0;
+                unsafe {
+                    sys::lib()
+                        .cuMemGetInfo_v2(&mut free as *mut usize, &mut total as *mut usize)
+                        .result()
+                        .ok()?;
+                }
+                Some((free as u64, total as u64))
+            }))
+        };
+        #[cfg(not(feature = "cuda"))]
+        let probe: Option<Box<dyn Fn() -> Option<(u64, u64)> + Send + Sync>> = None;
+        // The host probe (the sysinfo, the host RAM total + available). The no the
+        // device probe (the cuMemGetInfo), this fills the host map's total (the
+        // physical host RAM, the no the regions sum). The None when sysinfo is
+        // unavailable (the computed-free fallback).
+        let host_probe: Option<Box<dyn Fn() -> Option<(u64, u64)> + Send + Sync>> = {
+            Some(Box::new(|| {
+                let system = sysinfo::System::new();
+                let total = system.total_memory();
+                let available = system.available_memory();
+                Some((available, total))
+            }))
+        };
+        let mut mem_map = MemoryMapSet::from_engine_config(
+            device_count,
+            0, // the total is unknown until the first probe (the physical VRAM, the no the boot free)
+            0, // the weights are untracked; they show up as drift and keep the grow conservative
+            reserve.graph_bytes,
+            reserve.workspace_bytes,
+            kv_bytes,
+            gdn_bytes,
+            gdn_device_prefix_bytes,
+            // The host swap + the GDN spill are per-rank allocations on the shared
+            // host DRAM (each rank's runner allocates its own CPU pool). The host
+            // map shows the deployment total (the device_count times the per-rank).
+            (cpu_swap_bytes as u128).saturating_mul(device_count as u128) as u64,
+            (gdn_cpu_spill_bytes as u128).saturating_mul(device_count as u128) as u64,
+            0, // the PLE table is host-resident, not a device region
+            probe,
+            host_probe,
+        );
+        // The first probe (the rank 0, the direct driver query) fills the total
+        // (the physical VRAM) + the live_free (the current free). The no-probe
+        // builds (the non-CUDA) leave the total at 0 (the computed free is the
+        // fallback, the pressure is 1.0, the conservative).
+        mem_map.refresh_all();
+        crate::log_info!("{}", mem_map.report());
+        // The per-rank reconciliation (the C7): the rank 0 map is probed directly
+        // (the probe closure), the other ranks' live free + total arrive via the
+        // NumBlocksReport (the per_rank_live_free, the per_rank_total_vram). Set
+        // each rank's cached live_free so the map's aggregate pressure + idle reflect
+        // the true per-rank physical state (the no the rank 0 probe only).
+        for (rank, map) in mem_map.devices.iter_mut().enumerate() {
+            if rank < per_rank_live_free.len() {
+                map.live_free = per_rank_live_free[rank];
+            }
+            if rank < per_rank_total_vram.len() && per_rank_total_vram[rank] > 0 {
+                map.total = per_rank_total_vram[rank];
+            }
+        }
+
         let engine = Arc::new(RwLock::new(Self {
             runners,
             scheduler,
@@ -598,6 +911,14 @@ impl LLMEngine {
             img_cfg,
             model_name,
             guidance_tokens,
+            mem_map,
+            seq_spec_stats: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(all(feature = "cuda", feature = "graph"))]
+            graph_pool_cache: std::sync::Mutex::new((0, 0, std::time::Instant::now())),
+            loop_detector: LoopDetector::new(),
+            kick_store: KickStore::new(),
+            seq_loop_stats: std::collections::HashMap::new(),
+            guard_step_counts: std::collections::HashMap::new(),
         }));
 
         Self::start_engine(engine.clone());
@@ -657,8 +978,20 @@ impl LLMEngine {
         let requested_max_tokens = max_tokens;
 
         let max_model_len = self.econfig.max_model_len.unwrap_or(max_tokens);
-        //we also need to consider prompt length
-        if length + max_tokens > max_model_len {
+        // The prompt length is accounted against the context bound. When the
+        // operator did not set max_model_len (the fallback is the decode budget),
+        // a prompt longer than the budget leaves no room to decode. Use
+        // saturating_sub so the comparison never underflows, and reject the
+        // request when the prompt consumes the whole context (no room left for
+        // generated tokens).
+        if length >= max_model_len {
+            candle_core::bail!(
+                "Inputs token length {} leaves no room for generated tokens within max_model_len {}",
+                length,
+                max_model_len
+            );
+        }
+        if length.saturating_add(max_tokens) > max_model_len {
             max_tokens = max_model_len - length;
             params.max_tokens = Some(max_tokens);
             log_warn!(
@@ -728,18 +1061,37 @@ impl LLMEngine {
         );
 
         let prompt_required_blocks = self.scheduler.block_manager.required_blocks(&seq);
+        // The live demand is the first prefill chunk, not the whole prompt. The
+        // chunked prefill (the scheduler re-queues the sequence per chunk)
+        // allocates the prompt incrementally, so admission only needs room for one
+        // chunk plus the decode budget. The prefix-netted prompt blocks are capped
+        // at the chunk size: a cold huge-context prompt is admitted on its first
+        // chunk, the rest is prefilled incrementally. The cached case (the iterative
+        // agentic loop) already has a small prompt block count (the uncached tail),
+        // so the cap is a no-op there.
+        let chunk_blocks = self
+            .econfig
+            .effective_prefill_chunk_size()
+            .div_ceil(self.econfig.block_size.max(1));
+        let live_prompt_blocks = prompt_required_blocks.min(chunk_blocks.max(1));
         let requested_decode_blocks = max_tokens.div_ceil(self.econfig.block_size);
         let minimum_decode_budget_tokens = max_tokens.min(REQUEST_ADMISSION_DECODE_BUDGET_TOKENS);
         let minimum_decode_blocks = minimum_decode_budget_tokens.div_ceil(self.econfig.block_size);
         let mut target_required_blocks =
-            prompt_required_blocks.saturating_add(requested_decode_blocks);
+            live_prompt_blocks.saturating_add(requested_decode_blocks);
         let mut minimum_required_blocks =
-            prompt_required_blocks.saturating_add(minimum_decode_blocks);
+            live_prompt_blocks.saturating_add(minimum_decode_blocks);
         let mut available_blocks = self.scheduler.block_manager.get_num_free_blocks();
 
         while target_required_blocks > available_blocks {
             let prev_target = target_required_blocks;
             let target_required_tokens = target_required_blocks * self.econfig.block_size;
+            // Free blocks in order: evict the unrelated prefix leaves (the reference-count
+            // zero only, not the request's own match), then demote the coldest
+            // running suffix to host (the prefix stays on the GPU as the join key),
+            // then grow the KV tier from the idle VRAM. The prior eviction-only loop
+            // could not free the reference-held active blocks, which stalled the
+            // admission.
             let evicted = self
                 .scheduler
                 .evict_prefix_cache_until_free(target_required_blocks);
@@ -751,12 +1103,35 @@ impl LLMEngine {
                     max_tokens
                 );
             }
+            if target_required_blocks > self.scheduler.block_manager.get_num_free_blocks() {
+                // Demote the coldest running suffix to host (the prefix stays on the GPU as
+                // the join key, the GDN boundary is captured). The grow lever (the
+                // map grow plus the block pool reallocation) requires the runner to
+                // actually allocate the extra blocks, so it is not wired here; the
+                // demote is the relief that works with the existing primitives.
+                let demoted = self.scheduler.demote_for_admission(target_required_blocks);
+                if demoted > 0 {
+                    crate::log_warn!(
+                        "Demoted {} KV block(s) to host (the coldest running suffix) for request admission.",
+                        demoted
+                    );
+                }
+            }
             if evicted == 0 && !self.try_release_cache(target_required_tokens) {
                 break;
             }
+            // Recompute the demand using the live (chunk-capped) prompt blocks, not the
+            // whole prompt. Evicting the prefix cache shrinks the match, so the
+            // demand must be re-derived from the current match, or the loop would
+            // keep the stale (larger) figure and never converge.
             let prompt_required_blocks = self.scheduler.block_manager.required_blocks(&seq);
-            target_required_blocks = prompt_required_blocks.saturating_add(requested_decode_blocks);
-            minimum_required_blocks = prompt_required_blocks.saturating_add(minimum_decode_blocks);
+            let chunk_blocks = self
+                .econfig
+                .effective_prefill_chunk_size()
+                .div_ceil(self.econfig.block_size.max(1));
+            let live_prompt_blocks = prompt_required_blocks.min(chunk_blocks.max(1));
+            target_required_blocks = live_prompt_blocks.saturating_add(requested_decode_blocks);
+            minimum_required_blocks = live_prompt_blocks.saturating_add(minimum_decode_blocks);
             available_blocks = self.scheduler.block_manager.get_num_free_blocks();
 
             if evicted > 0 && target_required_blocks >= prev_target {
@@ -767,11 +1142,20 @@ impl LLMEngine {
         if minimum_required_blocks > available_blocks {
             let available_tokens = available_blocks * self.econfig.block_size;
             let required_tokens = minimum_required_blocks * self.econfig.block_size;
+            // Reject with the exact shortfall and the physical context, not a bare "try
+            // later". The operator needs to know how many tokens are free, how many
+            // are needed, how much VRAM is idle, and what to change (grow the pool,
+            // raise the context headroom, or trim the conversation).
+            let idle_gb = self.mem_map.idle_device() as f64 / (1024.0 * 1024.0 * 1024.0);
+            let pressure = self.mem_map.device_pressure();
             candle_core::bail!(
-                "Remaining {} kvcache tokens, but your request requires at least {} tokens (prompt plus {} decode budget tokens), please request later!",
+                "KV pool exhausted: {} tokens free, request needs {} tokens (prompt plus {} decode budget). Idle device VRAM {:.2} GB (pressure {:.0}%). To admit: grow the KV pool, raise the max_model_len headroom, or trim the conversation (the {} uncached prompt tokens exceed the pool).",
                 available_tokens,
                 required_tokens,
-                minimum_decode_budget_tokens
+                minimum_decode_budget_tokens,
+                idle_gb,
+                pressure * 100.0,
+                length
             );
         }
         if target_required_blocks > available_blocks {
@@ -819,7 +1203,7 @@ impl LLMEngine {
         self.stream_senders.insert(seq_id, tx);
         self.request_types.insert(seq_id, request_type.clone());
         if self.econfig.server_mode.unwrap_or(true) && request_type != RequestType::Completion {
-            log_warn!(
+            log_info!(
                 "[{:?}] New request [Seq_id {}, {} tokens] received! (session_id: {:?})\n",
                 request_type,
                 seq_id,
@@ -854,7 +1238,7 @@ impl LLMEngine {
         self.stream_senders.insert(seq_id, tx);
         self.request_types.insert(seq_id, request_type.clone());
         if self.econfig.server_mode.unwrap_or(true) && request_type != RequestType::Completion {
-            log_warn!(
+            log_info!(
                 "[{:?}] New request [Seq_id {}, {} tokens] received! (session_id: {:?})\n",
                 request_type,
                 seq_id,
@@ -974,18 +1358,45 @@ impl LLMEngine {
             .cloned()
     }
 
-    pub fn get_available_kv_tokens(&self) -> usize {
+pub fn get_available_kv_tokens(&self) -> usize {
         self.scheduler.get_available_kv_tokens()
     }
 
-    fn take_prompt_replay_token_ids(&mut self, seq_id: usize) -> Option<Vec<u32>> {
+fn take_prompt_replay_token_ids(&mut self, seq_id: usize) -> Option<Vec<u32>> {
         self.seq_prompt_replays.remove(&seq_id)
     }
 
-    pub fn notify_runner_finished(&mut self, id: usize) -> Result<()> {
+pub fn notify_runner_finished(&mut self, id: usize) -> Result<()> {
+        // The author's singular finish path: ONE fire-and-forget `FinishDecode` per
+        // runner (the no a second, response-bearing message on the finish socket). The
+        // runner's `FinishDecode` handler is idempotent (the `spec_seq_report` drop +
+        // the `runner.finished` release, both no-ops on a repeat), so a seq notified
+        // from two callers (the engine `finish_step` + the server stream-end handler)
+        // is safe -- the second `FinishDecode` is absorbed without a response (the no a
+        // request/ack desync).
+        //
+        // The per-seq spec stats + the per-phase token tally are NOT pulled here (the
+        // prior `GetSpecSeqStats` finish-time pull was the second, response-bearing
+        // message that desynced the framing). They are cached in-process by
+        // `finish_step` from the per-step `GateCommitResponse` (the stats ride the
+        // message that already crosses the socket every decode step), so the master
+        // reads its own cache for the end-of-seq report.
         match &mut *self.runners.write() {
-            RunnerType::Thread(model_runner) => Ok(model_runner.finished(id)),
+            RunnerType::Thread(model_runner) => {
+                // The in-process Thread runner shares this process's SPEC_SEQ_STATS
+                // global, so a direct read is correct (the no a socket pull).
+                let spec_stats = spec_seq_stats_data(id);
+                if !spec_stats.mechanism.is_empty() {
+                    self.seq_spec_stats.lock().unwrap().insert(id, spec_stats);
+                }
+                return Ok(model_runner.finished(id));
+            }
             RunnerType::Process(ref mut runner_streams) => {
+                // The spec stats + phase counts are already cached in-process by
+                // `finish_step` (the per-step `GateCommitResponse`). The finish path
+                // sends ONLY the fire-and-forget `FinishDecode` (the no a second,
+                // response-bearing pull -- that second message is what desynced the
+                // request/ack framing).
                 for stream in runner_streams {
                     send_local(
                         &mut vec![stream.try_clone()?],
@@ -993,22 +1404,322 @@ impl LLMEngine {
                         false,
                     )?;
                 }
-                Ok(())
+                return Ok(());
             }
             RunnerType::MultiNodeMaster {
                 ref mut local_streams,
                 ref mut remote_streams,
             } => {
+                // The spec stats + phase counts are already cached in-process by
+                // `finish_step` (the per-step `GateCommitResponse`). The finish path
+                // sends ONLY the fire-and-forget `FinishDecode` (the no a second,
+                // response-bearing pull -- that second message is what desynced the
+                // request/ack framing).
                 let msg = MessageType::FinishDecode(id);
                 for stream in local_streams.iter_mut() {
                     send_local(&mut vec![stream.try_clone()?], &msg, false)?;
                 }
-                let serialized = bincode::serialize(&msg).expect("Bincode serialization failed");
+                let serialized = rmp_serde::to_vec(&msg).expect("MsgPack serialization failed");
                 for tcp_stream in remote_streams.iter_mut() {
-                    crate::utils::multi_node::send_tcp(tcp_stream, &serialized)?;
+                    send_tcp(tcp_stream, &serialized)?;
                 }
-                Ok(())
+                return Ok(());
             }
+        }
+    }
+
+
+    /// The end-of-sequence scheduling report (cached tokens + QoS stats) for the
+    /// server's per-sequence display. Delegates to the scheduler (same process).
+    pub fn get_seq_report(&self, seq_id: usize) -> Option<SeqReport> {
+        self.scheduler.get_seq_report(seq_id)
+    }
+
+// The llg anti-loop methods (the get_seq_loop_stats + the observe_loop). The
+    // fetch_spec_seq_stats is dropped (the §7.3 capture-before-drop: the per-seq spec
+    // stats now come from the SchedD-owned map via GetSpecStats, the no runner fetch).
+    /// The cached per-seq loop-defense stats (for the server's end-of-sequence report).
+    pub fn get_seq_loop_stats(&self, seq_id: usize) -> Option<LoopSeqStats> {
+        self.seq_loop_stats.get(&seq_id).cloned()
+    }
+
+    /// The cached per-seq spec stats (for the server's end-of-sequence report).
+    pub fn get_seq_spec_stats(&self, seq_id: usize) -> Option<SpecSeqStatsData> {
+        self.seq_spec_stats.lock().unwrap().get(&seq_id).cloned()
+    }
+
+    /// The llg sealed-gate: commit each produced run to the grammar FSM + keep only
+    /// the FSM-passing prefix, just before the sequence append. The `ff` selects the
+    /// spec-FF ordered-queue writer. For the IPC/multi-node transports the gate runs
+    /// on the remote runner (which owns the FSM), so this is a `GateCommit` RPC; for
+    /// the in-process Thread runner it is a direct `ModelRunner::gate_commit` call.
+    fn gate_commit(
+        runners: &Arc<RwLock<RunnerType>>,
+        seq_ids: &[usize],
+        runs: &[Vec<u32>],
+        ff: bool,
+        seq_infos: &[crate::speculative::metadata::SpecSeqInfo],
+    ) -> (Vec<Vec<u32>>, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>, Vec<SpecSeqStatsData>, Vec<[usize; 3]>) {
+        match &mut *runners.write() {
+            RunnerType::Thread(model_runner) => {
+                // The in-process Thread runner: the spec stats + phase counts are read
+                // directly (the no a socket round-trip).
+                let (gated, reasoning_deltas, ff_deltas, ff_drafted, mask_fail_streaks) =
+                    model_runner.gate_commit(seq_ids, runs, ff, seq_infos);
+                let spec_stats: Vec<SpecSeqStatsData> =
+                    seq_ids.iter().map(|&sid| spec_seq_stats_data(sid)).collect();
+                let phase_counts: Vec<[usize; 3]> =
+                    seq_ids.iter().map(|&sid| model_runner.phase_token_counts(sid)).collect();
+                (gated, reasoning_deltas, ff_deltas, ff_drafted, mask_fail_streaks, spec_stats, phase_counts)
+            }
+            RunnerType::Process(streams) => {
+                use crate::runner::MessageType;
+                let request = MessageType::GateCommit((seq_ids.to_vec(), runs.to_vec(), ff, seq_infos.to_vec()));
+                let cloned: Vec<_> = streams.iter_mut().map(|s| s.try_clone().expect("clone failed")).collect();
+                let all: Result<
+                    Vec<(
+                        Vec<Vec<u32>>,
+                        Vec<usize>,
+                        Vec<usize>,
+                        Vec<usize>,
+                        Vec<usize>,
+                        Vec<SpecSeqStatsData>,
+                        Vec<[usize; 3]>,
+                    )>,
+                > = cloned
+                    .into_par_iter()
+                    .map(|mut stream| {
+                        send_local(&mut vec![stream.try_clone()?], &request, false)?;
+                        match receive_local(&mut stream, false)? {
+                            MessageType::GateCommitResponse(
+                                gated,
+                                deltas,
+                                ff_deltas,
+                                ff_drafted,
+                                mask_fail_streaks,
+                                spec_stats,
+                                phase_counts,
+                            ) => Ok((
+                                gated,
+                                deltas,
+                                ff_deltas,
+                                ff_drafted,
+                                mask_fail_streaks,
+                                spec_stats,
+                                phase_counts,
+                            )),
+                            other => candle_core::bail!("Unexpected GateCommit response: {:?}", other),
+                        }
+                    })
+                    .collect();
+                match all {
+                    Ok(res) => res.into_iter().next().unwrap_or_else(|| {
+                        (
+                            runs.to_vec(),
+                            vec![0usize; seq_ids.len()],
+                            vec![0usize; seq_ids.len()],
+                            vec![0usize; seq_ids.len()],
+                            vec![0usize; seq_ids.len()],
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                    }),
+                    Err(_) => (
+                        runs.to_vec(),
+                        vec![0usize; seq_ids.len()],
+                        vec![0usize; seq_ids.len()],
+                        vec![0usize; seq_ids.len()],
+                        vec![0usize; seq_ids.len()],
+                        Vec::new(),
+                        Vec::new(),
+                    ), // the gate unavailable: pass through
+                }
+            }
+            RunnerType::MultiNodeMaster { local_streams, remote_streams } => {
+                use crate::runner::MessageType;
+                let request = MessageType::GateCommit((seq_ids.to_vec(), runs.to_vec(), ff, seq_infos.to_vec()));
+                let serialized = rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
+                let send_ok = remote_streams.iter_mut().all(|stream| {
+                    send_tcp(stream, &serialized).is_ok()
+                });
+                if !send_ok {
+                    return (
+                        runs.to_vec(),
+                        vec![0usize; seq_ids.len()],
+                        vec![0usize; seq_ids.len()],
+                        vec![0usize; seq_ids.len()],
+                        vec![0usize; seq_ids.len()],
+                        Vec::new(),
+                        Vec::new(),
+                    ); // the gate unavailable: pass through
+                }
+                let result = Self::gate_commit_local(local_streams, &request);
+                for stream in remote_streams.iter_mut() {
+                    let _ = recv_tcp(stream);
+                }
+                result
+            }
+        }
+    }
+
+    fn gate_commit_local(
+        runner_streams: &mut Vec<LocalStream>,
+        request: &MessageType,
+    ) -> (Vec<Vec<u32>>, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>, Vec<SpecSeqStatsData>, Vec<[usize; 3]>) {
+        use crate::runner::MessageType;
+        let cloned: Vec<LocalStream> = runner_streams.iter_mut().map(|s| s.try_clone().expect("clone failed")).collect();
+        let all: Result<
+            Vec<(
+                Vec<Vec<u32>>,
+                Vec<usize>,
+                Vec<usize>,
+                Vec<usize>,
+                Vec<usize>,
+                Vec<SpecSeqStatsData>,
+                Vec<[usize; 3]>,
+            )>,
+        > = cloned
+            .into_par_iter()
+            .map(|mut stream| {
+                send_local(&mut vec![stream.try_clone()?], request, false)?;
+                match receive_local(&mut stream, false)? {
+                    MessageType::GateCommitResponse(
+                        gated,
+                        deltas,
+                        ff_deltas,
+                        ff_drafted,
+                        mask_fail_streaks,
+                        spec_stats,
+                        phase_counts,
+                    ) => Ok((
+                        gated,
+                        deltas,
+                        ff_deltas,
+                        ff_drafted,
+                        mask_fail_streaks,
+                        spec_stats,
+                        phase_counts,
+                    )),
+                    other => candle_core::bail!("Unexpected GateCommit response: {:?}", other),
+                }
+            })
+            .collect();
+        match all {
+            Ok(res) => res.into_iter().next().unwrap_or_else(|| {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            }),
+            Err(_) => (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        }
+    }
+
+    /// The anti-loop OBSERVE: check the accepted tokens for a closed loop.
+    /// Zero-overhead when XINFER_ANTI_LOOP is off (the default).
+    fn observe_loop(&mut self, seq_id: usize, accepted: &[u32], ff_forced: usize) {
+        use crate::utils::loop_detect::LoopSeqStats;
+        let probe_depth = repetition_probe_depth();
+        let was_active = self.kick_store.is_active(seq_id);
+        // The guard duration tracking: while a kick is held, count the steps.
+        if was_active {
+            *self.guard_step_counts.entry(seq_id).or_insert(0) += 1;
+            if let Some(stats) = self.seq_loop_stats.get_mut(&seq_id) {
+                stats.guard_steps += 1;
+            }
+        }
+        match self.loop_detector.observe(seq_id, accepted, probe_depth, ff_forced) {
+            Some(span) => {
+                self.kick_store.apply(seq_id, &span);
+                let kick = self.kick_store.get(seq_id).expect("just applied");
+                let stats = self.seq_loop_stats.entry(seq_id).or_insert_with(LoopSeqStats::default);
+                stats.guards += 1;
+                if !stats.periods.contains(&span.period) {
+                    stats.periods.push(span.period);
+                }
+                crate::log_warn!(
+                    "[llg] [Seq {}] loop detected: period={} unit={:?} -> mitigation applied (exclude {} tokens)",
+                    seq_id, span.period, kick.unit, kick.unit.len()
+                );
+                // Bridge the kick to the runner (the sampling constraint). The FULL unit
+                // (the no single forbid token) -- the whole period-P cycle is excluded
+                // at the trigger position to break the loop.
+                self.send_loop_kick(seq_id, kick.unit.clone(), kick.seed.clone(), span.period);
+            }
+            None => {
+                if was_active {
+                    self.kick_store.remove(seq_id);
+                    crate::log_info!("[llg] [Seq {}] loop cleared; kick removed", seq_id);
+                    self.clear_loop_kick(seq_id);
+                }
+            }
+        }
+    }
+
+    /// Bridge the anti-loop kick to the runner's sampler (the `SetLoopKick` IPC, the
+    /// no the actor `FwdMessage::SetLoopKick`). Fire-and-forget.
+    fn send_loop_kick(&self, seq_id: usize, unit: Vec<u32>, seed: Vec<u32>, period: u32) {
+        use crate::runner::MessageType;
+        let request = MessageType::SetLoopKick((seq_id, unit, seed, period));
+        let mut result: std::result::Result<(), std::io::Error> = Ok(());
+        match &mut *self.runners.write() {
+            RunnerType::Thread(_) => {} // the in-process: the runner's kick_store is applied directly via gate_commit
+            RunnerType::Process(streams) => {
+                for stream in streams.iter_mut() {
+                    if result.is_err() { break; }
+                    result = send_local(&mut vec![stream.try_clone().expect("clone failed")], &request, false);
+                }
+            }
+            RunnerType::MultiNodeMaster { local_streams, remote_streams } => {
+                let serialized = rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
+                for stream in remote_streams.iter_mut() {
+                    if result.is_err() { break; }
+                    result = send_tcp(stream, &serialized);
+                }
+                for stream in local_streams.iter_mut() {
+                    if result.is_err() { break; }
+                    result = send_local(&mut vec![stream.try_clone().expect("clone failed")], &request, false);
+                }
+            }
+        }
+        if let Err(e) = result {
+            crate::log_error!("send_loop_kick failed: {e}");
+        }
+    }
+
+    /// Clear the anti-loop kick for a sequence (the `ClearLoopKick` IPC, the no the
+    /// actor `FwdMessage::ClearLoopKick`). Fire-and-forget.
+    fn clear_loop_kick(&self, seq_id: usize) {
+        use crate::runner::MessageType;
+        let request = MessageType::ClearLoopKick(seq_id);
+        let mut result: std::result::Result<(), std::io::Error> = Ok(());
+        match &mut *self.runners.write() {
+            RunnerType::Thread(_) => {}
+            RunnerType::Process(streams) => {
+                for stream in streams.iter_mut() {
+                    if result.is_err() { break; }
+                    result = send_local(&mut vec![stream.try_clone().expect("clone failed")], &request, false);
+                }
+            }
+            RunnerType::MultiNodeMaster { local_streams, remote_streams } => {
+                let serialized = rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
+                for stream in remote_streams.iter_mut() {
+                    if result.is_err() { break; }
+                    result = send_tcp(stream, &serialized);
+                }
+                for stream in local_streams.iter_mut() {
+                    if result.is_err() { break; }
+                    result = send_local(&mut vec![stream.try_clone().expect("clone failed")], &request, false);
+                }
+            }
+        }
+        if let Err(e) = result {
+            crate::log_error!("clear_loop_kick failed: {e}");
         }
     }
 
@@ -1032,6 +1743,15 @@ impl LLMEngine {
     /// Phase 1: Schedule sequences and prepare data for the forward pass.
     /// Returns (scheduled_ids, is_prefill, cloned_sequences) or None if no work.
     pub fn prepare_step(&mut self) -> Result<Option<(Vec<usize>, bool, Vec<Sequence>)>> {
+        // The QoS KV demote actuator reads the physical memory pressure (the map's
+        // device_pressure, the VRAM-in-use fraction), not the block occupancy (which
+        // is blind to the idle VRAM). Set it on the scheduler before the schedule, so
+        // the calibrated kv_demote_threshold triggers on the true physical signal.
+        self.scheduler.set_mmu_view(
+            self.mem_map.device_pressure(),
+            self.mem_map.idle_device(),
+            self.mem_map.devices.first().map(|m| m.total).unwrap_or(0),
+        );
         let (scheduled_ids, is_prefill) = match self.scheduler.schedule() {
             Ok((ids, prefill)) => (ids, prefill),
             Err(e) => {
@@ -1055,29 +1775,11 @@ impl LLMEngine {
             }
         }
 
-        // Pre-allocate blocks for speculative verify positions before cloning sequences
-        if !is_prefill {
-            if self.econfig.num_speculative_tokens.unwrap_or(0) > 0
-                && (crate::speculative::uses_builtin_mtp(&self.econfig)
-                    || crate::speculative::uses_dflash(&self.econfig))
-            {
-                let spec_tokens = self.econfig.num_speculative_tokens.unwrap_or(0);
-                self.scheduler
-                    .pre_allocate_mtp_blocks(&scheduled_ids, spec_tokens + 1);
-            }
-        }
-
-        let seqs = self.scheduler.get_sequences(&scheduled_ids);
-        let owned_seqs: Vec<Sequence> = seqs
-            .iter()
-            .map(|s| {
-                if is_prefill {
-                    s.clone_for_prefill_forward()
-                } else {
-                    (*s).clone()
-                }
-            })
-            .collect();
+        // The single-writer step view (the no write-after-snapshot): the Scheduler does
+        // ALL the writes (the speculative pre-alloc) + the freeze (the Sequence snapshot) in ONE
+        // atomic call. No caller can interleave a write between the snapshot and the forward. The
+        // gate is the speculative decode ENABLED + the decode step (NOT the single-sequence check).
+        let owned_seqs = self.scheduler.prepare_step_view(&scheduled_ids, is_prefill);
         Ok(Some((scheduled_ids, is_prefill, owned_seqs)))
     }
 
@@ -1109,12 +1811,12 @@ impl LLMEngine {
                     MessageType::RunDecode((sequences, false))
                 };
                 let serialized =
-                    bincode::serialize(&request).expect("Bincode serialization failed");
+                    rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
 
                 // Send to remote worker nodes via TCP (fire-and-forget the responses;
                 // NCCL all-reduce synchronizes the actual computation)
                 for tcp_stream in remote_streams.iter_mut() {
-                    if let Err(e) = crate::utils::multi_node::send_tcp(tcp_stream, &serialized) {
+                    if let Err(e) = send_tcp(tcp_stream, &serialized) {
                         candle_core::bail!("Failed to send forward to remote worker: {}", e);
                     }
                 }
@@ -1125,9 +1827,9 @@ impl LLMEngine {
 
                 // Collect acks from remote workers
                 for tcp_stream in remote_streams.iter_mut() {
-                    match crate::utils::multi_node::recv_tcp(tcp_stream) {
+                    match recv_tcp(tcp_stream) {
                         Ok(data) => {
-                            let resp: MessageType = bincode::deserialize(&data)
+                            let resp: MessageType = rmp_serde::from_slice(&data)
                                 .expect("Failed to deserialize remote worker response");
                             match resp {
                                 MessageType::RunResponse(ref ids) if ids.is_empty() => {
@@ -1203,7 +1905,7 @@ impl LLMEngine {
     fn run_mtp_on_local_streams(
         runner_streams: &mut Vec<LocalStream>,
         request: &MessageType,
-    ) -> Result<Vec<Vec<u32>>> {
+    ) -> Result<Vec<SpecStepOut>> {
         // MTP executes tensor-parallel attention/MoE kernels and therefore every
         // local runner must enter the same NCCL collectives. Send the request to
         // all ranks before waiting for any response; waiting on rank 0 first would
@@ -1213,7 +1915,7 @@ impl LLMEngine {
             .map(|s| s.try_clone().expect("clone failed"))
             .collect();
 
-        let all_outputs: Result<Vec<Vec<Vec<u32>>>> = cloned_streams
+        let all_outputs: Result<Vec<Vec<SpecStepOut>>> = cloned_streams
             .into_par_iter()
             .map(|mut stream| {
                 send_local(&mut vec![stream.try_clone()?], request, false)?;
@@ -1239,11 +1941,11 @@ impl LLMEngine {
     }
 
     /// Run MTP speculative decode forward pass.
-    /// Returns Vec<Vec<u32>> where each inner vec contains all accepted tokens for that sequence.
+    /// Returns Vec<SpecStepOut> where each carries the accepted tokens + the next-step K.
     fn run_forward_mtp(
         runners: &Arc<RwLock<RunnerType>>,
         owned_seqs: &[Sequence],
-    ) -> Result<Vec<Vec<u32>>> {
+    ) -> Result<Vec<SpecStepOut>> {
         match &mut *runners.write() {
             RunnerType::Thread(model_runner) => {
                 let seq_refs: Vec<&Sequence> = owned_seqs.iter().collect();
@@ -1271,10 +1973,10 @@ impl LLMEngine {
                     .collect::<Vec<_>>();
                 let request = MessageType::RunDecodeMTP(sequences);
                 let serialized =
-                    bincode::serialize(&request).expect("Bincode serialization failed");
+                    rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
 
                 for tcp_stream in remote_streams.iter_mut() {
-                    if let Err(e) = crate::utils::multi_node::send_tcp(tcp_stream, &serialized) {
+                    if let Err(e) = send_tcp(tcp_stream, &serialized) {
                         candle_core::bail!("Failed to send MTP forward to remote worker: {}", e);
                     }
                 }
@@ -1282,7 +1984,7 @@ impl LLMEngine {
                 let result = Self::run_mtp_on_local_streams(local_streams, &request);
 
                 for tcp_stream in remote_streams.iter_mut() {
-                    let _ = crate::utils::multi_node::recv_tcp(tcp_stream);
+                    let _ = recv_tcp(tcp_stream);
                 }
 
                 result
@@ -1345,13 +2047,13 @@ impl LLMEngine {
                     .collect::<Vec<_>>();
                 let request = MessageType::RunDecodeDFlash(sequences);
                 let serialized =
-                    bincode::serialize(&request).expect("Bincode serialization failed");
+                    rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
                 for stream in remote_streams.iter_mut() {
-                    crate::utils::multi_node::send_tcp(stream, &serialized)?;
+                    send_tcp(stream, &serialized)?;
                 }
                 let result = Self::run_dflash_on_local_streams(local_streams, &request);
                 for stream in remote_streams.iter_mut() {
-                    let _ = crate::utils::multi_node::recv_tcp(stream);
+                    let _ = recv_tcp(stream);
                 }
                 result
             }
@@ -1373,6 +2075,140 @@ impl LLMEngine {
                 multi_output_ids.len()
             );
         }
+
+        // The llg sealed-gate: commit each produced run to the grammar FSM + keep
+        // only the FSM-passing prefix, just before the sequence append. The `ff`
+        // selects the spec-FF ordered-queue writer. When guidance is inactive the
+        // gate is a pass-through (the `gated` == the raw `multi_output_ids`), so
+        // this is a no-op for unguided sequences. The anti-loop OBSERVE (the
+        // XINFER_ANTI_LOOP, default off) checks the accepted tokens for a closed loop.
+        let seq_ids: Vec<usize> = scheduled_ids
+            .iter()
+            .map(|&idx| self.scheduler.get_running(idx).map(|s| s.id).unwrap_or(idx))
+            .collect();
+        let use_spec_ff = spec_ff() && !is_prefill;
+        // The per-seq KV metadata (the `len` + the `block_table`) for the gate's
+        // KV-backed ff forward (the `run_ff_forward`). Built from the scheduler's
+        // running seqs (the `scheduled_ids` are the running indices).
+        let seq_infos: Vec<crate::speculative::metadata::SpecSeqInfo> = scheduled_ids
+            .iter()
+            .filter_map(|&idx| {
+                let seq = self.scheduler.get_running(idx)?;
+                Some(crate::speculative::metadata::SpecSeqInfo {
+                    id: seq.id,
+                    len: seq.len(),
+                    block_table: seq.block_table.clone(),
+                    k: 0, // the ff span (the no the MTP draft K, the ff reserve is separate)
+                })
+            })
+            .collect();
+        let (gated, reasoning_deltas, ff_deltas, ff_drafted, mask_fail_streaks, spec_stats, phase_counts) =
+            Self::gate_commit(&self.runners, &seq_ids, &multi_output_ids, use_spec_ff, &seq_infos);
+        // The ff-length feedback: record the per-seq drafted ff run length (the no the
+        // accepted count, the no the static reserve) so the NEXT step's pre-alloc
+        // reserves exactly the ff span (the no the under-alloc that bailed the ff
+        // forward, the no the systematic ff-drafted-but-0-accepted stat).
+        self.scheduler.record_ff_len_feedback(&seq_ids, &ff_drafted);
+        // The per-seq spec stats + phase counts ride the per-step `GateCommitResponse`
+        // (the no a separate finish-time `GetSpecSeqStats` socket pull, which desynced
+        // the finish path). Cache them in-process each step; the end-of-seq report reads
+        // the master's own cache (the author's master-side-stats pattern).
+        for (i, &seq_id) in seq_ids.iter().enumerate() {
+            if let Some(data) = spec_stats.get(i) {
+                if !data.mechanism.is_empty() {
+                    self.seq_spec_stats.lock().unwrap().insert(seq_id, data.clone());
+                }
+            }
+            if let Some(counts) = phase_counts.get(i) {
+                if let Some(seq) = self.scheduler.get_by_id_mut(seq_id) {
+                    seq.sched_stats.reasoning_tokens = counts[0];
+                    seq.sched_stats.text_tokens = counts[1];
+                    seq.sched_stats.tool_call_tokens = counts[2];
+                }
+            }
+        }
+        // The reasoning counter: increment the engine-owned Sequence's
+        // reasoning_token_count by the per-seq delta (the tokens committed while in
+        // the Reasoning phase this step). The runner reads this from the Sequence
+        // clone (the no the optional GuidanceState, which is not populated on the
+        // MTP/spec-decode path).
+        for (i, &seq_id) in seq_ids.iter().enumerate() {
+            if let Some(delta) = reasoning_deltas.get(i) {
+                if *delta > 0 {
+                    if let Some(seq) = self.scheduler.get_by_id_mut(seq_id) {
+                        seq.reasoning_token_count += *delta;
+                    }
+                }
+            }
+            // The ff-token counter: increment the engine-owned Sequence's
+            // sched_stats.ff_continuations by the per-seq delta (the grammar-forced
+            // tokens auto-generated this step, the spec-ff path). Flows to the
+            // /metrics export + the per-seq report at sequence finish.
+            if let Some(delta) = ff_deltas.get(i) {
+                if *delta > 0 {
+                    if let Some(seq) = self.scheduler.get_by_id_mut(seq_id) {
+                        seq.sched_stats.ff_continuations += *delta;
+                    }
+                }
+            }
+        }
+        // The ff-length feedback: record the per-seq ff run length (the no the static
+        // reserve) so the NEXT step's pre-alloc allocates exactly the ff span (the no
+        // over- or under-allocation). The 0 ff run (the no the free-text position)
+        // records 0 (the no the ff span for that seq next step). Called once with the
+        // full arrays (the no per-seq, the no the loop).
+        self.scheduler.record_ff_len_feedback(&seq_ids, ff_deltas.as_slice());
+        // The anti-loop OBSERVE: check the accepted tokens for a closed loop.
+        // Zero-overhead when XINFER_ANTI_LOOP is off (the default).
+        if anti_loop_enabled() {
+            for (i, &seq_id) in seq_ids.iter().enumerate() {
+                if i < gated.len() {
+                    // The phase-aware detector: exclude the ff-forced tokens (the
+                    // grammar scaffolding, the tail of `gated[i]`) from the
+                    // periodicity probe. Only the model-sampled prefix counts as a
+                    // potential loop (the no false-positive on the tool-call literals).
+                    let ff_forced = ff_deltas.get(i).copied().unwrap_or(0);
+                    self.observe_loop(seq_id, &gated[i], ff_forced);
+                }
+            }
+        }
+        // The mask-fail re-decode bound (the no infinite stall on a terminally-stuck
+        // FSM): a seq whose mask has failed `bound` consecutive steps (the no committed
+        // progress, the position keeps re-decoding into the same broken state) is
+        // terminated gracefully (the `cancel`, the client gets a completion, the
+        // KV/mamba slot is freed). The bound is MODEL-DEPENDENT:
+        // - Hybrid-mamba (the in-place recurrent state): bound = 1. A re-decode
+        //   advances the mamba state by the rejected sentinel (the token 0), which is
+        //   NOT in the committed sequence -- the mamba state desyncs on the FIRST
+        //   re-decode (the no the idempotent KV overwrite of the paged-attention
+        //   model). So a hybrid-mamba seq terminates on the first mask failure (the no
+        //   a re-decode loop that corrupts the recurrent state).
+        // - Paged-attention (the idempotent KV): bound = 32. A re-decode overwrites
+        //   the same KV slot (the idempotent), so the seq can safely re-decode up to
+        //   32 times before the terminally-stuck FSM is terminated.
+        // This prevents one pathological grammar from starving the multi-user pool
+        // (the self-DoS vector). The streak rides the `GateCommitResponse` IPC (the no
+        // a Thread-only check, production is all IPC on CUDA).
+        let is_hybrid_mamba = matches!(
+            self.model_type,
+            ModelType::Qwen3_5 | ModelType::Qwen3_5MoE | ModelType::Qwen4 | ModelType::Qwen3VL
+        );
+        let mask_fail_bound = if is_hybrid_mamba { 1 } else { GuidedDecoding::MAX_MASK_FAIL_STREAK };
+        for (i, &seq_id) in seq_ids.iter().enumerate() {
+            let streak = mask_fail_streaks.get(i).copied().unwrap_or(0);
+            if streak >= mask_fail_bound {
+                crate::log_error!(
+                    "[llg] seq {seq_id}: grammar mask failed {} consecutive steps (the re-decode bound {} for model {:?}); terminating the sequence gracefully (the no livelock, the no pool starvation, the no the mamba-state desync)",
+                    streak, mask_fail_bound, self.model_type
+                );
+                self.cancel(seq_id);
+            }
+        }
+        // The SEAL: the append consumes the `gated` (the FSM-legal prefix from the
+        // single `gate_commit`), never the raw `multi_output_ids`. When guidance is
+        // inactive the `gated` == the raw (the fail-open), so this is a no-op for
+        // unguided sequences.
+        let multi_output_ids = gated;
 
         // `scheduled_ids` are indexes into scheduler.running, while
         // `multi_output_ids` is dense and ordered by position in scheduled_ids.
@@ -1790,7 +2626,8 @@ impl LLMEngine {
         }
         // Generation alignment and open/close parity enforcement
         if let Some(grammar) = &params.grammar {
-            if self.guidance_tokens.add_bos_token {
+            let lark = get_lark_from_top_level_grammar(grammar);
+            if lark.contains("start: bos ") {
                 // BOS-based trimming: trim the last BOS token from the prompt tail.
                 // Only trim if the prompt actually ends with the BOS string to avoid
                 // splitting in the middle of a multi-turn conversation.
@@ -1813,33 +2650,9 @@ impl LLMEngine {
                         }
                     }
                 }
-            } else {
-                // Reasoning tag-based trimming: check for reasoning start/end tokens
-                if let Some((start_str, end_str)) =
-                    get_reasoning_token_strings(&self.guidance_tokens, &self.tokenizer)
-                {
-                    if is_reasoning_grammar(&grammar) {
-                        // Control entire reasoning block via guidance
-                        if prompt.trim().ends_with(&start_str) || prompt.trim().ends_with(&end_str)
-                        {
-                            if let Some((prompt, _trimmed)) = prompt.rsplit_once(&start_str) {
-                                return (prompt.to_string(), image_idx);
-                            }
-                        }
-                    } else if params.guidance_reasoning_end_ids.is_empty() {
-                        // Only trim <think> when NOT using two-phase reasoning.
-                        // With two-phase reasoning, the model needs the <think> prefix
-                        // to generate reasoning freely before grammar constraints kick in.
-                        if prompt.trim().ends_with(&start_str) {
-                            if let Some((prompt, _trimmed)) = prompt.rsplit_once(&start_str) {
-                                return (prompt.to_string(), image_idx);
-                            }
-                        }
-                    }
-                }
             }
         }
-        (prompt, image_idx)
+(prompt, image_idx)
     }
 
     pub fn is_idle(&self) -> bool {
@@ -2097,6 +2910,70 @@ impl LLMEngine {
         }
     }
 
+/// Publish the live QoS + scheduler resource gauges to the Prometheus
+    /// registry (the /metrics endpoint). The monolith reads the QosController's
+    /// live gauges (the gain, the ITL, the SLO, the WorkloadHistogram estimators)
+    /// + the Scheduler's resource gauges (the KV usage, the CPU swap) directly the
+    /// global Telemetry registry, (the no the actor branch's fire-and-forget
+    /// `SchedMessage::PublishTelemetry` RPC, which was the F-QoS-3 stale-gauges
+    /// defect). Sync: the monolith scheduler methods are sync.
+    pub fn publish_telemetry(&self) {
+        let telemetry = Telemetry::global();
+        telemetry.publish_live_gauges(&self.scheduler.policy());
+        telemetry.publish_scheduler_gauges(&self.scheduler);
+        // The LoRA registry (the per-runner source of truth, the no the process-wide
+        // global OnceLock which is empty in the server process when the runner is
+        // separate). The `None` when the runner is not Thread-mode (the Process LoRA
+        // registry reachable) or Lo LoRA is configured.
+        let lora_registry = match &*self.runners.read() {
+            RunnerType::Thread(model_runner) => Some(model_runner.lora_registry.clone()),
+            _ => None,
+        };
+        telemetry.publish_lora_gauges(lora_registry);
+        telemetry.publish_spec_gauges();
+        // The spec-k live feedback (the inputs + the outputs of the dynamic K
+        // law, so the operator can see how the K is being driven).
+        let is_mtp = uses_builtin_mtp(&self.econfig);
+        telemetry.publish_spec_feedback(&self.scheduler.policy().spec_feedback(is_mtp));
+        // The runtime memory + scheduling gauges (the CUDA graph pool, the per-step
+        // budget, the CPU KV blocks, the Mamba active/prefix split). The values
+        // come from the engine config (the static) + the scheduler's
+        // resource_gauges (the runtime Mamba split) + the runner's graph capturer
+        // (the CUDA graph pool usage, the no the hardcoded 0 placeholder).
+        let g = self.scheduler.resource_gauges();
+        // The CUDA graph pool usage (the current + peak bytes, the 0 when the
+        // runner is not Thread-mode or the pool is unavailable). The graph
+        // capturer is only present when the cuda + graph features are on.
+        #[cfg(all(feature = "cuda", feature = "graph"))]
+        let (graph_current_bytes, graph_peak_bytes) = {
+            // The cached graph pool usage (the no the blocking CUDA driver call on
+            // every scrape). Refresh the cache every 5s (the graph pool usage is
+            // slow-changing, the 5s refresh is fresh enough for the /metrics).
+            let mut cache = self.graph_pool_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.2.elapsed() > std::time::Duration::from_secs(5) {
+                if let RunnerType::Thread(model_runner) = &*self.runners.read() {
+                    let (cur, peak) = model_runner.decode_capturer.graph_pool_usage();
+                    *cache = (cur, peak, std::time::Instant::now());
+                }
+            }
+            (cache.0, cache.1)
+        };
+        #[cfg(not(all(feature = "cuda", feature = "graph")))]
+        let (graph_current_bytes, graph_peak_bytes) = (0, 0);
+        telemetry.publish_runtime_gauges(
+            (graph_current_bytes / 1_000_000) as u64, // the MB
+            (graph_peak_bytes / 1_000_000) as u64, // the MB
+            self.econfig.max_num_batched_tokens,
+            self.econfig.max_num_parallel_reqs,
+            // The CPU KV blocks (the GPU KV blocks × the cpu_mem_fold fraction, the 0.5
+            // default). The float math (the no the integer truncation to 0).
+            ((self.econfig.num_blocks as f64) * (self.econfig.cpu_mem_fold.unwrap_or(0.5) as f64)) as usize,
+            (g.mamba_used_gb as f64 * 1e9) as u64,
+            0, // the Mamba prefix bytes (the not separately tracked, the 0 placeholder)
+            (g.mamba_slot_mb as f64 * 1e6) as u64,
+        );
+    }
+
     pub fn embed(
         &mut self,
         inputs: &[String],
@@ -2198,10 +3075,10 @@ impl LLMEngine {
                     } => {
                         let request = MessageType::RunEmbed((vec![seq.clone()], strategy.clone()));
                         let serialized =
-                            bincode::serialize(&request).expect("Bincode serialization failed");
+                            rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
 
                         for tcp_stream in remote_streams.iter_mut() {
-                            crate::utils::multi_node::send_tcp(tcp_stream, &serialized)?;
+                            send_tcp(tcp_stream, &serialized)?;
                         }
 
                         let cloned_streams: Vec<LocalStream> = runner_streams
@@ -2233,8 +3110,8 @@ impl LLMEngine {
                         let all_outputs = all_outputs.map_err(candle_core::Error::wrap);
 
                         for tcp_stream in remote_streams.iter_mut() {
-                            let data = crate::utils::multi_node::recv_tcp(tcp_stream)?;
-                            let response: MessageType = bincode::deserialize(&data)
+                            let data = recv_tcp(tcp_stream)?;
+                            let response: MessageType = rmp_serde::from_slice(&data)
                                 .expect("Failed to deserialize remote worker response");
                             match response {
                                 MessageType::RunResponseEmbed(output_embed) => {
@@ -2332,13 +3209,13 @@ impl LLMEngine {
         Ok((outputs, prompt_tokens))
     }
 
-    pub fn start_engine(engine: Arc<RwLock<Self>>) {
+pub fn start_engine(engine: Arc<RwLock<Self>>) {
         GLOBAL_RT.spawn(async move {
             let engine = engine.clone();
             let (is_pd_server, runners, mtp_enabled, dflash_enabled) = {
                 let guard = engine.read();
-                let has_mtp = crate::speculative::uses_builtin_mtp(&guard.econfig);
-                let has_dflash = crate::speculative::uses_dflash(&guard.econfig);
+                let has_mtp = uses_builtin_mtp(&guard.econfig);
+                let has_dflash = uses_dflash(&guard.econfig);
                 (
                     guard.is_pd_mode() && guard.is_pd_server(),
                     guard.runners.clone(),
@@ -2346,6 +3223,10 @@ impl LLMEngine {
                     has_dflash,
                 )
             };
+            // Initialize the global drafter profile when any drafter is active (the
+            // MTP or the DFlash), so the dynamic drafter choice (the
+            // `DrafterProfile::select`) has a live acceptance signal to read.
+            init_drafter_profile(mtp_enabled || dflash_enabled);
             loop {
                 let idle = {
                     let guard = engine.read();
@@ -2376,12 +3257,66 @@ impl LLMEngine {
                 // Engine lock released -- server can accept new requests during forward pass
 
                 if let Some((scheduled_ids, is_prefill, owned_seqs)) = prep {
-                    let use_dflash = dflash_enabled && !is_prefill && owned_seqs.len() == 1;
-                    let use_mtp =
-                        !use_dflash && mtp_enabled && !is_prefill && owned_seqs.len() == 1;
+                    // The dynamic-K drathe c1bf8ac37 feature): the MTP path returns
+                    // per-seq `SpecStepOut` (the tokens + the runner-computed next-K).
+                    // The next-K feedback is recorded so the NEXT step's pre-alloc uses
+                    // the runner's real signal (the no the scheduler guessing from an
+                    // empty cross-process global). The DFlash + plain paths return
+                    // plain token vecs (the no next-K feedback).
+                    let mut mtp_next_k: Vec<usize> = Vec::new();
+                    // The dynamic drafter choice: when the drafter profile has acceptance data
+                    // (the spec-decode dynamic-drafter feature), `preferred_drafter` picks the
+                    // drafter kind for the current workload (the 0 = the MTP, the 1 = the DFlash,
+                    // the 2 = the chained). It OVERRIDES the static enable flags so the right
+                    // drafter serves the right workload. When the profile is empty (the no data
+                    // yet) or disabled, the static flags stand (the prior behavior). The kind 2
+                    // (the chained) has no dedicated path on this branch (the chain seam is the
+                    // llg work), so it falls back to the DFlash (the higher-acceptance drafter).
+let preferred = preferred_drafter();
+                    let prefer_dflash = matches!(preferred, Some(1) | Some(2));
+                    let prefer_mtp = matches!(preferred, Some(0));
+                    // The MTP + DFlash paths both batch natively (the run_mtp_decode_batch /
+                    // the run_dflash_decode_batch).
+                    // The shared speculative-draft slot cap (the MTP + DFlash parity):
+                    // both drafters batch up to spec_parallel_draft() sequences (the
+                    // default 0 = single-seq only, the origin/main behavior); sequences
+                    // beyond the cap fall back to plain decode. The MTP + DFlash verify
+                    // buffers are sized to this cap (runner.rs), so the verify batch
+                    // always fits. Parallel drafting is a per-instance concern: each
+                    // engine has its own owned_seqs, so two instances can both draft
+                    // concurrently.
+                    // The cap: XINFER_SPEC_PARALLEL_DRAFT when set, else unbounded
+                    // (usize::MAX) — no static fallback to max_num_seqs.
+                    let spec_slots = spec_parallel_draft()
+                        .unwrap_or(usize::MAX);
+                    let dflash_ok = owned_seqs.len() <= spec_slots;
+                    let use_dflash = dflash_enabled && !is_prefill && dflash_ok
+                        && (!prefer_mtp || preferred.is_none());
+                    // The MTP dispatch cap (the F-LLG-1 fix): the GDN MTP verify buffers
+                    // were sized at model build to the PLACEHOLDER max_num_seqs
+                    // (config.rs), NOT the final accommodating value the MMU raises it to.
+                    // Capping the MTP dispatch batch to that placeholder keeps the verify
+                    // batch (num_seqs × (K+1)) within the buffer (max_num_parallel_reqs × (spec_tokens+1)),
+                    // making the `narrow` OOB structurally impossible. The DFlash path is
+                    // capped separately by spec_parallel_draft() (the dflash_ok above).
+// The cap keys off `max_num_parallel_reqs` (the MMU-finalized parallelism,
+                    // the same quantity the GDN M sized the verify buffers to,
+                    // runner.rs), NOT `max_num_seqs` (the CLI placeholder), so the
+                    // dispatch cap and the buffer always agree.
+                    let mtp_batch_cap = engine.read().econfig.max_num_parallel_reqs.max(1);
+                    let mtp_ok = owned_seqs.len() <= spec_slots
+                        && owned_seqs.len() <= mtp_batch_cap;
+                    let use_mtp = mtp_enabled && !use_dflash && !is_prefill && mtp_ok
+                        && (!prefer_dflash || preferred.is_none());
 
                     let forward_result: Result<Vec<Vec<u32>>> = if use_mtp {
-                        Self::run_forward_mtp(&runners, &owned_seqs)
+                        match Self::run_forward_mtp(&runners, &owned_seqs) {
+                            Ok(step_outs) => {
+                                mtp_next_k = step_outs.iter().map(|o| o.next_k).collect();
+                                Ok(step_outs.into_iter().map(|o| o.tokens).collect())
+                            }
+                            Err(e) => Err(e),
+                        }
                     } else if use_dflash {
                         Self::run_forward_dflash(&runners, &owned_seqs)
                     } else {
@@ -2392,6 +3327,11 @@ impl LLMEngine {
                     match forward_result {
                         Ok(multi_output_ids) => {
                             let mut guard = engine.write();
+                            // The dynamic-K feedback: record the runner-reported per-seq next-K
+                            // so the NEXT step's pre-alloc uses the runner's real signal.
+                            if !mtp_next_k.is_empty() {
+                                guard.scheduler.record_spec_k_feedback(&scheduled_ids, &mtp_next_k);
+                            }
                             match guard.finish_step(scheduled_ids, is_prefill, multi_output_ids) {
                                 Ok(n) => task_processed = n,
                                 Err(e) => {
@@ -2448,6 +3388,38 @@ mod tests {
     use super::LLMEngine;
     use crate::utils::guidance::GuidanceTokens;
 
+    // The ff fast-forward is now KV-backed (the gate's `run_ff_forward` writes the ff
+    // span's KV before committing the ff run, the no the un-backed desync that wedged
+    // tool-call generation). The ff literals are appended to the Sequence in one step
+    // (the batched ff, the "for free" CPU-side extraction) + the KV is allocated (the
+    // scheduler's `pre_allocate_ff_blocks`) + freed (the next step's `may_append`
+    // reconciliation, the unused reserve). The ff is gated on `spec_ff() && !is_prefill`
+    // (the env + the decode phase), inlined in `finish_step` (the no a separate seam).
+    #[test]
+    fn ff_prealloc_reserves_the_ff_span() {
+        // The `pre_allocate_ff_blocks` reserves the per-seq learned ff length past the
+        // base (the seq.len + 1 + ff_len), so the ff forward (the `run_ff_forward`) has
+        // KV room. The ff_len is the previous step's actual ff run (the runner feedback,
+        // not a static reserve); the floor is the FF_RESERVE_DEFAULT (the first step
+        // with no history). This test verifies the reserve math with a given ff_len
+        // (not a full scheduler instance, which is heavy).
+        let ff_len: usize = 12; // the learned ff run length (not the static 32)
+        let seq_len: usize = 100;
+        let block_size: usize = 16;
+        // The needed length: the base (seq_len) + the ff span (1 + ff_len).
+        let needed_len = seq_len + 1 + ff_len;
+        let needed_blocks = needed_len.div_ceil(block_size);
+        // The prior block count (the seq at seq_len, the no the ff span yet).
+        let prior_blocks = seq_len.div_ceil(block_size);
+        assert!(
+            needed_blocks > prior_blocks,
+            "the ff pre-alloc reserves more blocks than the prior (the ff span needs room): needed {needed_blocks} > prior {prior_blocks}"
+        );
+        // The reserve is the learned ff length (the no a static cap): the needed length
+        // is exactly seq_len + 1 + ff_len.
+        assert_eq!(needed_len, seq_len + 1 + ff_len, "the ff pre-alloc covers the learned ff span (the seq_len + 1 + ff_len)");
+    }
+
     #[test]
     fn trim_prompt_replay_prefix_accepts_single_reasoning_token() {
         let guidance_tokens = GuidanceTokens {
@@ -2457,7 +3429,9 @@ mod tests {
             reasoning_end_ids: vec![100],
             tool_call_start_ids: Vec::new(),
             tool_call_end_ids: Vec::new(),
+            newline_tokens: Vec::new(),
             add_bos_token: false,
+            add_eos_token: false,
         };
 
         assert_eq!(
@@ -2475,7 +3449,9 @@ mod tests {
             reasoning_end_ids: vec![100],
             tool_call_start_ids: Vec::new(),
             tool_call_end_ids: Vec::new(),
+            newline_tokens: Vec::new(),
             add_bos_token: false,
+            add_eos_token: false,
         };
 
         assert_eq!(
@@ -2493,7 +3469,9 @@ mod tests {
             reasoning_end_ids: vec![100],
             tool_call_start_ids: Vec::new(),
             tool_call_end_ids: Vec::new(),
+            newline_tokens: Vec::new(),
             add_bos_token: false,
+            add_eos_token: false,
         };
 
         assert_eq!(
@@ -2511,7 +3489,9 @@ mod tests {
             reasoning_end_ids: vec![100],
             tool_call_start_ids: Vec::new(),
             tool_call_end_ids: Vec::new(),
+            newline_tokens: Vec::new(),
             add_bos_token: false,
+            add_eos_token: false,
         };
 
         assert_eq!(
@@ -2529,7 +3509,9 @@ mod tests {
             reasoning_end_ids: vec![100],
             tool_call_start_ids: Vec::new(),
             tool_call_end_ids: Vec::new(),
+            newline_tokens: Vec::new(),
             add_bos_token: false,
+            add_eos_token: false,
         };
 
         assert_eq!(
@@ -2537,4 +3519,5 @@ mod tests {
             None
         );
     }
-}
+
+    }

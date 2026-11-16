@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Mutex;
-
-/// DFlash2 drafts attend to a bounded projected-context window (matches reference training).
-const DEFAULT_CONTEXT_WINDOW: usize = 512;
+use crate::utils::apply_static_rope_scaling;
+use crate::utils::guidance::OutputPhase;
+use crate::utils::guided_decoding::apply_vob_to_logits_row;
 
 pub struct DFlashDrafter {
     pub draft_model: DFlashDraftModel,
@@ -30,12 +30,9 @@ impl DFlashDrafter {
         device: &Device,
         num_speculative_tokens: Option<usize>,
     ) -> Result<Self> {
-        if !draft_config.is_dflash2() {
-            candle_core::bail!(
-                "Only DFlash2 draft models are supported (architecture DFlash2* or dflash_config.selector_top_k). \
-                 For Qwen3.5 built-in speculative decoding, use --num-speculative-tokens without --draft-model."
-            );
-        }
+        // DFlash1 and DFlash2 are both supported. DFlash2 checkpoints carry the
+        // candidate selector + grouped conv; DFlash1 has neither and uses the
+        // plain-argmax draft path (see DFlashDraftModel::select_from_logits).
 
         let draft_vb = unsafe {
             candle_nn::var_builder::ShardedSafeTensors::var_builder(
@@ -59,13 +56,14 @@ impl DFlashDrafter {
         let block_size =
             num_speculative_tokens.unwrap_or_else(|| draft_config.block_size().saturating_sub(1));
         let mask_token_id = draft_config.mask_token_id().unwrap_or(0);
-        let context_window = std::cmp::min(
-            DEFAULT_CONTEXT_WINDOW,
-            draft_config.max_position_embeddings.max(1),
-        );
+        let context_window = match spec_context_window() {
+            // 0 = unbounded full history (the original DFlash behavior).
+            0 => draft_config.max_position_embeddings.max(1),
+            n => std::cmp::min(n, draft_config.max_position_embeddings.max(1)),
+        };
 
         crate::log_info!(
-            "DFlash2 drafter initialized: {} layers, num_speculative_tokens={}, target_layer_ids={:?}, mask_token_id={}, context_window={}",
+            "DFlash drafter initialized: {} layers, num_speculative_tokens={}, target_layer_ids={:?}, mask_token_id={}, context_window={}",
             draft_config.num_hidden_layers,
             block_size,
             target_layer_ids,
@@ -95,14 +93,25 @@ impl DFlashDrafter {
     }
 
     /// Run the DFlash2 draft block and select tokens via the top-k candidate lattice.
+    /// `max_draft` bounds the draft length to the per-seq dynamic K (the `SpecSeqInfo.k`,
+    /// the no the fixed `num_speculative_tokens` ceiling). The drafter always produces
+    /// `min(num_speculative_tokens, max_draft)` tokens; a `max_draft` of 0 (the SD off for
+    /// this seq, the plain decode) yields an empty draft (the caller falls back to the
+    /// anchor-only verify, mirroring the MTP `num_draft == 0` path). This keeps the
+    /// verify length (`1 + k`) in lockstep with the scheduler's `k.max(1)` KV pre-alloc,
+    /// so `compute_slot_mappings` never runs past the block_table.
     pub fn draft_tokens(
         &self,
         target_hidden: &Tensor,
         embed_fn: &dyn Fn(&Tensor) -> Result<Tensor>,
         lm_head_fn: &dyn Fn(&Tensor) -> Result<Tensor>,
         anchor_token: u32,
+        max_draft: usize,
     ) -> Result<Vec<u32>> {
-        let n = self.num_speculative_tokens;
+        let n = std::cmp::min(self.num_speculative_tokens, max_draft);
+        if n == 0 {
+            return Ok(Vec::new());
+        }
         let mut block_ids = vec![self.mask_token_id; n + 1];
         block_ids[0] = anchor_token;
 
@@ -142,6 +151,77 @@ impl DFlashDrafter {
         let draft_logits = lm_head_fn(&draft_hidden)?;
         self.draft_model
             .select_candidates(&draft_hidden, &draft_logits, anchor_token)
+    }
+
+    /// The grammar-masked draft (the `XINFER_SPEC_DRAFT_MASK` gate). Same parallel burst
+    /// as `draft_tokens`, but the per-slot candidate selection is constrained by the
+    /// `allow` matrix (the `[n, vocab]` F32, 1.0 = legal / 0.0 = illegal, the
+    /// `select_tokens_masked` idiom at dflash.rs:935). The burst is parallel, so all
+    /// slots are masked by `mask_0` (the committed-state mask, the only one known
+    /// pre-burst -- the under-restrictive but safe choice); the caller then
+    /// sequentially validates the burst against the MaskStream (the truncation at the
+    /// first out-of-mask draft). When `allow` is `None` (the gate off), this is
+    /// identical to `draft_tokens` (full back-compat).
+    pub fn draft_tokens_masked(
+        &self,
+        target_hidden: &Tensor,
+        embed_fn: &dyn Fn(&Tensor) -> Result<Tensor>,
+        lm_head_fn: &dyn Fn(&Tensor) -> Result<Tensor>,
+        anchor_token: u32,
+        max_draft: usize,
+        allow: Option<&Tensor>, // the [n, vocab] F32 allow-matrix (the mask_0 replicated)
+    ) -> Result<Vec<u32>> {
+        let n = std::cmp::min(self.num_speculative_tokens, max_draft);
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut block_ids = vec![self.mask_token_id; n + 1];
+        block_ids[0] = anchor_token;
+
+        let block_tensor = Tensor::from_vec(
+            block_ids.iter().map(|&x| x as i64).collect::<Vec<_>>(),
+            (n + 1,),
+            &self.device,
+        )?;
+
+        let noise_embedding = embed_fn(&block_tensor)?.to_dtype(self.dtype)?;
+
+        let target_hidden_2d = if target_hidden.rank() == 3 {
+            let (_, ctx, h) = target_hidden.dims3()?;
+            target_hidden.reshape((ctx, h))?
+        } else {
+            target_hidden.clone()
+        };
+        let target_hidden_typed = target_hidden_2d.to_dtype(self.dtype)?;
+
+        let ctx_len = target_hidden_typed.dim(0)?;
+        let noise_2d = if noise_embedding.rank() == 3 {
+            let (_, s, h) = noise_embedding.dims3()?;
+            noise_embedding.reshape((s, h))?
+        } else {
+            noise_embedding
+        };
+
+        let total_len = ctx_len + n + 1;
+        let positions: Vec<i64> = (0..total_len as i64).collect();
+        let positions_tensor = Tensor::from_vec(positions, (total_len,), &self.device)?;
+
+        let draft_hidden =
+            self.draft_model
+                .forward(&target_hidden_typed, &noise_2d, &positions_tensor)?;
+        let total_out = draft_hidden.dim(0)?;
+        let draft_hidden = draft_hidden.narrow(0, total_out - n, n)?;
+        let draft_logits = lm_head_fn(&draft_hidden)?;
+        // The masked candidate selection (the `select_tokens_masked`, the grammar-gated
+        // draft). The `allow` is the [n, vocab] matrix (the MaskStream's greedy
+        // pre-walk, the sequentially-induced per-slot masks, the DFlash2 lattice
+        // `select_masked` / the DFlash1 pre-mask argmax).
+        self.draft_model.select_tokens_masked(
+            &draft_logits,
+            &draft_hidden,
+            anchor_token,
+            allow,
+        )
     }
 
     pub fn target_layer_ids(&self) -> &[usize] {
@@ -199,8 +279,11 @@ impl DFlashDrafter {
 use crate::core::runner::{Model, ModelRunner, Seqs};
 use crate::models::layers::linear::set_linear_is_prefill;
 use crate::speculative::metadata::SpecSeqInfo;
+use crate::speculative::spec_stats::spec_stats_update;
 use crate::speculative::verify::{dflash_stats_summary, dflash_stats_update, verify_draft_greedy};
+use crate::speculative::resolve_draft_model;
 use crate::utils::config::EngineConfig;
+use crate::utils::env::{spec_context_window, spec_draft_mask, spec_graph};
 use attention_rs::InputMetadata;
 
 /// Collect target-layer hidden states for DFlash2 context / verify refresh.
@@ -225,6 +308,15 @@ fn forward_collecting_target(
 impl ModelRunner {
     /// One DFlash2 speculative decode step (anchor + draft + verify).
     pub fn run_dflash_decode(&self, seqs: Seqs) -> Result<Vec<Vec<u32>>> {
+        // The engine-stamped reasoning count (the no the optional GuidanceState,
+        // which is not populated on the DFlash path).
+        if let Seqs::DecodeVec(ref decoded) = seqs {
+            for ds in decoded.iter() {
+                let eor = ds.sampling_params.guidance_reasoning_end_ids.first().copied().unwrap_or(0);
+                let newline = ds.sampling_params.guidance_newline_tokens.clone();
+                self.guided_decoding().set_reasoning_count(ds.id, ds.reasoning_token_count, eor, newline);
+            }
+        }
         let batch_size = match seqs {
             Seqs::SeqRefs(ref refs) => refs.len(),
             Seqs::DecodeVec(ref decoded) => decoded.len(),
@@ -237,22 +329,42 @@ impl ModelRunner {
             return Ok(output.into_iter().map(|token| vec![token]).collect());
         };
 
-        let seq_info = match seqs {
+        let mut seq_info = match seqs {
             Seqs::SeqRefs(ref refs) if refs.len() == 1 => SpecSeqInfo {
                 id: refs[0].id,
                 len: refs[0].len(),
                 block_table: refs[0].block_table.clone(),
+                k: refs[0].spec_k,
             },
             Seqs::DecodeVec(ref decoded) if decoded.len() == 1 => SpecSeqInfo {
                 id: decoded[0].id,
                 len: decoded[0].len,
                 block_table: decoded[0].block_tables.clone(),
+                k: decoded[0].spec_k,
             },
             _ => {
                 let output = self.run(seqs, false)?;
                 return Ok(output.into_iter().map(|token| vec![token]).collect());
             }
         };
+
+        // The reasoning-budget suppression: when the sequence is still in the
+        // `Reasoning` region + the budget is exhausted (the count >= the
+        // XINFER_MAX_REASONING_TOKENS), suppress the drafts (the k = 0) so the
+        // step produces only the forced anchor (the end-of-reasoning token, the
+        // gate injection). The `phase == Reasoning` guard scopes this to the
+        // reasoning region only — once the EOR is injected the phase moves to
+        // `Text` and drafts resume for the answer region.
+        if seq_info.k > 0
+            && self.guided_decoding().phase(seq_info.id) == OutputPhase::Reasoning
+            && self.guided_decoding().reasoning_budget_exhausted(seq_info.id)
+        {
+            crate::log_info!(
+                "[reasoning-bias] seq {}: budget exhausted, suppressing DFlash drafts (k {} -> 0) to force the end-of-reasoning token",
+                seq_info.id, seq_info.k
+            );
+            seq_info.k = 0;
+        }
 
         let (input_ids, positions, input_metadata) = match seqs {
             Seqs::SeqRefs(ref refs) => self.prepare_decode(refs.iter())?,
@@ -327,8 +439,37 @@ impl ModelRunner {
                 _ => candle_core::bail!("DFlash2 supports Qwen3.5 family targets"),
             }
         };
-        let draft_tokens =
-            drafter.draft_tokens(&target_hidden, &embed_fn, &lm_head_fn, anchor_token)?;
+        // The draft-side grammar mask (the `XINFER_SPEC_DRAFT_MASK` gate). When active +
+        // the seq is guided, build the per-slot allow-matrix (the `[n, vocab]` F32,
+        // the MaskStream's greedy pre-walk, the sequentially-induced masks) + draft
+        // with it (the `draft_tokens_masked`, the DFlash2 lattice `select_masked` /
+        // the DFlash1 pre-mask argmax). When the gate is off OR the seq is unguided,
+        // the prior unmasked `draft_tokens` (full back-compat).
+        let dflash_allow: Option<Tensor> = if spec_draft_mask() {
+            self.guided_decoding()
+                .mask_stream_for(seq_info.id)
+                .map(|mut stream| {
+                    let n = seq_info.k.max(1);
+                    let vocab = drafter.draft_model.config.vocab_size;
+                    stream.greedy_allow_matrix(n, vocab, &self.device())
+                })
+                .transpose()
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let draft_tokens = match dflash_allow {
+            Some(allow) => drafter.draft_tokens_masked(
+                &target_hidden,
+                &embed_fn,
+                &lm_head_fn,
+                anchor_token,
+                seq_info.k,
+                Some(&allow),
+            )?,
+            None => drafter.draft_tokens(&target_hidden, &embed_fn, &lm_head_fn, anchor_token, seq_info.k)?,
+        };
         if draft_tokens.is_empty() {
             return Ok(vec![vec![anchor_token]]);
         }
@@ -350,10 +491,11 @@ impl ModelRunner {
         let _verify_guard = set_linear_is_prefill(true);
 
         #[cfg(all(feature = "cuda", feature = "graph"))]
-        let use_verify_graph = self
-            .mtp_capturer
-            .as_ref()
-            .map_or(false, |c| c.is_mtp_captured(verify_len));
+        let use_verify_graph = spec_graph()
+            && self
+                .mtp_capturer
+                .as_ref()
+                .map_or(false, |c| c.is_mtp_captured(verify_len));
         #[cfg(not(all(feature = "cuda", feature = "graph")))]
         let use_verify_graph = false;
 
@@ -433,7 +575,39 @@ impl ModelRunner {
             )
         };
 
-        let verify_result = verify_draft_greedy(&verify_logits, &draft_tokens)?;
+        // The DFlash drafter proposes from its own logits; the verify step compares the
+        // target's *masked* distribution against the drafts. The `p_target` must be
+        // the grammar-masked distribution (the illegal tokens -inf'd per verify row,
+        // the `project_verify_masks` + the shared `apply_vob_to_logits_row`), not the
+        // raw full-vocab logits -- otherwise the greedy argmax can land on a grammar-
+        // illegal token (the same desync the MTP rejection path had). When the seq is
+        // unguided (the no grammar), the projection is `None` + the raw logits stand.
+        let masked_verify_logits = match self
+            .guided_decoding()
+            .project_verify_masks(seq_info.id, &draft_tokens, verify_len)
+        {
+            Some(Ok(rows)) => {
+                let vocab = verify_logits.dim(1)?;
+                let mut out = verify_logits
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1()?;
+                for (row, mask) in rows.iter().enumerate() {
+                    if row >= verify_len {
+                        break;
+                    }
+                    apply_vob_to_logits_row(&mut out[row * vocab..(row + 1) * vocab], mask);
+                }
+                Tensor::from_vec(out, verify_logits.shape().clone(), verify_logits.device())?
+            }
+            Some(Err(e)) => {
+                // The projection failed (a grammar error mid-verify). Fail closed (the
+                // no silent unmasked fallback, which would admit illegal tokens).
+                return Err(candle_core::Error::wrap(e));
+            }
+            None => verify_logits.clone(), // the unguided seq (the no grammar, the raw logits)
+        };
+        let verify_result = verify_draft_greedy(&masked_verify_logits, &draft_tokens)?;
         let commit_len = 1 + verify_result.num_accepted;
         if verify_result.num_accepted < verify_result.num_proposed
             && !self.rollback_mamba(seq_info.id, commit_len)?
@@ -457,6 +631,7 @@ impl ModelRunner {
         if dflash_stats_update(verify_result.num_proposed, verify_result.num_accepted) {
             crate::log_info!("{}", dflash_stats_summary());
         }
+        spec_stats_update("DFlash", seq_info.id, &verify_result);
         Ok(vec![result_tokens])
     }
 
@@ -472,6 +647,7 @@ impl ModelRunner {
                     id: seq.id,
                     len: seq.len(),
                     block_table: seq.block_table.clone(),
+                    k: seq.spec_k,
                 })
                 .collect::<Vec<_>>(),
             Seqs::DecodeVec(ref decoded) => decoded
@@ -480,6 +656,7 @@ impl ModelRunner {
                     id: seq.id,
                     len: seq.len,
                     block_table: seq.block_tables.clone(),
+                    k: seq.spec_k,
                 })
                 .collect::<Vec<_>>(),
         };
@@ -554,24 +731,94 @@ impl ModelRunner {
             let target_hidden = drafter
                 .build_draft_context(seq_info.id)?
                 .ok_or_else(|| candle_core::Error::Msg("DFlash2 context cache is empty".into()))?;
-            draft_tokens.push(drafter.draft_tokens(
-                &target_hidden,
-                &embed_fn,
-                &lm_head_fn,
-                anchor_token,
-            )?);
+            // The per-seq dynamic K: draft `seq_info.k` tokens (the no the fixed
+            // num_speculative_tokens ceiling). The batch verify below uses the
+            // batch-max K (the uniform q_len for the one attention pass), but each
+            // seq drafts its own dynamic length (mirroring the MTP batch pattern).
+// The reasoning-budget suppression (the llg feature): when the sequence is still
+            // in the `Reasoning` region + the budget is exhausted for this seq (the
+            // count >= the XINFER_MAX_REASONING_TOKENS), draft 0 tokens (the anchor
+            // only, the forced end-of-reasoning token). The `phase == Reasoning` guard
+            // scopes this to the reasoning region only.
+            let k = if seq_info.k > 0
+                && self.guided_decoding().phase(seq_info.id) == OutputPhase::Reasoning
+                && self.guided_decoding().reasoning_budget_exhausted(seq_info.id)
+            {
+                crate::log_info!(
+                    "[reasoning-bias] seq {}: budget exhausted, suppressing DFlash drafts (k {} -> 0) to force the end-of-reasoning token",
+                    seq_info.id, seq_info.k
+                );
+                0
+            } else {
+                seq_info.k
+            };
+            // The draft-side grammar mask (the `XINFER_SPEC_DRAFT_MASK` gate): when on
+            // + the seq is guided + k > 0, draft with the per-slot allow-matrix (the
+            // MaskStream's greedy pre-walk); else the prior unmasked `draft_tokens`.
+            let allow = if spec_draft_mask() && k > 0 {
+                self.guided_decoding()
+                    .mask_stream_for(seq_info.id)
+                    .map(|mut stream| {
+                        stream.greedy_allow_matrix(
+                            k.max(1),
+                            drafter.draft_model.config.vocab_size,
+                            &self.device(),
+                        )
+                    })
+                    .transpose()
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let drafts = match allow {
+                Some(a) => drafter.draft_tokens_masked(
+                    &target_hidden,
+                    &embed_fn,
+                    &lm_head_fn,
+anchor_token,
+                    k,
+                    Some(&a),
+                )?,
+                None => drafter.draft_tokens(
+                    &target_hidden,
+                    &embed_fn,
+                    &lm_head_fn,
+                    anchor_token,
+                    k,
+                )?,
+            };
+            draft_tokens.push(drafts);
         }
-        let verify_len = 1 + drafter.num_speculative_tokens;
-        if draft_tokens
-            .iter()
-            .any(|tokens| tokens.len() != drafter.num_speculative_tokens)
-        {
-            candle_core::bail!("DFlash2 batch produced an unexpected draft length");
+        // The batch verify length: the MAX per-seq K across the batch (the uniform
+        // q_len for the one attention pass). A seq with a smaller K drafts fewer
+        // tokens; its verify positions beyond its draft are the anchor-only (the no
+        // over-verify past the seq's own K). The scheduler pre-allocates the
+        // batch-max K for every seq in the speculative batch (the no the per-seq k,
+        // which would under-alloc the shorter-draft seqs' verify positions).
+        // The clamp-max K is clamped to the drafter's ceiling (the no the verify
+        // exceeds the captured graph size).
+        let max_k = seq_infos.iter().map(|s| s.k).max().unwrap_or(0).min(self.dflash_drafter.as_ref().map(|d| d.num_speculative_tokens).unwrap_or(0));
+        let verify_len = 1 + max_k;
+        if draft_tokens.iter().any(|tokens| tokens.is_empty() && max_k > 0) {
+            // The no draft produced for some seq (the empty-draft bail): the anchor only,
+            // the no speculative K (the next_k = 0, the no verify).
+            return Ok(anchor_tokens
+                .into_iter()
+                .map(|anchor| vec![anchor])
+                .collect());
         }
         let mut verify_tokens = Vec::with_capacity(seq_infos.len() * verify_len);
         for (anchor, drafts) in anchor_tokens.iter().zip(&draft_tokens) {
             verify_tokens.push(*anchor);
             verify_tokens.extend_from_slice(drafts);
+            // The pad the shorter drafts to the batch-max (the uniform verify tensor).
+            // The padding tokens are the anchor (the no-op verify position, the
+            // verify_draft_greedy compares up to the draft length, the padding is
+            // never accepted).
+            for _ in drafts.len()..max_k {
+                verify_tokens.push(*anchor);
+            }
         }
         let q_lens = vec![verify_len; seq_infos.len()];
         let slot_mappings = seq_infos
@@ -627,7 +874,38 @@ impl ModelRunner {
         {
             let offset = index * verify_len;
             let per_seq_logits = verify_logits.narrow(0, offset, verify_len)?;
-            let verify_result = verify_draft_greedy(&per_seq_logits, drafts)?;
+            // The DFlash drafter proposes from its own logits; the verify step compares
+            // the target's *masked* distribution against the drafts. The `p_target`
+            // must be the grammar-masked distribution (the illegal tokens -inf'd per
+            // verify row, the `project_verify_masks` + the shared `apply_vob_to_
+            // logits_row`), not the raw full-vocab logits. When the seq is unguided
+            // (the no grammar), the projection is `None` + the raw logits stand.
+            let masked_per_seq_logits = match self
+                .guided_decoding()
+                .project_verify_masks(seq_info.id, drafts, verify_len)
+            {
+                Some(Ok(rows)) => {
+                    let vocab = per_seq_logits.dim(1)?;
+                    let mut out = per_seq_logits
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1()?;
+                    for (row, mask) in rows.iter().enumerate() {
+                        if row >= verify_len {
+                            break;
+                        }
+                        apply_vob_to_logits_row(&mut out[row * vocab..(row + 1) * vocab], mask);
+                    }
+                    Tensor::from_vec(out, per_seq_logits.shape().clone(), per_seq_logits.device())?
+                }
+                Some(Err(e)) => {
+                    // The projection failed (a grammar error mid-verify). Fail closed
+                    // (the no silent unmasked fallback, which would admit illegal tokens).
+                    return Err(candle_core::Error::wrap(e));
+                }
+                None => per_seq_logits.clone(), // the unguided seq (the no grammar, the raw logits)
+            };
+            let verify_result = verify_draft_greedy(&masked_per_seq_logits, drafts)?;
             let commit_len = 1 + verify_result.num_accepted;
             if verify_result.num_accepted < verify_result.num_proposed
                 && !self.rollback_mamba_at(seq_info.id, commit_len, offset)?
@@ -649,6 +927,7 @@ impl ModelRunner {
             if dflash_stats_update(verify_result.num_proposed, verify_result.num_accepted) {
                 crate::log_info!("{}", dflash_stats_summary());
             }
+            spec_stats_update("DFlash", seq_info.id, &verify_result);
             result.push(output);
         }
         Ok(result)
@@ -667,8 +946,8 @@ pub fn init_dflash_drafter(
         return Ok(None);
     }
 
-    crate::log_info!("Loading external DFlash2 draft model...");
-    let (model_id, weight_path) = crate::speculative::resolve_draft_model(draft_model);
+    crate::log_info!("Loading external DFlash draft model...");
+    let (model_id, weight_path) = resolve_draft_model(draft_model);
     let loader = crate::utils::downloader::Downloader::new(model_id, weight_path, None);
     let (draft_paths, is_gguf) = loader
         .prepare_draft_model_weights(econfig.hf_token.clone(), econfig.hf_token_path.clone())?;
@@ -678,8 +957,15 @@ pub fn init_dflash_drafter(
 
     let config_data = std::fs::read(draft_paths.get_config_filename())
         .map_err(|e| candle_core::Error::Msg(format!("Failed to read DFlash2 config: {e}")))?;
-    let draft_config: DFlashModelConfig = serde_json::from_slice(&config_data)
+    let mut draft_config: DFlashModelConfig = serde_json::from_slice(&config_data)
         .map_err(|e| candle_core::Error::Msg(format!("Failed to parse DFlash2 config: {e}")))?;
+    // Reuse the CLI-driven dynamic YARN machinery so the drafter's rope matches
+    // the base model (same derive_yarn_parameters theta adjustment + mscale).
+    if let Some(map) =
+        apply_static_rope_scaling(econfig.yarn_scaling_factor, draft_config.max_position_embeddings)
+    {
+        draft_config.rope_scaling = Some(map);
+    }
     let draft_dtype = crate::utils::get_dtype(None);
     let drafter = DFlashDrafter::new(
         &draft_config,
@@ -689,6 +975,6 @@ pub fn init_dflash_drafter(
         device,
         econfig.num_speculative_tokens,
     )?;
-    crate::log_info!("External DFlash2 draft model loaded successfully");
+    crate::log_info!("External DFlash draft model loaded successfully");
     Ok(Some(drafter))
 }

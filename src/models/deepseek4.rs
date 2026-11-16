@@ -1,4 +1,5 @@
 use crate::models::layers::distributed::{AllReduce, Comm, VocabParallelLinear};
+use crate::core::lora::apply_embedding_lora;
 use crate::models::layers::ds_v4::{
     hc_expand, hc_head, hc_post, hc_pre_norm, CompressorDecodeState, CompressorWeights,
     FusedMoeMxfp4, HcBlockWeights, HcHeadWeights, HcHiddenStates, IndexerDecodeState,
@@ -2001,7 +2002,7 @@ impl DeepSeekV4ForCausalLM {
             &config.quantization_config,
             &None,
             dtype,
-        )?;
+        )?.with_lora_module("lm_head".to_string());
 
         // HC head weights (for the final collapse)
         let hc_head = if v4_cfg.hc_mult > 1 {
@@ -2070,6 +2071,8 @@ impl DeepSeekV4ForCausalLM {
 
     pub fn embed_forward(&self, xs: &Tensor) -> Result<Tensor> {
         let xs = self.embed_tokens.forward(xs)?;
+        // The embedding LoRA (the #1.11): the active tenant's embedding delta.
+        let xs = apply_embedding_lora(&xs)?;
         // W2 only requants routed MoE experts; dense/attn stay FP8 and need BF16/F16 acts.
         // Casting embeds to F32 (ISQ/GGUF path) breaks fp8_matmul_cutlass on SM90.
         let is_w2 = self
@@ -2094,13 +2097,13 @@ impl DeepSeekV4ForCausalLM {
         positions: &Tensor,
         kv_caches: Option<&Vec<(Tensor, Tensor)>>,
         input_metadata: &InputMetadata,
-        embeded_inputs: bool,
+        embedded_inputs: bool,
     ) -> Result<Tensor> {
         // The V4 kernels accept many query rows, but the compressor and indexer
         // keep one recurrent state machine. Dispatch one request at a time and
         // park that state by sequence id: the scheduler gets a batched API
         // without ever mixing two histories in the same recurrent state.
-        let xs = if embeded_inputs {
+        let xs = if embedded_inputs {
             input_ids.to_owned()
         } else {
             self.embed_forward(input_ids)?
@@ -2172,7 +2175,7 @@ impl DeepSeekV4ForCausalLM {
             request_lens.iter().zip(request_ids.iter()).enumerate()
         {
             let input_slice = xs.narrow(0, offset, seq_len)?.contiguous()?;
-            let token_id_slice = if !embeded_inputs {
+            let token_id_slice = if !embedded_inputs {
                 Some(input_ids.narrow(0, offset, seq_len)?.contiguous()?)
             } else {
                 None
@@ -2300,14 +2303,14 @@ impl DeepSeekV4ForCausalLM {
         positions: &Tensor,
         kv_caches: Option<&Vec<(Tensor, Tensor)>>,
         input_metadata: &InputMetadata,
-        embeded_inputs: bool,
+        embedded_inputs: bool,
     ) -> Result<Tensor> {
         self.forward(
             input_ids,
             positions,
             kv_caches,
             input_metadata,
-            embeded_inputs,
+            embedded_inputs,
         )
     }
 
@@ -2317,7 +2320,7 @@ impl DeepSeekV4ForCausalLM {
         positions: &Tensor,
         kv_caches: Option<&Vec<(Tensor, Tensor)>>,
         input_metadata: &InputMetadata,
-        embeded_inputs: bool,
+        embedded_inputs: bool,
         _visual_pos_masks: &Option<Tensor>,
         _deepstack_visual_embeds: &Option<Vec<Tensor>>,
     ) -> Result<Tensor> {
@@ -2326,7 +2329,7 @@ impl DeepSeekV4ForCausalLM {
             positions,
             kv_caches,
             input_metadata,
-            embeded_inputs,
+            embedded_inputs,
         )
     }
 

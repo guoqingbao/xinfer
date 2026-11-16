@@ -1,6 +1,7 @@
 use crate::core::sequence::{DecodeSequence, Sequence};
 use crate::models::layers::distributed::Id;
 use crate::server::EmbeddingStrategy;
+use crate::speculative::spec_stats::{spec_seq_report, spec_seq_stats_data};
 use crate::utils::config::{Config, EngineConfig, ModelType};
 use crate::utils::downloader::ModelPaths;
 #[cfg(feature = "nccl")]
@@ -171,6 +172,50 @@ pub struct InitAck {
     pub ok: bool,
 }
 
+/// Per-sequence speculative-decode stats, fetched across the process boundary
+/// at sequence end for the server's performance report.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct SpecSeqStatsData {
+    /// The spec mechanism that produced this seq's stats (the "MTP" / the "DFlash" /
+    /// the "SpecFF"). The empty string when no spec mechanism ran (the plain decode).
+    pub mechanism: String,
+    pub steps: usize,
+    pub proposed: usize,
+    pub accepted: usize,
+    pub rejected: usize,
+    pub grammar_bound: usize,
+    pub target_bound: usize,
+    pub ff_continuations: usize,
+    /// The total ff tokens the grammar DRAFTED (forced) across steps, before the
+    /// KV-back check. `ff_continuations` is the ACCEPTED subset (the ff runs that
+    /// survived the KV-back gate + were committed). The drafted-vs-accepted split is
+    /// the FF analog of the spec `proposed`/`accepted`.
+    pub ff_drafted: usize,
+    /// The per-position acceptance vector (the K-th position's acceptance count).
+    pub accepted_per_pos: Vec<usize>,
+    /// The rolling draft-acceptance rate (the `accepted / proposed`).
+    pub acceptance_rate: f64,
+    /// The per-batch acceptance ( (the MTP-vs-DFlash distinction).
+    pub per_batch: Vec<(usize, f64)>,
+    /// The rolling per-position acceptance curve (the last W verify steps, the
+    /// per-position acceptance fraction). The runner populates this so the
+    /// scheduler's dynamic-K law reads the real per-seq signal (the no the empty
+    /// main-process global).
+    pub rolling_curve: Vec<f64>,
+}
+
+/// The per-step speculative-decode result (the produced tokens + the next-step K).
+/// The `next_k` is the runner-computed per-seq dynamic K (the rolling prefix-curve
+/// knee, the no the scheduler guessing from an empty cross-process global). The
+/// scheduler uses it for the next step's pre-alloc (the no the K stuck at the ceiling).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SpecStepOut {
+    /// The produced tokens (the anchor + the accepted drafts + the continuation).
+    pub tokens: Vec<u32>,
+    /// The next-step draft length K (the runner-computed, the no the fixed ceiling).
+    pub next_k: usize,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum MessageType {
     /// Sent by main process to initialize the runner.
@@ -193,12 +238,18 @@ pub enum MessageType {
     /// Sent by runner in response to `Run` with generated token IDs.
     RunResponse(Vec<u32>),
 
-    /// Sent by runner in response to `RunDecodeMTP` with multiple tokens per sequence.
-    RunResponseMTP(Vec<Vec<u32>>),
+    /// Sent by runner in response to `RunDecodeMTP` with multiple tokens per sequence
+    /// + the next-step dynamic K (the runner-computed, the no the scheduler guessing).
+    RunResponseMTP(Vec<SpecStepOut>),
     /// Sent by the main process to request external DFlash speculative decode.
     RunDecodeDFlash(Vec<DecodeSequence>),
     /// Sent by a runner in response to `RunDecodeDFlash`.
     RunResponseDFlash(Vec<Vec<u32>>),
+    /// Sent by the main process to request speculative fast-forward decode (the grammar-forced
+    /// ff run appended after the sampled base token).
+    RunDecodeSpecFF(Vec<DecodeSequence>),
+    /// Sent by a runner in response to `RunDecodeSpecFF`.
+    RunResponseSpecFF(Vec<Vec<u32>>),
 
     /// Sent by main process to request embedding on sequences.
     RunEmbed((Vec<Sequence>, EmbeddingStrategy)),
@@ -263,8 +314,56 @@ pub enum MessageType {
     ClearBlocksResponse(bool),
 
     UsableMemoryLeft(EngineConfig),
+    /// The runner→master report of the final (post-MMU-clamp) `num_blocks`, so the
+    /// master's `BlockManager` (the scheduler) uses the same block count the runner
+    /// actually allocated (avoiding the block-table out-of-bounds error from a
+    /// master/runner divergence). The `live_free` and the `total_vram` are the
+    /// runner's physical memory view (the cuMemGetInfo, the rank's own), reported so
+    /// the master's memory map can reconcile the per-rank live free (rank 0 is
+    /// probed directly, the other ranks arrive here).
+    NumBlocksReport {
+        num_blocks: usize,
+        live_free: u64,
+        total_vram: u64,
+    },
     /// shutdown subprocesses
     Shutdown,
+
+    /// Fetch per-seq speculative decoding stats from rank 0.
+    GetSpecSeqStats(usize),
+    /// Response to GetSpecSeqStats.
+    SpecSeqStatsResponse(usize, SpecSeqStatsData),
+
+    // The anti-loop kick bridge (the llg sprint): the engine's loop detector bridges
+    // the kick to the runner's sampler (the full repeating UNIT + the seed
+    // + the period -- the no single forbid token, the whole cycle must be excluded).
+    SetLoopKick((usize, Vec<u32>, Vec<u32>, u32)),
+    ClearLoopKick(usize),
+    /// The single matcher-gated ingress (the llg sprint): commit each produced run to
+    /// the grammar FSM + return only the FSM-passing prefix. The `ff` flag selects the
+    /// spec-FF ordered-queue writer. The `seq_infos` carries the per-seq KV metadata
+    /// (the `len` + the `block_table`) so the gate can run the KV-backed ff forward
+    /// (the `run_ff_forward`) before committing the ff run.
+    GateCommit((Vec<usize>, Vec<Vec<u32>>, bool, Vec<crate::speculative::metadata::SpecSeqInfo>)),
+    /// Response to GateCommit (the FSM-passing prefix per run + the per-seq
+    /// reasoning deltas + the per-seq ff-token deltas + the per-seq ff-drafted
+    /// length + the per-seq mask-fail-bound flag + the per-seq spec stats + the
+    /// per-seq phase counts, the engine's reasoning_token_count + the
+    /// sched_stats.ff_continuations increment + the graceful termination on a
+    /// stuck grammar + the end-of-seq spec/phase report). The ff-drafted length
+    /// (the no the ff-accepted) feeds the scheduler's dynamic ff pre-alloc (the
+    /// next step reserves the actual ff span, the no a static reserve). The spec
+    /// stats + phase counts ride this per-step message (the no a separate finish-
+    /// time `GetSpecSeqStats` socket pull, which desynced the finish path).
+    GateCommitResponse(
+        Vec<Vec<u32>>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<SpecSeqStatsData>,
+        Vec<[usize; 3]>,
+    ),
 }
 
 //inter-node communication
@@ -276,7 +375,7 @@ pub fn send_local(
     let serialized = if use_json {
         serde_json::to_vec(message).expect("JSON serialization failed")
     } else {
-        bincode::serialize(message).expect("Bincode serialization failed")
+        rmp_serde::to_vec(message).expect("MsgPack serialization failed")
     };
 
     for stream in streams.iter_mut() {
@@ -313,10 +412,10 @@ pub fn receive_local(stream: &mut LocalStream, use_json: bool) -> std::io::Resul
             )
         })?
     } else {
-        bincode::deserialize(&serialized).map_err(|err| {
+        rmp_serde::from_slice(&serialized).map_err(|err| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("Bincode deserialization failed: {err}"),
+                format!("MsgPack deserialization failed: {err}"),
             )
         })?
     };
@@ -452,7 +551,7 @@ macro_rules! def_broadcast_message_to_runners {
                         .collect();
 
                     let mut values = local_results?;
-                    let serialized = bincode::serialize(&request).expect("Bincode serialization failed");
+                    let serialized = rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
 
                     for tcp_stream in remote_streams.iter_mut() {
                         crate::utils::multi_node::send_tcp(tcp_stream, &serialized)?;
@@ -460,8 +559,8 @@ macro_rules! def_broadcast_message_to_runners {
 
                     for tcp_stream in remote_streams.iter_mut() {
                         let data = crate::utils::multi_node::recv_tcp(tcp_stream)?;
-                        let response: MessageType = bincode::deserialize(&data)
-                            .expect("Bincode deserialization failed");
+                        let response: MessageType = rmp_serde::from_slice(&data)
+                            .expect("MsgPack deserialization failed");
                         match response {
                             $resp_variant(value) => values.push(value),
                             MessageType::Error(err) => {
@@ -730,6 +829,21 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 &MessageType::InitAck(true),
                 false,
             )?;
+            // Report the runner's final (post-MMU-clamp) num_blocks + the physical memory
+            // view (the live free, the total VRAM) to the master, so the master's
+            // BlockManager uses the same block count the runner allocated (the no
+            // the block-table out-of-bounds) + the master's memory map reconciles the
+            // per-rank live free.
+            let (num_blocks, live_free, total_vram) = runner.memory_report();
+            send_local(
+                &mut vec![stream.try_clone()?],
+                &MessageType::NumBlocksReport {
+                    num_blocks,
+                    live_free,
+                    total_vram,
+                },
+                false,
+            )?;
             runner
         }
         _ => {
@@ -781,6 +895,17 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                     false,
                 )?;
             }
+Ok(MessageType::RunDecodeSpecFF(sequences)) => {
+                let outputs = runner.run_speculative_ff(Seqs::DecodeVec(&sequences));
+                if outputs.is_err() {
+                    crate::log_error!("Runner spec-ff decode error: {:?}", outputs);
+                }
+                send_local(
+                    &mut vec![stream.try_clone()?],
+                    &MessageType::RunResponseSpecFF(outputs.unwrap_or_default()),
+                    false,
+                )?;
+            }
             Ok(MessageType::RunEmbed((sequences, strategy))) => {
                 use crate::core::sequence::Sequence;
                 let refs: Vec<&Sequence> = sequences.iter().collect();
@@ -815,6 +940,11 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 )?;
             }
             Ok(MessageType::FinishDecode(id)) => {
+                // Drop the per-seq spec stats window now that the sequence is done
+                // (the capture-before-drop: the engine fetches the stats via
+                // `GetSpecSeqStats` before sending this, so the window is read
+                // here only to release it).
+                spec_seq_report(id);
                 runner.finished(id);
             }
             Ok(MessageType::CaptureMambaPrefixState((seq_id, hash, preserve))) => {
@@ -942,14 +1072,48 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                     }
                 }
             }
-            Ok(MessageType::ClearBlocks(block_ids)) => {
+Ok(MessageType::ClearBlocks(block_ids)) => {
                 let ret = runner.clear_blocks(block_ids);
                 if ret.is_err() {
-                    crate::log_error!("ClearBlocks failed: {:?}", ret);
+crate::log_error!("ClearBlocks failed: {:?}", ret);
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
                     &MessageType::ClearBlocksResponse(ret.is_ok()),
+                    false,
+                )?;
+            }
+            Ok(MessageType::GetSpecSeqStats(id)) => {
+                let data = spec_seq_stats_data(id);
+                send_local(
+                    &mut vec![stream.try_clone()?],
+                    &MessageType::SpecSeqStatsResponse(id, data),
+                    false,
+                )?;
+            }
+            // The anti-loop kick bridge (the llg): the engine's loop detector
+            // bridges the kick to the runner's sampler. Fire-and-forget (the no
+            // response; the receive_local above already acked the read).
+            Ok(MessageType::SetLoopKick((seq_id, unit, seed, period))) => {
+                runner.set_loop_kick(seq_id, unit.clone(), seed.clone(), period);
+            }
+            Ok(MessageType::ClearLoopKick(seq_id)) => {
+                runner.clear_loop_kick(seq_id);
+            }
+            // The single matcher-gated ingress (the llg seal): commit each produced
+// run to the FSM + keep only the FSM-passing prefix, just before the
+            // sequence append. The `ff` selects the spec-FF ordered-queue writer.
+            Ok(MessageType::GateCommit((seq_ids, runs, ff, seq_infos))) => {
+                let (gated, reasoning_deltas, ff_deltas, ff_drafted, mask_fail_streaks) = runner.gate_commit(&seq_ids, &runs, ff, &seq_infos);
+                // The per-seq spec stats + phase counts ride this per-step response (the
+                // no a separate finish-time `GetSpecSeqStats` socket pull, which desynced
+                // the finish path). The master caches them in-process each step; at
+                // finish it reads its own cache (the author's master-side-stats pattern).
+                let spec_stats: Vec<SpecSeqStatsData> = seq_ids.iter().map(|&sid| spec_seq_stats_data(sid)).collect();
+                let phase_counts: Vec<[usize; 3]> = seq_ids.iter().map(|&sid| runner.phase_token_counts(sid)).collect();
+                send_local(
+                    &mut vec![stream.try_clone()?],
+                    &MessageType::GateCommitResponse(gated, reasoning_deltas, ff_deltas, ff_drafted, mask_fail_streaks, spec_stats, phase_counts),
                     false,
                 )?;
             }

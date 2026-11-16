@@ -1,5 +1,6 @@
 use crate::models::layers::attention::Attention;
 use crate::models::layers::distributed::{Comm, ReplicatedLinear, VocabParallelLinear};
+use crate::core::lora::apply_embedding_lora;
 use crate::models::layers::mask::get_attention_causal_mask;
 use crate::models::layers::mlp::MLP;
 use crate::models::layers::moe::{
@@ -1112,7 +1113,7 @@ impl Gemma4ForCausalLM {
             &config.quantization_config,
             &None,
             dtype,
-        )?;
+        )?.with_lora_module("lm_head".to_string());
 
         Ok(Self {
             embed_tokens,
@@ -1139,6 +1140,8 @@ impl Gemma4ForCausalLM {
 
     fn embed_forward(&self, input_ids: &Tensor) -> Result<Tensor> {
         let xs = self.embed_tokens.forward(input_ids)?;
+        // The embedding LoRA (the #1.11): the active tenant's embedding delta.
+        let xs = apply_embedding_lora(&xs)?;
         let xs =
             if (self.is_qvar_builder || self.config.quant.is_some()) && xs.dtype() != DType::F32 {
                 xs.to_dtype(DType::F32)?
@@ -1307,7 +1310,7 @@ impl Gemma4ForCausalLM {
         positions: &Tensor,
         kv_caches: Option<&Vec<(Tensor, Tensor)>>,
         input_metadata: &InputMetadata,
-        _embeded_inputs: bool,
+        _embedded_inputs: bool,
     ) -> Result<Tensor> {
         self.forward_inner(input_ids, positions, kv_caches, input_metadata, false)
     }
@@ -1318,7 +1321,7 @@ impl Gemma4ForCausalLM {
         positions: &Tensor,
         kv_caches: Option<&Vec<(Tensor, Tensor)>>,
         input_metadata: &InputMetadata,
-        _embeded_inputs: bool,
+        _embedded_inputs: bool,
     ) -> Result<Tensor> {
         self.forward_inner(input_ids, positions, kv_caches, input_metadata, true)
     }

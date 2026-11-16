@@ -3,7 +3,7 @@ use super::logger::ChatCompletionLogger;
 use super::GrammarRequest;
 use super::{
     build_messages_and_images, normalize_reasoning_controls,
-    streaming::{ChatResponse, Streamer},
+    streaming::{ChatResponse, OutputReservoir, Streamer},
     ChatResponder, DetokenizeRequest, DetokenizeResponse, EmbeddingRequest, EmbeddingResponse,
     EncodingFormat, TokenizeInput, TokenizeRequest, TokenizeResponse,
 };
@@ -11,9 +11,12 @@ use super::{
     ChatChoice, ChatChoiceChunk, ChatCompletionChunk, ChatCompletionRequest,
     ChatCompletionResponse, ChatMessage, ChatResponseMessage, CompletionTokensDetails, Delta,
     EmbeddingData, EmbeddingOutput, EmbeddingUsage, ErrorMsg, PromptTokensDetails, ServerData,
+    StructuredOutputs,
     Usage, UsageQuery, UsageResponse,
 };
 use crate::core::engine::{LLMEngine, StreamItem};
+use crate::core::lora::global_registry;
+use crate::telemetry::Telemetry;
 use crate::server::parser::{BufferedFinalizeResult, StreamResult, StreamToolParser};
 use crate::tools::helpers::{
     build_invalid_tool_call_feedback, build_tool_schema_map, filter_tool_calls, log_tool_calls,
@@ -21,11 +24,13 @@ use crate::tools::helpers::{
 };
 use crate::tools::{ToolChoice, ToolChoiceMode};
 use crate::utils::config::{ReasoningEffort, SamplingParams};
+use crate::utils::env::{llg_full_enabled, stream_reservoir};
 use crate::utils::guidance_grammar::{
     build_grammar_from_request, request_has_structured_constraint, request_has_tool_grammar,
     GrammarRequestDispatcher,
 };
 use axum::extract::{Json, Query, State};
+use axum::http::StatusCode;
 use axum::response::{sse::KeepAlive, Sse};
 use base64::Engine;
 use std::collections::HashSet;
@@ -64,27 +69,31 @@ impl ReasoningContentRouter {
         Self { enabled }
     }
 
-    /// Route a content token to the appropriate SSE field.
-    /// `parser_in_reasoning` should be the tool parser's `in_reasoning()` state
-    /// captured BEFORE `process_token` was called for this token.
-    /// Returns false if the client disconnected.
-    fn send(&self, text: &str, parser_in_reasoning: bool, ctx: &StreamingContext) -> bool {
+    /// Decide how a content token should be delivered (content vs reasoning) WITHOUT
+    /// sending it. Returns `None` when there is nothing to deliver (empty after marker
+    /// stripping). Used by the output reservoir, which buffers the decision and drains
+    /// it at a steady cadence.
+    fn route(&self, text: &str, parser_in_reasoning: bool) -> Option<(String, bool)> {
         if text.is_empty() {
-            return true;
+            return None;
         }
         if !self.enabled {
-            return ctx.send_token(text);
+            return Some((text.to_string(), false));
         }
-
         let stripped = strip_reasoning_markers(text);
         if stripped.is_empty() {
-            return true;
+            return None;
         }
+        Some((stripped, parser_in_reasoning))
+    }
 
-        if parser_in_reasoning {
-            ctx.send_reasoning_token(&stripped)
-        } else {
-            ctx.send_token(&stripped)
+    /// Legacy immediate-delivery path (route + send now). Used by the unit tests;
+    /// the production streaming path uses `route()` + the output reservoir.
+    #[cfg(test)]
+    fn send(&self, text: &str, parser_in_reasoning: bool, ctx: &StreamingContext) -> bool {
+        match self.route(text, parser_in_reasoning) {
+            Some((rtext, is_reasoning)) => ctx.send_chunk(&rtext, is_reasoning),
+            None => true,
         }
     }
 }
@@ -316,6 +325,17 @@ impl StreamingContext {
             .is_ok()
     }
 
+/// Send a buffered chunk (the output reservoir drain). Routes to the reasoning
+    /// or the content channel based on the `is_reasoning` flag. Returns false if the
+    /// client disconnected.
+    fn send_chunk(&self, text: &str, is_reasoning: bool) -> bool {
+        if is_reasoning {
+            self.send_reasoning_token(text)
+        } else {
+            self.send_token(text)
+        }
+    }
+
     /// Send initial assistant role delta chunk for OpenAI streaming compatibility.
     fn send_role_start(&self) -> bool {
         let chunk = ChatCompletionChunk {
@@ -400,6 +420,71 @@ pub async fn chat_completion(
     params.session_id = request.session_id.clone();
     params.thinking = request.thinking.clone();
     params.stop_sequences = request.stop.clone();
+    // LoRA adapter selection (the request `model` field). The
+    // `model` is the `base:adapter` composite (the `/v1/models` listing form).
+    // The left of the `:` is the base model id (validated against the exposed
+    // model); the right is the adapter name (the `lora_tenant`). The there is
+    // no `:` (the bare base id), there is no adapter (the base model). When the
+    // adapter is unknown + the `allow_base_fallback` is set, the base model is
+    // used (no 404); otherwise the unknown adapter is a 404.
+    //
+    // Stacking: the right of the `:` may be a `+`-separated list of adapters
+    // (e.g. `base:style+domain`). All listed adapters are composed additively:
+    // `base + sum_j scaling_j * (x @ A_j) @ B_j`. A single adapter (no `+`) is
+    // the prior behavior.
+    let exposed_id = super::resolve_engine_model_id(&data.econfig)
+        .unwrap_or_else(|| "default".to_string());
+    let (base_id, adapter_names) = match request.model.as_ref().and_then(|m| m.split_once(':')) {
+        Some((base, adapters)) => {
+            let names: Vec<String> = adapters
+                .split('+')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            (base.to_string(), Some(names))
+        }
+        None => (
+            request.model.clone().unwrap_or(exposed_id.clone()),
+            None,
+        ),
+    };
+    if let Some(names) = &adapter_names {
+        // Validate the base matches the exposed model (no cross-model routing).
+        if !base_id.is_empty() && base_id != exposed_id {
+            return ChatResponder::ValidationError(
+                format!("unknown base model '{base_id}' (the exposed model is '{exposed_id}')"),
+            );
+        }
+        // Validate each adapter is known (no unknown adapter).
+        let all_known = names
+            .iter()
+            .all(|n| data.econfig.lora.adapters.iter().any(|(name, _)| name == n));
+        if all_known {
+            // The single-adapter fast path keeps the prior `lora_tenant` field;
+            // the multi-adapter path uses the `lora_tenants` stack.
+            if names.len() == 1 {
+                params.lora_tenant = Some(names[0].clone());
+            } else {
+                params.lora_tenants = names.clone();
+            }
+            let session = request.session_id.as_deref().unwrap_or("-");
+            crate::log_info!(
+                "[LoRA] model={model_id} adapters={names:?} session={session} tenant set"
+            );
+        } else if data.econfig.lora.allow_base_fallback {
+            crate::log_warn!(
+                "[LoRA] model={model_id} unknown adapter(s) {names:?}, falling back to base model (allow_base_fallback)"
+            );
+            // No tenant (the base model, not the unknown adapter).
+        } else {
+            return ChatResponder::ValidationError(
+                format!(
+                    "unknown LoRA adapter(s) {names:?} (the loaded adapters: {:?})",
+                    data.econfig.lora.adapters.iter().map(|(n, _)| n).collect::<Vec<_>>()
+                ),
+            );
+        }
+    }
     // `reasoning_effort` is the control sent by the built-in UI and by
     // OpenAI-compatible clients.  Preserve an explicit `none`: dropping it
     // would make the engine fall back to its reasoning-enabled default.
@@ -411,6 +496,10 @@ pub async fn chat_completion(
         params.thinking = Some(effort.is_enabled());
         params.reasoning_effort = Some(effort);
     }
+    // The reasoning token budget (the `thinking_budget` alias). When set, the
+    // runner applies a sampling bias to the end-of-reasoning token that ramps
+    // up as the reasoning count approaches the budget (the smooth transition).
+    params.reasoning_budget = request.reasoning_budget;
     let (
         img_cfg,
         model_type,
@@ -436,6 +525,7 @@ pub async fn chat_completion(
 
     let grammar = if request_has_structured_constraint(&request)
         || request_has_tool_grammar(&request, engine_config.enable_tool_grammar)
+        || llg_full_enabled()
     {
         let enforce_parser = engine_config.enforce_parser.clone();
         let tool_parser_name = if let Some(ref enforced) = enforce_parser {
@@ -548,13 +638,17 @@ pub async fn chat_completion(
         .as_millis() as u64;
 
     // Set grammar from unified generation.
-    // When a grammar is active, pass reasoning end token IDs so that
-    // GuidanceState defers grammar constraints until reasoning ends.
+    // When a grammar is active, pass the marker token-id sets so that
+    // GuidanceState can drive the `OutputPhase` machine (the reasoning +
+    // tool-call region tracking) + defer grammar constraints until reasoning
+    // ends (the two-phase mode).
     if let Some(g) = grammar {
         params.grammar = Some(g);
-        if !guidance_tokens.reasoning_end_ids.is_empty() {
-            params.guidance_reasoning_end_ids = guidance_tokens.reasoning_end_ids.clone();
-        }
+        params.guidance_reasoning_end_ids = guidance_tokens.reasoning_end_ids.clone();
+        params.guidance_reasoning_start_ids = guidance_tokens.reasoning_start_ids.clone();
+        params.guidance_tool_call_start_ids = guidance_tokens.tool_call_start_ids.clone();
+        params.guidance_tool_call_end_ids = guidance_tokens.tool_call_end_ids.clone();
+        params.guidance_newline_tokens = guidance_tokens.newline_tokens.clone();
     }
 
     if use_stream {
@@ -656,6 +750,13 @@ pub async fn chat_completion(
             let mut current_stream = stream;
             let current_seq_id = seq_id;
 
+            // Output reservoir: smooths bursty token delivery into a steady drip.
+            // Default on; XINFER_STREAM_RESERVOIR=0 restores the legacy push path.
+            let reservoir_enabled = stream_reservoir();
+            let mut reservoir = OutputReservoir::new(reservoir_enabled);
+            let mut drain_timer = tokio::time::interval(reservoir.drain_interval());
+            drain_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
             loop {
                 let item = tokio::select! {
                     item = current_stream.recv() => item,
@@ -672,13 +773,53 @@ pub async fn chat_completion(
                             e.cancel(current_seq_id);
                             break;
                         }
+continue;
+                    }
+                    _ = async {
+                        if reservoir.is_enabled() {
+                            drain_timer.tick().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        // Drain the reservoir at a steady cadence (smooth delivery).
+                        let mut disconnected = false;
+                        for _ in 0..reservoir.drain_batch() {
+                            match reservoir.pop() {
+                                Some((rtext, is_reasoning)) => {
+                                    if !stream_ctx.send_chunk(&rtext, is_reasoning) {
+                                        disconnected = true;
+                                        break;
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+if disconnected {
+                            crate::log_error!(
+                                "[Seq {}] Stream send error (disconnected)",
+                                current_seq_id
+                            );
+                            engine_clone.write().cancel(current_seq_id);
+                            break;
+                        }
                         continue;
                     }
                 };
 
                 let item = match item {
                     Some(item) => item,
-                    None => break,
+                    None => {
+                        // Stream done: flush any buffered reservoir chunks before terminating.
+                        if reservoir.is_enabled() {
+                            while let Some((rtext, is_reasoning)) = reservoir.pop() {
+                                if !stream_ctx.send_chunk(&rtext, is_reasoning) {
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
                 };
 
                 match item {
@@ -707,7 +848,7 @@ pub async fn chat_completion(
                                     }
                                     if tool_parser.contains_tool_markup(&text) {
                                         suppressed_tool_markup.push_str(&text);
-                                        crate::log_warn!(
+                                        crate::log_info!(
                                             "[Seq {}] Suppressing {} tool-markup chars pending final tool parsing",
                                             current_seq_id,
                                             text.len()
@@ -731,15 +872,23 @@ pub async fn chat_completion(
                                     }
                                     // Capture reasoning state before token processing for routing
                                     let was_in_reasoning = tool_parser.in_reasoning();
-                                    if !reasoning_router.send(&text, was_in_reasoning, &stream_ctx)
+                                    if let Some((rtext, is_reasoning)) =
+reasoning_router.route(&text, was_in_reasoning)
                                     {
-                                        crate::log_error!(
-                                            "[Seq {}] Stream send error (disconnected)",
-                                            current_seq_id
-                                        );
-                                        let mut e = engine_clone.write();
-                                        e.cancel(current_seq_id);
-                                        break;
+                                        reservoir.push(rtext, is_reasoning);
+                                        if !reservoir.is_enabled() {
+                                            // Pass-through: deliver immediately (legacy behavior).
+                                            if let Some((t, r)) = reservoir.pop() {
+                                                if !stream_ctx.send_chunk(&t, r) {
+                                                    crate::log_error!(
+                                                        "[Seq {}] Stream send error (disconnected)",
+current_seq_id
+                                                     );
+                                                     engine_clone.write().cancel(current_seq_id);
+                                                     break;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 StreamResult::Buffering => {
@@ -792,7 +941,7 @@ pub async fn chat_completion(
                                     }
                                     if tool_parser.contains_tool_markup(&text) {
                                         suppressed_tool_markup.push_str(&text);
-                                        crate::log_warn!(
+                                        crate::log_info!(
                                             "[Seq {}] Suppressing {} buffered tool-markup chars pending final tool parsing",
                                             current_seq_id,
                                             text.len()
@@ -825,12 +974,19 @@ pub async fn chat_completion(
                                         safe_text.len()
                                     );
                                     if let Some(ref l) = stream_logger {
-                                        l.log_stream_token(&safe_text);
+l.log_stream_token(&safe_text);
                                     }
-                                    if !reasoning_router.send(&safe_text, false, &stream_ctx) {
-                                        let mut e = engine_clone.write();
-                                        e.cancel(current_seq_id);
-                                        break;
+                                    if let Some((rtext, is_reasoning)) = reasoning_router.route(&safe_text, false) {
+                                        reservoir.push(rtext, is_reasoning);
+                                        if !reservoir.is_enabled() {
+                                            // Pass-through: deliver immediately (legacy behavior).
+                                            if let Some((t, r)) = reservoir.pop() {
+                                                if !stream_ctx.send_chunk(&t, r) {
+                                                    engine_clone.write().cancel(current_seq_id);
+                                                    break;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 StreamResult::ToolCalls(tools) => {
@@ -852,16 +1008,23 @@ pub async fn chat_completion(
                                 continue;
                             }
                             if let Some(ref l) = stream_logger {
-                                l.log_stream_token(&token);
+l.log_stream_token(&token);
                             }
-                            if !reasoning_router.send(&token, was_in_reasoning, &stream_ctx) {
-                                crate::log_error!(
-                                    "[Seq {}] Stream send error (disconnected)",
-                                    current_seq_id
-                                );
-                                let mut e = engine_clone.write();
-                                e.cancel(current_seq_id);
-                                break;
+                            if let Some((rtext, is_reasoning)) = reasoning_router.route(&token, was_in_reasoning) {
+                                reservoir.push(rtext, is_reasoning);
+                                if !reservoir.is_enabled() {
+                                    // Pass-through: deliver immediately (legacy behavior).
+                                    if let Some((t, r)) = reservoir.pop() {
+                                        if !stream_ctx.send_chunk(&t, r) {
+                                            crate::log_error!(
+                                                "[Seq {}] Stream send error (disconnected)",
+                                                current_seq_id
+                                            );
+                                            engine_clone.write().cancel(current_seq_id);
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -873,6 +1036,16 @@ pub async fn chat_completion(
                         _stop_sequence,
                     )) => {
                         total_decoded_tokens += final_decoded_length;
+
+                        // Stream is ending: flush any content still buffered in the
+                        // output reservoir so the final words are not dropped.
+                        if reservoir.is_enabled() {
+                            while let Some((rtext, is_reasoning)) = reservoir.pop() {
+                                if !stream_ctx.send_chunk(&rtext, is_reasoning) {
+                                    break;
+                                }
+                            }
+                        }
 
                         // Flush any buffered content at end of stream
                         if should_parse_tools {
@@ -887,7 +1060,7 @@ pub async fn chat_completion(
                                         if !buffer.is_empty() {
                                             if tool_parser.contains_tool_markup(&buffer) {
                                                 suppressed_tool_markup.push_str(&buffer);
-                                                crate::log_warn!(
+                                                crate::log_info!(
                                                     "[Seq {}] Suppressing {} buffered tool-markup chars at stream end",
                                                     current_seq_id,
                                                     buffer.len()
@@ -966,7 +1139,7 @@ pub async fn chat_completion(
                             } else if !pending_tool_calls.is_empty()
                                 && !suppressed_tool_markup.is_empty()
                             {
-                                crate::log_warn!(
+crate::log_info!(
                                     "[Seq {}] Dropping {} suppressed tool-markup chars because tool calls were recovered",
                                     current_seq_id,
                                     suppressed_tool_markup.len()
@@ -1152,31 +1325,180 @@ pub async fn chat_completion(
                             0.0
                         };
 
-                        crate::log_warn!("--- Performance Metrics ---");
-                        if prompt_time_taken > 0.0 {
-                            crate::log_info!(
-                                "[Seq {}] ⏱️ Prompt: {} tokens in {:.2}s ({:.2} t/s)",
-                                current_seq_id,
-                                prompt_length,
-                                prompt_time_taken,
-                                prompt_length as f32 / prompt_time_taken.max(0.001)
-                            );
-                        } else {
-                            crate::log_info!(
-                                "[Seq {}] ⏱️ Prompt: {} tokens (cached)",
-                                current_seq_id,
-                                prompt_length
-                            );
-                        }
-                        crate::log_info!(
-                            "[Seq {}] ⏱️ Decoded: {} tokens in {:.2}s ({:.2} t/s)",
+                        // The per-seq end stats (the prompt/decode wall time) to the
+                        // /metrics export (the aged per-seq gauges).
+                        Telemetry::global().record_seq_timing(
                             current_seq_id,
-                            total_decoded_tokens,
-                            decode_time_taken,
-                            total_decoded_tokens as f32 / decode_time_taken.max(0.001)
+                            prompt_length,
+                            prompt_time_taken as f64,
+                            decode_time_taken as f64,
                         );
 
-                        break;
+                        crate::log_info!("--- Performance Metrics ---");
+                        if prompt_time_taken > 0.0 {
+                            let cached = engine_clone
+                                .read()
+                                .get_num_cached_tokens_for_seq(current_seq_id)
+                                .unwrap_or(0);
+                            let actual_prefill = prompt_length.saturating_sub(cached);
+                            if cached > 0 {
+                                crate::log_info!(
+                                    "[Seq {}] ⏳️ Prompt: {} tokens ({} cached + {} actual) in {:.2}s ({:.2} t/s actual, {:.2} t/s synthetic)",
+                                    current_seq_id,
+                                    prompt_length,
+                                    cached,
+                                    actual_prefill,
+                                    prompt_time_taken,
+                                    actual_prefill as f32 / prompt_time_taken.max(0.001),
+                                    prompt_length as f32 / prompt_time_taken.max(0.001)
+                                );
+                            } else {
+                                crate::log_info!(
+                                    "[Seq {}] ⏳️ Prompt: {} tokens in {:.2}s ({:.2} t/s)",
+                                    current_seq_id,
+                                    prompt_length,
+                                    prompt_time_taken,
+                                    prompt_length as f32 / prompt_time_taken.max(0.001)
+                                );
+                            }
+                        } else {
+                            let cached = engine_clone
+                                .read()
+                                .get_num_cached_tokens_for_seq(current_seq_id)
+                                .unwrap_or(prompt_length);
+                            crate::log_info!(
+                                "[Seq {}] Prompt: {} tokens ({} cached)",
+                                current_seq_id,
+                                prompt_length,
+                                cached
+                            );
+                        }
+// The per-phase decoded-token breakdown (the reasoning / text / tool-call regions,
+                          // the `SchedSeqStats` per-phase counts stamped by the engine at seq
+                          // finish). Folded into the `Decoded:` line (the no a separate
+                          // `Phases:` line, the no a bolt-on to the QoS `Scheduling:` line) --
+                          // these ARE decoded-token stats. Shown in parens only when a
+                          // grammar was active (the unguided seq has all-zero counts).
+                          let phase_breakdown = {
+                              let e = engine_clone.read();
+                              e.get_seq_report(current_seq_id)
+                                  .map(|r| (r.sched.reasoning_tokens, r.sched.text_tokens, r.sched.tool_call_tokens))
+                                  .filter(|(r, t, tc)| r + t + tc > 0)
+                          };
+                          match phase_breakdown {
+                              Some((r, t, tc)) => crate::log_info!(
+                                  "[Seq {}] Decoded: {} tokens in {:.2}s ({:.2} t/s) [reasoning={} text={} tool_call={}]",
+                                  current_seq_id,
+                                  total_decoded_tokens,
+                                  decode_time_taken,
+                                  total_decoded_tokens as f32 / decode_time_taken.max(0.001),
+                                  r, t, tc
+                              ),
+                              None => crate::log_info!(
+                                  "[Seq {}] Decoded: {} tokens in {:.2}s ({:.2} t/s)",
+                                  current_seq_id,
+                                  total_decoded_tokens,
+                                  decode_time_taken,
+                                  total_decoded_tokens as f32 / decode_time_taken.max(0.001)
+                              ),
+                          }
+
+// Per-sequence QoS scheduling report: shows the controller's
+                        // learning trajectory (gain start->end, measured ITL vs SLO)
+                        // so it's clear whether QoS is adapting and holding the SLO.
+                        // Only reported when QoS was actually active for this sequence.
+                        // The capture-before-drop: the per-seq spec stats were pulled
+                        // from the runner in notify_runner_finished (before the
+                        // FinishDecode dropped them runner-side) + stashed in the
+                        // engine cache, so the "[Seq N] <mechanism> Speculation" line
+                        // below (the MTP / DFlash / SpecFF) is present.
+                        {
+                            let e = engine_clone.read();
+                            if let Some(report) = e.get_seq_report(current_seq_id) {
+                                if let Some(qos_line) = report.sched.report() {
+                                    crate::log_info!(
+                                        "[Seq {}] Scheduling: {}",
+                                        current_seq_id,
+                                        qos_line
+                                    );
+                                }
+                            }
+                        }
+
+                        // Per-sequence speculative-decode report (shown only when a
+                        // spec mechanism was active for this sequence). The
+                        // notify_runner_finished pulls the spec stats from the
+                        // runner (the capture-before-drop) into the engine cache.
+                        {
+                            let mut e = engine_clone.write();
+                            let _ = e.notify_runner_finished(current_seq_id);
+                        }
+                        if let Some(spec) = engine_clone.read().get_seq_spec_stats(current_seq_id) {
+                            if !spec.mechanism.is_empty() {
+                                let label = format!("{} Speculation", spec.mechanism);
+let rate = if spec.proposed > 0 {
+                                     spec.accepted as f64 / spec.proposed as f64 * 100.0
+                                 } else {
+                                     0.0
+                                 };
+                                 let avg = if spec.steps > 0 {
+                                     (spec.accepted + 2 * spec.steps) as f64 / spec.steps as f64
+                                 } else {
+                                     1.0
+                                 };
+                                 // The FF drafted-vs-accepted split (the FF analog of the spec
+                                 // `proposed`/`accepted`): the cumulative counts + the per-step
+                                 // averages (the ff runs happen on a subset of steps, the avg is
+                                 // over all steps, consistent with `avg_tok/step`).
+                                 let ff_rate = if spec.ff_drafted > 0 {
+                                     spec.ff_continuations as f64 / spec.ff_drafted as f64 * 100.0
+                                 } else {
+                                     0.0
+                                 };
+                                 let ff_avg_drafted = if spec.steps > 0 {
+                                     spec.ff_drafted as f64 / spec.steps as f64
+                                 } else {
+                                     0.0
+                                 };
+                                 let ff_avg_accepted = if spec.steps > 0 {
+                                     spec.ff_continuations as f64 / spec.steps as f64
+                                 } else {
+                                     0.0
+                                 };
+                                 crate::log_info!(
+                                     "[Seq {}] {}: steps={} proposed={} accepted={} rate={:.1}% avg_tok/step={:.2} | bound(tgt/grm): {}/{} | ff(draft/accept)={}/{} ff_rate={:.1}% ff_avg(draft/accept)={:.2}/{:.2}",
+                                     current_seq_id,
+                                     label,
+                                     spec.steps,
+                                     spec.proposed,
+                                     spec.accepted,
+                                     rate,
+                                     avg,
+                                     spec.target_bound,
+                                     spec.grammar_bound,
+                                     spec.ff_drafted,
+                                     spec.ff_continuations,
+                                     ff_rate,
+                                     ff_avg_drafted,
+                                     ff_avg_accepted
+                                 );
+                            }
+                        }
+
+// Loop-defense report: shown only when a guard fired (the no
+                          // noise for clean sequences). The [llg] prefix + the warn level
+                          // make it visible to the admins (the no grammar-digging).
+                          if let Some(loop_stats) = engine_clone.read().get_seq_loop_stats(current_seq_id) {
+                              if loop_stats.guards > 0 {
+                                  crate::log_warn!(
+                                      "[llg] [Seq {}] {}",
+                                      current_seq_id,
+                                      loop_stats.report()
+                                  );
+                              }
+                          }
+
+                         break;
                     }
                     StreamItem::Error(e) => {
                         crate::log_error!("[Seq {}] Stream error: {}", current_seq_id, e);
@@ -1408,7 +1730,7 @@ pub async fn chat_completion(
             });
         }
 
-        crate::log_warn!("--- Performance Metrics ---");
+        crate::log_info!("--- Performance Metrics ---");
         crate::log_info!(
             "[{} requests] ⏱️ Prompt tokens: {} in {:.2}s ({:.2} t/s)",
             choices.len(),
@@ -1573,6 +1895,116 @@ pub async fn get_usage(
     })
 }
 
+/// The request body for the `/v1/lora/load` endpoint (the hot adapter
+/// load). The `name` is the tenant key, the `source` is the HF id or local dir
+/// (the model loader resolves it).
+#[derive(serde::Deserialize)]
+pub struct LoraLoadRequest {
+    pub name: String,
+    pub source: String,
+}
+
+/// The request body for the `/v1/lora/unload` endpoint (the hot
+/// adapter unload). The `name` is the tenant key.
+#[derive(serde::Deserialize)]
+pub struct LoraUnloadRequest {
+    pub name: String,
+}
+
+/// The `/v1/lora` endpoint (the adapter list RPC): list the
+/// loaded LoRA adapters (the tenant names + the resident byte count). The
+/// operator sees what is loaded + the memory usage.
+pub async fn list_lora_adapters(
+    State(state): State<Arc<ServerData>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let registry = global_registry();
+    let data = match registry {
+        Some(reg) => {
+            let reg = reg.lock().unwrap_or_else(|e| e.into_inner());
+            serde_json::json!({
+                "object": "list",
+                "data": reg.tenant_names().iter().map(|t| serde_json::json!({
+                    "name": t,
+                    "resident_bytes": reg.tenant_bytes(t),
+                })).collect::<Vec<_>>(),
+                "total_tenants": reg.tenant_count(),
+                "resident_bytes": reg.resident_bytes(),
+                "max_tenants": reg.max_tenants(),
+                "max_bytes": reg.max_bytes(),
+            })
+        }
+        None => serde_json::json!({
+            "object": "list",
+            "data": [],
+            "total_tenants": 0,
+            "note": "no LoRA registry (the --lora not configured)"
+        }),
+    };
+    let _ = state; // the state is unused (the registry is process-wide)
+    Ok(Json(data))
+}
+
+/// The `/v1/lora/load` endpoint (the hot adapter load): load a new
+/// adapter at runtime (no restart). The `name` is the tenant key, the
+/// `source` is the HF id or local dir. The adapter is loaded into the global
+/// registry (the on-demand load).
+pub async fn load_lora_adapter(
+    State(_state): State<Arc<ServerData>>,
+    Json(request): Json<LoraLoadRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(registry) = global_registry() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "no LoRA registry (the --lora not configured)"})),
+        ));
+    };
+    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+    // Register the source (the on-demand load input) + load the adapter.
+    // The device/dtype are the registry's stored values (set at startup via
+    // with_device, the model's compute device + dtype).
+    reg.add_source(&request.name, &request.source);
+    match reg.ensure_loaded(&request.name) {
+        Ok(()) => {
+            Ok(Json(serde_json::json!({
+                "status": "loaded",
+                "name": request.name,
+                "source": request.source,
+            })))
+        }
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("failed to load LoRA adapter: {e}") })),
+        )),
+    }
+}
+
+/// The `/v1/lora/unload` endpoint (the hot adapter unload): unload an
+/// adapter at runtime (no restart). The `name` is the tenant key. The
+/// adapter's weights are freed (the GPU memory released).
+pub async fn unload_lora_adapter(
+    State(_state): State<Arc<ServerData>>,
+    Json(request): Json<LoraUnloadRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(registry) = global_registry() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "no LoRA registry (the --lora not configured)"})),
+        ));
+    };
+    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if reg.unregister(&request.name) {
+        Ok(Json(serde_json::json!({
+            "status": "unloaded",
+            "name": request.name,
+        })))
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": format!("LoRA adapter '{}' not found", request.name)})),
+        ))
+    }
+}
+
 #[utoipa::path(
     post,
     tag = "xinfer",
@@ -1717,6 +2149,32 @@ mod tests {
             }
         }
         deltas
+    }
+
+    // The /v1/grammar grammar_type -> StructuredOutputs mapping (the pure function,
+    // the end-to-end mapping test without a live model).
+    #[test]
+    fn grammar_type_maps_to_structured_outputs() {
+        // json_schema -> the json field (the parsed schema).
+        let so = map_grammar_type_to_structured_outputs("json_schema", "{\"a\":1}");
+        assert!(so.json.is_some(), "json_schema maps to the json field");
+        assert!(so.regex.is_none() && so.choice.is_none() && so.grammar.is_none());
+
+        // regex -> the regex field (the raw pattern).
+        let so = map_grammar_type_to_structured_outputs("regex", "^[a-z]+$");
+        assert_eq!(so.regex.as_deref(), Some("^[a-z]+$"));
+        assert!(so.json.is_none() && so.choice.is_none() && so.grammar.is_none());
+
+        // choice -> the choice field (the parsed list).
+        let so = map_grammar_type_to_structured_outputs("choice", "[\"a\",\"b\"]");
+        assert!(so.choice.is_some(), "choice maps to the choice field");
+        assert!(so.json.is_none() && so.regex.is_none() && so.grammar.is_none());
+
+        // lark (the default) + any unknown type -> the grammar field (the raw Lark).
+        let so = map_grammar_type_to_structured_outputs("lark", "start: \"hi\"");
+        assert_eq!(so.grammar.as_deref(), Some("start: \"hi\""));
+        let so = map_grammar_type_to_structured_outputs("unknown_type", "x");
+        assert_eq!(so.grammar.as_deref(), Some("x"), "unknown types fall back to the grammar field");
     }
 
     #[test]
@@ -1965,6 +2423,46 @@ mod tests {
     request_body = GrammarRequest,
     responses((status = 200, description = "Grammar-based completion"))
 )]
+/// Map the `grammar_type` to the `StructuredOutputs` field (the pure mapping the
+/// `/v1/grammar` endpoint uses). `json_schema` -> the json, `regex` -> the regex,
+/// `choice` -> the choice, + anything else (the `lark` default) -> the grammar.
+fn map_grammar_type_to_structured_outputs(
+    grammar_type: &str,
+    grammar: &str,
+) -> StructuredOutputs {
+    match grammar_type {
+        "json_schema" => StructuredOutputs {
+            choice: None,
+            regex: None,
+            json: serde_json::from_str(grammar).ok(),
+            grammar: None,
+            structural_tag: None,
+        },
+        "regex" => StructuredOutputs {
+            choice: None,
+            regex: Some(grammar.to_string()),
+            json: None,
+            grammar: None,
+            structural_tag: None,
+        },
+        "choice" => StructuredOutputs {
+            choice: serde_json::from_str(grammar).ok(),
+            regex: None,
+            json: None,
+            grammar: None,
+            structural_tag: None,
+        },
+        // "lark" (the default) + any other type -> the grammar field.
+        _ => StructuredOutputs {
+            choice: None,
+            regex: None,
+            json: None,
+            grammar: Some(grammar.to_string()),
+            structural_tag: None,
+        },
+    }
+}
+
 pub async fn grammar_completion(
     State(data): State<Arc<ServerData>>,
     request: Json<GrammarRequest>,
@@ -1981,8 +2479,40 @@ pub async fn grammar_completion(
         Err(e) => return ChatResponder::ValidationError(e.to_string()),
     };
 
-    // TODO: Wire grammar endpoint to chat_completion inference path
-    ChatResponder::ValidationError(
-        "/v1/grammar endpoint is not yet fully implemented. Use /v1/chat/completions with structured_outputs instead.".to_string()
-    )
+    // Map the grammar_type to the StructuredOutputs field (the pure mapping, the
+    // unit-testable without a live model).
+    let structured_outputs = map_grammar_type_to_structured_outputs(
+        &request.grammar_type,
+        &request.grammar,
+    );
+
+    // Convert the GrammarRequest to a ChatCompletionRequest + delegate to the
+    // chat_completion inference path (the shared streaming/tool/usage logic).
+    let chat_request = ChatCompletionRequest {
+        messages: request.messages.clone(),
+        model: None,
+        temperature: request.temperature,
+        max_tokens: request.max_tokens,
+        top_k: request.top_k,
+        top_p: request.top_p,
+        frequency_penalty: request.frequency_penalty,
+        presence_penalty: request.presence_penalty,
+        thinking: request.thinking,
+        stop: request.stop.clone(),
+        stream: Some(request.stream),
+        stream_options: None,
+        session_id: request.session_id.clone(),
+        tools: None,
+        tool_choice: None,
+        response_format: None,
+        extra_body: None,
+        structured_outputs: Some(structured_outputs),
+        constraint: None,
+        constraint_type: Some(request.grammar_type.clone()),
+        reasoning_effort: None,
+        reasoning_budget: None,
+    };
+
+    // Delegate to the shared chat path (the streaming, the tool parsing, the usage).
+    chat_completion(State(data), Json(chat_request)).await
 }

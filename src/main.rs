@@ -211,6 +211,7 @@ async fn main() -> Result<()> {
 
     let econfig = EngineConfig::new(
         args.model_id,
+        args.reasoning_grammars.clone(),
         args.weight_path,
         args.weight_file,
         args.hf_token,
@@ -250,7 +251,34 @@ async fn main() -> Result<()> {
         args.enable_tool_grammar,
         args.num_speculative_tokens,
         args.draft_model.clone(),
+        xinfer::utils::config::LoraConfig {
+            adapters: args
+                .lora
+                .iter()
+                .filter_map(|spec| {
+                    let (name, source) = spec
+                        .split_once('=')
+                        .map(|(n, s)| (n.to_string(), s.to_string()))
+                        .unwrap_or_else(|| (spec.clone(), spec.clone()));
+                    Some((name, source))
+                })
+                .collect(),
+            max_tenants: args.lora_max_tenants,
+            max_active: args.lora_max_active,
+            max_bytes: args.lora_max_bytes,
+            eviction_policy: args.lora_eviction_policy.clone(),
+            pinned: args.lora_pin.clone(),
+            allow_base_fallback: args.lora_allow_base_fallback,
+        },
     );
+
+    // Load user-defined reasoning grammars if provided
+    if let Some(ref path) = econfig.reasoning_grammars {
+        match xinfer::utils::guidance_grammar::load_grammar_file(path) {
+            Ok(()) => xinfer::log_info!("Loaded user-defined reasoning grammars from {}", path),
+            Err(e) => xinfer::log_warn!("Failed to load reasoning grammars from {}: {}", path, e),
+        }
+    }
 
     // Multi-node worker nodes run a daemon loop instead of the full engine
     if econfig.num_nodes > 1 && econfig.node_rank > 0 {
