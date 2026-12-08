@@ -80,7 +80,7 @@ impl ToolBuilder {
             function: Function {
                 name: self.name,
                 description: Some(self.description),
-                parameters: self.parameters,
+                parameters: Some(self.parameters),
                 strict: self.strict,
                 extra: Default::default(),
             },

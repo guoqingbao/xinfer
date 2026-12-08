@@ -318,6 +318,8 @@ fn resolve_packed_gate_up_layout(cfg: &Config) -> Result<PackedGateUpLayout> {
             | "Qwen3NextForConditionalGeneration"
             | "Qwen4ExpForCausalLM"
             | "Qwen4ExpForConditionalGeneration"
+            | "Qwen4MoeForCausalLM"
+            | "Qwen4MoeForConditionalGeneration"
             | "Gemma4ForConditionalGeneration"
             | "Gemma4ForCausalLM"
     ) {
@@ -355,6 +357,8 @@ fn resolve_packed_down_layout(cfg: &Config) -> PackedDownLayout {
             | "Qwen3NextForConditionalGeneration"
             | "Qwen4ExpForCausalLM"
             | "Qwen4ExpForConditionalGeneration"
+            | "Qwen4MoeForCausalLM"
+            | "Qwen4MoeForConditionalGeneration"
             | "Gemma4ForConditionalGeneration"
             | "Gemma4ForCausalLM"
     ) {

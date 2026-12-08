@@ -1,35 +1,31 @@
 use crate::models::layers::attention::Attention;
-use crate::models::layers::distributed::Comm;
+use crate::models::layers::distributed::{Comm, ReplicatedLinear};
+use crate::models::layers::others::{rms_norm, NormX};
 use crate::models::layers::rotary_emb::ApplyRotaryEmbedding;
 use crate::models::layers::VarBuilderX;
 use crate::utils::config::Config;
 use crate::utils::Qwen4Config;
 use attention_rs::InputMetadata;
 use candle_core::{DType, Result, Tensor};
-use candle_nn::{Linear, Module};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-/// Qwen4 QSA attention: gated full attention + block-level sparse indexer mask.
-///
-/// Reference: `Qwen4ExpTextQSAIndexer` + `Qwen4ExpTextAttention` in HF
-/// transformers `models/qwen4_exp/modeling_qwen4_exp.py`.
+/// Qwen4 QSA indexer plus exact selected-token attention on the shared paged
+/// K/V cache. Compressed index keys use the same page IDs as K/V, so complete
+/// prefix pages remain reusable across requests.
 pub struct Qwen4QSAAttention {
     attention: Attention,
-    // Replicated (not TP-sharded): the projection packs 4 q heads + 1 shared k
-    // head, so column sharding would strand the k head on a single rank. The
-    // indexer is tiny (640 x hidden) and every rank needs the full mask anyway.
-    index_qk_proj: Linear,
-    q_index_norm_weight: Tensor,
-    k_index_norm_weight: Tensor,
-    index_n_heads: usize,
-    index_head_dim: usize,
+    index_qk_proj: ReplicatedLinear,
+    q_norm: NormX,
+    k_norm: NormX,
+    indexer_heads: usize,
+    indexer_kv_heads: usize,
+    indexer_head_dim: usize,
+    indexer_budget: usize,
     compress_ratio: usize,
-    block_topk: usize,
-    rotary_dim: usize,
-    rms_norm_eps: f64,
-    cos_table: Tensor,
-    sin_table: Tensor,
+    indexer_eps: f32,
+    compressed_cache: Mutex<Option<Tensor>>,
+    pending_accum: Mutex<Option<Tensor>>,
 }
 
 impl Qwen4QSAAttention {
@@ -39,118 +35,509 @@ impl Qwen4QSAAttention {
         config: &Config,
         qwen4: &Qwen4Config,
         dtype: DType,
-        cos_table: Tensor,
-        sin_table: Tensor,
     ) -> Result<Self> {
-        let index_n_heads = qwen4.indexer_n_heads;
-        let index_head_dim = qwen4.indexer_head_dim;
-        let index_kv_heads = qwen4.indexer_kv_heads;
-        let index_qk_out = (index_n_heads + index_kv_heads) * index_head_dim;
-        let head_dim = config
-            .head_dim
-            .unwrap_or(config.hidden_size / config.num_attention_heads);
-        let partial = config.partial_rotary_factor.unwrap_or(1.0) as f64;
-        let rotary_dim = (head_dim as f64 * partial) as usize;
-        if rotary_dim > index_head_dim {
-            candle_core::bail!(
-                "Qwen4 QSA: rotary_dim ({rotary_dim}) exceeds indexer head_dim ({index_head_dim}); check partial_rotary_factor"
-            );
+        if qwen4.indexer_compress_ratio == 0 {
+            candle_core::bail!("Qwen4 QSA indexer_compress_ratio must be nonzero");
         }
-
-        let index_qk_weight = vb
-            .get(
-                (index_qk_out, config.hidden_size),
-                "indexer.index_qk_proj.weight",
-            )?
-            .to_dtype(dtype)?;
-        let index_qk_proj = Linear::new(index_qk_weight, None);
-        let q_index_norm_weight = vb
-            .get((index_head_dim,), "indexer.q_layernorm.weight")?
-            .to_dtype(dtype)?;
-        let k_index_norm_weight = vb
-            .get((index_head_dim,), "indexer.k_layernorm.weight")?
-            .to_dtype(dtype)?;
+        if qwen4.indexer_n_heads == 0 || qwen4.indexer_kv_heads == 0 || qwen4.indexer_head_dim == 0
+        {
+            candle_core::bail!("Qwen4 QSA indexer dimensions must be nonzero");
+        }
 
         let mut attn_config = config.clone();
         attn_config.attn_output_gate = Some(true);
         let attention = Attention::new(
             vb.clone(),
-            comm,
+            comm.clone(),
             &attn_config,
             None,
             config.sliding_window,
             dtype,
         )?;
 
+        let indexer_width = (qwen4.indexer_n_heads + qwen4.indexer_kv_heads)
+            .checked_mul(qwen4.indexer_head_dim)
+            .ok_or_else(|| candle_core::Error::Msg("Qwen4 QSA indexer width overflow".into()))?;
+        let index_qk_proj = ReplicatedLinear::load_no_bias(
+            config.hidden_size,
+            indexer_width,
+            vb.pp("indexer.index_qk_proj"),
+            &config.quantization_config,
+            &None,
+            dtype,
+        )?;
+        let indexer_eps = config.rms_norm_eps as f32;
+        let q_norm = rms_norm(
+            qwen4.indexer_head_dim,
+            indexer_eps as f64,
+            vb.pp("indexer.q_layernorm"),
+            dtype,
+            true,
+        )?;
+        let k_norm = rms_norm(
+            qwen4.indexer_head_dim,
+            indexer_eps as f64,
+            vb.pp("indexer.k_layernorm"),
+            dtype,
+            true,
+        )?;
+
         Ok(Self {
             attention,
             index_qk_proj,
-            q_index_norm_weight,
-            k_index_norm_weight,
-            index_n_heads,
-            index_head_dim,
+            q_norm,
+            k_norm,
+            indexer_heads: qwen4.indexer_n_heads,
+            indexer_kv_heads: qwen4.indexer_kv_heads,
+            indexer_head_dim: qwen4.indexer_head_dim,
+            indexer_budget: qwen4.indexer_budget,
             compress_ratio: qwen4.indexer_compress_ratio,
-            block_topk: qwen4.indexer_budget / qwen4.indexer_compress_ratio,
-            rotary_dim,
-            rms_norm_eps: config.rms_norm_eps,
-            cos_table,
-            sin_table,
+            indexer_eps,
+            compressed_cache: Mutex::new(None),
+            pending_accum: Mutex::new(None),
         })
+    }
+
+    fn side_cache(&self, key_cache: &Tensor, indexer_dtype: DType) -> Result<Tensor> {
+        if key_cache.dims().len() != 4 {
+            candle_core::bail!(
+                "Qwen4 QSA requires flash KV cache rank 4, got {:?}",
+                key_cache.shape()
+            );
+        }
+        let num_blocks = key_cache.dim(0)?;
+        let page_size = key_cache.dim(1)?;
+        if page_size % self.compress_ratio != 0 {
+            candle_core::bail!(
+                "Qwen4 QSA compression ratio {} must divide KV page size {}",
+                self.compress_ratio,
+                page_size
+            );
+        }
+        let mut cache = self.compressed_cache.lock().map_err(|_| {
+            candle_core::Error::Msg("Qwen4 QSA compressed-cache lock was poisoned".into())
+        })?;
+        if cache.is_none() {
+            *cache = Some(Tensor::zeros(
+                (
+                    num_blocks,
+                    page_size / self.compress_ratio,
+                    self.indexer_head_dim,
+                ),
+                indexer_dtype,
+                key_cache.device(),
+            )?);
+        }
+        let side = cache.as_ref().unwrap();
+        if side.dim(0)? != num_blocks
+            || side.dim(1)? != page_size / self.compress_ratio
+            || side.dtype() != indexer_dtype
+        {
+            candle_core::bail!("Qwen4 QSA compressed cache no longer matches KV cache pages");
+        }
+        Ok(side.clone())
+    }
+
+    fn pending_accumulator(&self, key_cache: &Tensor) -> Result<Tensor> {
+        let max_slots = key_cache.dim(0)?;
+        let mut accum = self.pending_accum.lock().map_err(|_| {
+            candle_core::Error::Msg("Qwen4 QSA pending-accumulator lock was poisoned".into())
+        })?;
+        if accum.is_none() {
+            *accum = Some(Tensor::zeros(
+                (max_slots, self.indexer_head_dim),
+                DType::F32,
+                key_cache.device(),
+            )?);
+        }
+        let accum = accum.as_ref().unwrap();
+        if accum.dim(0)? != max_slots || accum.dim(1)? != self.indexer_head_dim {
+            candle_core::bail!("Qwen4 QSA pending accumulator no longer matches KV cache pages");
+        }
+        Ok(accum.clone())
+    }
+
+    fn prepare_decode_groups(
+        &self,
+        xs: &Tensor,
+        positions: &Tensor,
+        input_metadata: &InputMetadata,
+        seq_slots: &Tensor,
+        rotary_emb: &Arc<dyn ApplyRotaryEmbedding>,
+        key_cache: &Tensor,
+    ) -> Result<Tensor> {
+        let (token_count, _) = xs.dims2()?;
+        if positions.dim(0)? != token_count || seq_slots.dim(0)? != token_count {
+            candle_core::bail!("Qwen4 QSA decode input rows do not match metadata");
+        }
+        let block_tables = input_metadata.block_tables.as_ref().ok_or_else(|| {
+            candle_core::Error::Msg("Qwen4 QSA decode requires device page tables".into())
+        })?;
+        let width = (self.indexer_heads + self.indexer_kv_heads) * self.indexer_head_dim;
+        let qk = self.index_qk_proj.forward(xs)?;
+        if qk.dim(1)? != width {
+            candle_core::bail!("Qwen4 QSA index projection has unexpected width");
+        }
+        let q_width = self.indexer_heads * self.indexer_head_dim;
+        let q_raw = qk.narrow(1, 0, q_width)?;
+        let raw_keys = qk.narrow(1, q_width, self.indexer_kv_heads * self.indexer_head_dim)?;
+        let q_normed = self
+            .q_norm
+            .forward(&q_raw.reshape((token_count * self.indexer_heads, self.indexer_head_dim))?)?
+            .reshape((token_count, self.indexer_heads, self.indexer_head_dim))?;
+        let q_dummy = Tensor::zeros(
+            (token_count, 1, self.indexer_head_dim),
+            q_normed.dtype(),
+            xs.device(),
+        )?;
+        let q_rotated = rotary_emb.apply_rotary_emb_qkv(&q_normed, &q_dummy, positions)?;
+        let q_normed = q_rotated.map(|(q, _)| q).unwrap_or(q_normed);
+
+        let raw_keys = raw_keys
+            .reshape((token_count, self.indexer_kv_heads, self.indexer_head_dim))?
+            .mean(1)?;
+        let side_cache = self.side_cache(key_cache, raw_keys.dtype())?;
+        let pending_accum = self.pending_accumulator(key_cache)?;
+        let (pooled, group_positions) = attention_rs::qwen4::qsa_update_decode_pending(
+            &raw_keys,
+            positions,
+            seq_slots,
+            &pending_accum,
+            self.compress_ratio,
+        )?;
+        let normalized = self.k_norm.forward(&pooled)?;
+        let k = normalized.reshape((token_count, 1, self.indexer_head_dim))?;
+        let k_dummy = Tensor::zeros(
+            (token_count, 1, self.indexer_head_dim),
+            normalized.dtype(),
+            normalized.device(),
+        )?;
+        let k_rotated = rotary_emb.apply_rotary_emb_qkv(&k_dummy, &k, &group_positions)?;
+        let compressed = k_rotated
+            .map(|(_, k)| k)
+            .unwrap_or(k)
+            .reshape((token_count, self.indexer_head_dim))?;
+        attention_rs::qwen4::qsa_store_groups_paged(
+            &compressed,
+            &side_cache,
+            positions,
+            block_tables,
+            self.compress_ratio,
+        )?;
+
+        let requested_topk = self.indexer_budget / self.compress_ratio;
+        let mut selected_by_sequence = Vec::with_capacity(token_count);
+        for row in 0..token_count {
+            selected_by_sequence.push(attention_rs::qwen4::qsa_select_decode_paged(
+                &q_normed.narrow(0, row, 1)?,
+                &side_cache,
+                block_tables,
+                &positions.narrow(0, row, 1)?,
+                row,
+                self.compress_ratio,
+                requested_topk,
+            )?);
+        }
+        // The selector returns the same fixed budget width for every row, so
+        // this also has a stable shape for captured decode graphs.
+        if selected_by_sequence.len() == 1 {
+            Ok(selected_by_sequence.pop().unwrap())
+        } else {
+            Tensor::cat(&selected_by_sequence.iter().collect::<Vec<_>>(), 0)
+        }
+    }
+
+    fn select_sequence_groups(
+        &self,
+        q: &Tensor,
+        positions: &Tensor,
+        visible_end: usize,
+        seq_index: usize,
+        block_size: usize,
+        block_tables_host: &[Vec<u32>],
+        cache: &Tensor,
+    ) -> Result<Tensor> {
+        let (seq_len, n_heads, head_dim) = q.dims3()?;
+        if seq_len != positions.dim(0)? || n_heads != self.indexer_heads {
+            candle_core::bail!("Qwen4 QSA selector query shape mismatch");
+        }
+        let seqs = block_tables_host.get(seq_index).ok_or_else(|| {
+            candle_core::Error::Msg(format!(
+                "Qwen4 QSA missing block table for sequence index {seq_index}"
+            ))
+        })?;
+        let page_groups = block_size / self.compress_ratio;
+        let topk_limit = self.indexer_budget / self.compress_ratio;
+        let topk = topk_limit.min(visible_end);
+        if topk == 0 {
+            return Tensor::zeros((seq_len, 1), DType::U32, cache.device());
+        }
+        // If the full visible prefix fits in the selection budget, QSA is
+        // dense over that prefix. Emit its group IDs directly instead of
+        // gathering compressed keys, scoring them, masking, and running
+        // top-k. The sparse-attention kernel already filters future groups
+        // separately for each prefill row.
+        if topk == visible_end {
+            return Tensor::arange(0u32, visible_end as u32, cache.device())?
+                .reshape((1, visible_end))?
+                .broadcast_as((seq_len, visible_end));
+        }
+
+        let mut sources = Vec::with_capacity(visible_end);
+        for group in 0..visible_end {
+            let token_position = group * self.compress_ratio;
+            let page_index = token_position / block_size;
+            let page = *seqs.get(page_index).ok_or_else(|| {
+                candle_core::Error::Msg(format!(
+                    "Qwen4 QSA block table has no page {page_index} for visible group {group}"
+                ))
+            })? as usize;
+            let within_page = (token_position % block_size) / self.compress_ratio;
+            sources.push((page * page_groups + within_page) as u32);
+        }
+        let group_keys = if visible_end == 0 {
+            Tensor::zeros((1, head_dim), cache.dtype(), cache.device())?
+        } else {
+            let sources = Tensor::from_vec(sources, (visible_end,), cache.device())?;
+            attention_rs::qwen4::qsa_gather_groups(cache, &sources, head_dim)?
+        };
+        let group_count = group_keys.dim(0)?;
+        let q = q
+            .to_dtype(DType::F32)?
+            .reshape((seq_len * n_heads, head_dim))?;
+        let group_keys = group_keys.to_dtype(DType::F32)?;
+        let mut scores = q
+            .matmul(&group_keys.transpose(0, 1)?)?
+            .relu()?
+            .reshape((seq_len, n_heads, group_count))?
+            .sum(1)?;
+        scores = (scores / (head_dim as f64).sqrt())?;
+
+        attention_rs::qwen4::qsa_mask_scores_positions(&scores, positions, self.compress_ratio)?;
+        let topk = topk.min(group_count);
+        attention_rs::qwen4::qsa_select_topk(&scores, topk)
+    }
+
+    fn prepare_selected_groups(
+        &self,
+        xs: &Tensor,
+        positions: &Tensor,
+        input_metadata: &InputMetadata,
+        seq_slots: &Tensor,
+        rotary_emb: &Arc<dyn ApplyRotaryEmbedding>,
+        key_cache: &Tensor,
+    ) -> Result<Tensor> {
+        if !input_metadata.is_prefill {
+            return self.prepare_decode_groups(
+                xs,
+                positions,
+                input_metadata,
+                seq_slots,
+                rotary_emb,
+                key_cache,
+            );
+        }
+        let (token_count, _) = xs.dims2()?;
+        let device = xs.device();
+        if positions.dim(0)? != token_count || positions.dtype() != DType::I64 {
+            candle_core::bail!("Qwen4 QSA prefill positions do not match query rows");
+        }
+        let sequence_ids = input_metadata
+            .sequence_ids
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::Msg("Qwen4 QSA requires sequence IDs".into()))?;
+        if seq_slots.dtype() != DType::I64 || seq_slots.dim(0)? != sequence_ids.len() {
+            candle_core::bail!("Qwen4 QSA prefill slots do not match request count");
+        }
+        let cu_seqlens_q = input_metadata.cu_seqlens_q.as_ref().ok_or_else(|| {
+            candle_core::Error::Msg("Qwen4 QSA prefill requires device query offsets".into())
+        })?;
+        let block_tables_host = input_metadata
+            .block_tables_host
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::Msg("Qwen4 QSA requires host page tables".into()))?;
+        let q_lens = input_metadata.seqlens.as_ref().ok_or_else(|| {
+            candle_core::Error::Msg("Qwen4 QSA prefill requires query lengths".into())
+        })?;
+        let query_lens = if q_lens.last().copied() == Some(token_count as u32) {
+            let mut previous_end = 0usize;
+            let mut lengths = Vec::with_capacity(q_lens.len());
+            for &end in q_lens {
+                let end = end as usize;
+                if end < previous_end {
+                    candle_core::bail!("Qwen4 QSA query offsets are not monotonic");
+                }
+                lengths.push(end - previous_end);
+                previous_end = end;
+            }
+            lengths
+        } else {
+            q_lens.iter().map(|&len| len as usize).collect()
+        };
+        let query_token_count = query_lens.iter().sum::<usize>();
+        if query_lens.len() != sequence_ids.len()
+            || seq_slots.dim(0)? != sequence_ids.len()
+            || block_tables_host.len() != sequence_ids.len()
+            || query_token_count != token_count
+        {
+            candle_core::bail!(
+                "Qwen4 QSA sequence metadata does not match input token rows: sequences={}, query_lens={:?} (sum={query_token_count}), slots={}, page_tables={}, token_rows={token_count}",
+                sequence_ids.len(),
+                query_lens,
+                seq_slots.dim(0)?,
+                block_tables_host.len(),
+            );
+        }
+
+        let width = (self.indexer_heads + self.indexer_kv_heads) * self.indexer_head_dim;
+        let qk = self.index_qk_proj.forward(xs)?;
+        if qk.dim(1)? != width {
+            candle_core::bail!("Qwen4 QSA index projection has unexpected width");
+        }
+        let q_width = self.indexer_heads * self.indexer_head_dim;
+        let q_raw = qk.narrow(1, 0, q_width)?;
+        let raw_keys = qk.narrow(1, q_width, self.indexer_kv_heads * self.indexer_head_dim)?;
+        let q_normed = self
+            .q_norm
+            .forward(&q_raw.reshape((token_count * self.indexer_heads, self.indexer_head_dim))?)?
+            .reshape((token_count, self.indexer_heads, self.indexer_head_dim))?;
+        let q_dummy = Tensor::zeros(
+            (token_count, 1, self.indexer_head_dim),
+            q_normed.dtype(),
+            device,
+        )?;
+        let q_rotated = rotary_emb.apply_rotary_emb_qkv(&q_normed, &q_dummy, positions)?;
+        let q_normed = q_rotated.map(|(q, _)| q).unwrap_or(q_normed);
+        let raw_keys = raw_keys
+            .reshape((token_count, self.indexer_kv_heads, self.indexer_head_dim))?
+            .mean(1)?;
+
+        let side_cache = self.side_cache(key_cache, raw_keys.dtype())?;
+        let page_size = key_cache.dim(1)?;
+        let block_size = page_size;
+        let pending_accum = self.pending_accumulator(key_cache)?;
+        let (pooled, group_positions) = attention_rs::qwen4::qsa_update_prefill_pending(
+            &raw_keys,
+            positions,
+            cu_seqlens_q,
+            seq_slots,
+            &pending_accum,
+            self.compress_ratio,
+        )?;
+        let normalized = self.k_norm.forward(&pooled)?;
+        let k = normalized.reshape((token_count, 1, self.indexer_head_dim))?;
+        let k_dummy = Tensor::zeros(
+            (token_count, 1, self.indexer_head_dim),
+            normalized.dtype(),
+            normalized.device(),
+        )?;
+        let k_rotated = rotary_emb.apply_rotary_emb_qkv(&k_dummy, &k, &group_positions)?;
+        let compressed = k_rotated
+            .map(|(_, k)| k)
+            .unwrap_or(k)
+            .reshape((token_count, self.indexer_head_dim))?;
+        let block_tables = input_metadata.block_tables.as_ref().ok_or_else(|| {
+            candle_core::Error::Msg("Qwen4 QSA requires device page tables".into())
+        })?;
+        attention_rs::qwen4::qsa_store_groups_prefill_paged(
+            &compressed,
+            &side_cache,
+            positions,
+            cu_seqlens_q,
+            block_tables,
+            self.compress_ratio,
+        )?;
+
+        let context_lens = input_metadata.context_lens_host.as_ref().ok_or_else(|| {
+            candle_core::Error::Msg("Qwen4 QSA prefill requires context lengths".into())
+        })?;
+        let mut selected_by_sequence = Vec::with_capacity(sequence_ids.len());
+        let mut offset = 0usize;
+        for (seq_index, &query_len) in query_lens.iter().enumerate() {
+            if query_len == 0 {
+                candle_core::bail!("Qwen4 QSA received a zero-length query sequence");
+            }
+            let end = offset + query_len;
+            let q_seq = q_normed.narrow(0, offset, query_len)?;
+            let query_positions = positions.narrow(0, offset, query_len)?;
+            let visible_end = context_lens[seq_index] as usize / self.compress_ratio;
+            selected_by_sequence.push(self.select_sequence_groups(
+                &q_seq,
+                &query_positions,
+                visible_end,
+                seq_index,
+                block_size,
+                block_tables_host,
+                &side_cache,
+            )?);
+            offset = end;
+        }
+        // The sparse-attention kernel takes one top-k width for the whole
+        // batch. A short-context request can select every visible group while
+        // another request selects the configured budget, so their tensors can
+        // have different widths. Pad the short rows to a common width. The
+        // kernel limits each row to min(topk, visible_groups), and the short
+        // request's first `visible_groups` entries already contain all of its
+        // selected IDs; padded values are therefore never read.
+        let max_selected = selected_by_sequence
+            .iter()
+            .map(|selected| selected.dim(1))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .max()
+            .unwrap_or(1);
+        let selected_by_sequence = selected_by_sequence
+            .into_iter()
+            .map(|selected| {
+                let width = selected.dim(1)?;
+                if width == max_selected {
+                    Ok(selected)
+                } else {
+                    let padding = Tensor::zeros(
+                        (selected.dim(0)?, max_selected - width),
+                        DType::U32,
+                        device,
+                    )?;
+                    Tensor::cat(&[&selected, &padding], 1)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Tensor::cat(&selected_by_sequence.iter().collect::<Vec<_>>(), 0)
     }
 
     pub fn forward(
         &self,
         xs: &Tensor,
         rotary_emb: &Arc<dyn ApplyRotaryEmbedding>,
-        attention_mask: Option<&Vec<Tensor>>,
+        _attention_mask: Option<&Vec<Tensor>>,
         positions: &Tensor,
         cache: Option<(&Tensor, &Tensor)>,
         input_metadata: &InputMetadata,
+        seq_slots: &Tensor,
     ) -> Result<Tensor> {
-        let (seq_len, _) = xs.dims2()?;
-        // Per the HF reference, the indexer q is RMS-normed then RoPE'd at the
-        // current positions, while keys are pooled RAW (no norm, no rope),
-        // then normed and RoPE'd at block-start positions. The CUDA kernel
-        // performs all of these steps, so pass raw q/k here.
-        let index_qk = self.index_qk_proj.forward(xs)?;
-        let q_index_size = self.index_n_heads * self.index_head_dim;
-        let q_index = index_qk.narrow(1, 0, q_index_size)?.contiguous()?;
-        let k_index = index_qk
-            .narrow(1, q_index_size, self.index_head_dim)?
-            .contiguous()?;
-
-        // TODO: the indexer needs its own raw-key cache to score against the
-        // full history during decode; for now it scores within the current
-        // forward pass (exact for prefill from position 0).
-        let kv_len = seq_len;
-        let cos = self.cos_table.narrow(0, 0, kv_len)?;
-        let sin = self.sin_table.narrow(0, 0, kv_len)?;
-
-        let _qsa_mask = attention_rs::qwen4::qsa_indexer_mask(
-            &q_index,
-            &k_index,
-            &self.q_index_norm_weight,
-            &self.k_index_norm_weight,
-            &cos,
-            &sin,
-            self.index_n_heads,
-            self.index_head_dim,
-            self.rotary_dim,
-            self.compress_ratio,
-            self.block_topk,
-            self.rms_norm_eps as f32,
-        )?;
-
-        // TODO: apply the sparse mask to the attention computation. For
-        // sequences within the indexer budget (2048 tokens) QSA selects all
-        // visible tokens, i.e. exact full attention — which is what we run.
-        self.attention.forward(
+        let (key_cache, value_cache) = cache.ok_or_else(|| {
+            candle_core::Error::Msg("Qwen4 QSA requires paged K/V cache tensors".into())
+        })?;
+        let selected_groups = self.prepare_selected_groups(
             xs,
-            &Some(rotary_emb.clone()),
-            attention_mask,
             positions,
-            cache,
             input_metadata,
+            seq_slots,
+            rotary_emb,
+            key_cache,
+        )?;
+        self.attention.forward_qsa_sparse(
+            xs,
+            rotary_emb,
+            positions,
+            Some((key_cache, value_cache)),
+            input_metadata,
+            &selected_groups,
+            self.compress_ratio,
         )
+    }
+
+    pub fn indexer_eps(&self) -> f32 {
+        self.indexer_eps
     }
 }

@@ -468,6 +468,10 @@ impl Attention {
                 | "Qwen3NextForConditionalGeneration"
                 | "Qwen4ExpForConditionalGeneration"
                 | "Qwen4ExpForCausalLM"
+                | "Qwen4ForCausalLM"
+                | "Qwen4ForConditionalGeneration"
+                | "Qwen4MoeForCausalLM"
+                | "Qwen4MoeForConditionalGeneration"
         );
         let attention_bias = if is_qwen35_or_next {
             config.qkv_bias.or(config.attention_bias).unwrap_or(false)
@@ -804,6 +808,58 @@ impl Attention {
         q_scale: Option<&Tensor>,
         shared_kv: Option<(&Attention, &Tensor, &Tensor)>,
     ) -> Result<(Tensor, (Tensor, Tensor))> {
+        self.forward_with_kv_inner(
+            xs,
+            rotary_emb,
+            attention_mask,
+            positions,
+            cache,
+            input_metadata,
+            q_scale,
+            shared_kv,
+            None,
+        )
+    }
+
+    /// Qwen4 QSA path: use preselected compressed blocks with the same paged
+    /// KV cache used by ordinary full attention.
+    pub fn forward_qsa_sparse(
+        &self,
+        xs: &Tensor,
+        rotary_emb: &Arc<dyn ApplyRotaryEmbedding>,
+        positions: &Tensor,
+        cache: Option<(&Tensor, &Tensor)>,
+        input_metadata: &InputMetadata,
+        selected_groups: &Tensor,
+        compress_ratio: usize,
+    ) -> Result<Tensor> {
+        self.forward_with_kv_inner(
+            xs,
+            &Some(rotary_emb.clone()),
+            None,
+            positions,
+            cache,
+            input_metadata,
+            None,
+            None,
+            Some((selected_groups, compress_ratio)),
+        )
+        .map(|(y, _)| y)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_kv_inner(
+        &self,
+        xs: &Tensor,
+        rotary_emb: &Option<Arc<dyn ApplyRotaryEmbedding>>,
+        attention_mask: Option<&Vec<Tensor>>,
+        positions: &Tensor,
+        cache: Option<(&Tensor, &Tensor)>,
+        input_metadata: &InputMetadata,
+        q_scale: Option<&Tensor>,
+        shared_kv: Option<(&Attention, &Tensor, &Tensor)>,
+        qsa_sparse: Option<(&Tensor, usize)>,
+    ) -> Result<(Tensor, (Tensor, Tensor))> {
         let (seq_len, _) = xs.dims2()?;
 
         let (q_raw, k, v) = match &self.qkv_proj {
@@ -944,8 +1000,26 @@ impl Attention {
                 .to_dtype(q.dtype())?;
         }
 
-        let y = attn
-            .forward(
+        let y = if let Some((selected_groups, compress_ratio)) = qsa_sparse {
+            let (key_cache, value_cache) = cache.ok_or_else(|| {
+                candle_core::Error::Msg("Qwen4 QSA requires a paged K/V cache".into())
+            })?;
+            attn.forward_qsa_sparse(
+                &q,
+                &k,
+                &v,
+                key_cache,
+                value_cache,
+                selected_groups,
+                positions,
+                input_metadata,
+                compress_ratio,
+                self.num_kv_heads,
+                self.head_dim,
+                self.softcapping,
+            )?
+        } else {
+            attn.forward(
                 &q,
                 &k,
                 &v,
@@ -955,7 +1029,8 @@ impl Attention {
                 input_metadata,
                 self.softcapping,
             )?
-            .reshape((seq_len, ()))?;
+        }
+        .reshape((seq_len, ()))?;
 
         let y = if let Some(gate) = gate {
             let gate = if gate.dtype() != y.dtype() {

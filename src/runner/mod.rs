@@ -706,10 +706,6 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                     crate::log_info!(
                         "CUDA graph disabled: XINFER_MOE_OFFLOAD_PROFILE syncs every MoE call"
                     );
-                } else if crate::utils::qwen4_has_ple(&init_req.config) {
-                    crate::log_info!(
-                        "CUDA graph disabled: Qwen4 PLE n-gram embedding gathers on host memory"
-                    );
                 } else {
                     match runner.warmup_capture() {
                         Ok(_) => {

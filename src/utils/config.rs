@@ -996,7 +996,12 @@ impl ModelType {
             "Qwen3_5ForCausalLM" => Some(ModelType::Qwen3_5),
             "Qwen3_5MoEForCausalLM" => Some(ModelType::Qwen3_5MoE),
             "Qwen3NextForCausalLM" => Some(ModelType::Qwen3_5MoE),
-            "Qwen4ExpForConditionalGeneration" | "Qwen4ExpForCausalLM" => Some(ModelType::Qwen4),
+            "Qwen4ExpForConditionalGeneration"
+            | "Qwen4ExpForCausalLM"
+            | "Qwen4ForCausalLM"
+            | "Qwen4ForConditionalGeneration"
+            | "Qwen4MoeForCausalLM"
+            | "Qwen4MoeForConditionalGeneration" => Some(ModelType::Qwen4),
             "LlamaForCausalLM" => Some(ModelType::LLaMa),
             "GemmaForCausalLM" => Some(ModelType::Gemma),
             "Gemma3ForConditionalGeneration" => Some(ModelType::Gemma3),

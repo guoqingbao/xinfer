@@ -275,10 +275,6 @@ impl LLMEngine {
                     crate::log_info!(
                         "CUDA graph disabled: XINFER_MOE_OFFLOAD_PROFILE syncs every MoE call"
                     );
-                } else if crate::utils::qwen4_has_ple(&config) {
-                    log_info!(
-                        "CUDA graph disabled: Qwen4 PLE n-gram embedding gathers on host memory"
-                    );
                 } else {
                     match model_runner.warmup_capture() {
                         Ok(_) => {

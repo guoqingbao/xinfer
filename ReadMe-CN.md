@@ -122,6 +122,7 @@ XINFER_MOE_OFFLOAD=0.2 xinfer \
 | **Qwen3.5/3.6/3.8 27B** (**多模态**) | Q4_K_M/IQ4 | **27B (Dense)** | **61.9** tokens/s |
 | **Qwen3.5/3.6/3.8 27B** | FP8 | **27B (Dense)** | **52.2** tokens/s (**Hopper**) |
 | **Qwen3.6-35B-A3B** (**多模态**) | FP8 | **35B (MoE)** | **120** tokens/s (**Hopper**) |
+| **Qwen4-35B-A3B-FP8** | FP8 MoE + FP8 PLE（主机 RAM） | **35B（激活 3B）** | **71.59** tokens/s |
 | **GLM4.7 Flash** | NVFP4 | **30B (MoE)** | **79** tokens/s (**Hopper, Software FP4**) |
 | **Gemma4-31B** | ISQ (BF16→Q4K) | **31B (Dense)** | **55** tokens/s (**Hopper**) |
 | **Gemma4-26B-A4B** | NVFP4 | **26B (MoE)** | **137.23** tokens/s (**RTX 5090**) |
@@ -154,7 +155,8 @@ XINFER_MOE_OFFLOAD=0.2 xinfer \
 * ✅ Qwen2/Qwen3 MoE 系列
 * ✅ Qwen3-Next 系列
 * ✅ Qwen3.5/3.6/3.8 Dense/MoE 系列（27B、35B、122B、397B、多模态）
-* ✅ Qwen3.8-Next/Qwen4 系列
+* ✅ Qwen3.8-Next 系列
+* ✅ Qwen4（Dense/MoE系列、27B、35B, QSA 注意力和 PLE）
 * ✅ Mistral v1、v2
 * ✅ Mistral-3-VL Reasoning（3B、8B、14B、多模态）
 * ✅ GLM4（0414 版本）
@@ -226,6 +228,13 @@ xinfer --m unsloth/Qwen3.5-4B-GGUF --f Qwen3.5-4B-Q4_K_M.gguf
 ```bash
 # FP8 模型（sm90+ 需启用 cutlass）+ Web UI
 xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server
+
+# Qwen4-35B-A3B-FP8（文本推理；PLE 默认放在主机 RAM，约需 19.1 GiB）
+# 最多将四个活跃请求放入同一批次
+xinfer --m /data/Qwen4-35B-A3B-FP8 --ui-server --max-num-seqs 4
+
+# 可选：不预先将整个 PLE 表复制到 RAM；访问到的数据页仍可能进入操作系统页缓存
+XINFER_QWEN4_PLE_STORAGE=mmap xinfer --m /data/Qwen4-35B-A3B-FP8 --ui-server
 
 # 未量化 Safetensors（多卡）
 xinfer --d 0,1 --m Qwen/Qwen3-30B-A3B-Instruct-2507 --kvcache-dtype fp8
@@ -559,6 +568,7 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server --enable-tool-grammar
 | `XINFER_NVFP4_FORCE_LUT=1` | 强制 NVFP4 软件解码使用 LUT（查找表）路径替代 Blackwell (SM100+) 硬件 FP4 指令。精度更高，适用于对解码精度有要求的场景。 |
 | `XINFER_ENABLE_FLASHMLA` | 设置为 `1` 或 `true` 时启用 DeepSeek V4 稀疏 MLA 加速。默认未设置，因此默认使用保精度的自定义 BF16 稀疏注意力内核。 |
 | `XINFER_SSE_BUFFER_SIZE=256` | 每个客户端连接的 SSE 流式缓冲区大小（默认：256）。对于慢速网络代理或高吞吐模型，可适当增大。 |
+| `XINFER_QWEN4_PLE_STORAGE=ram` | Qwen4 PLE 存储方式。默认 `ram` 会在启动时将 19.07 GiB FP8 表读入主机 RAM；设置为 `mmap` 可改用 safetensors 文件的按需映射读取。 |
 | `SM90_LOWER_PRECISION_GDN_PREFILL=1` | 在 Hopper (SM90) GPU 上启用 FlashInfer SM90 持久化内核加速 GatedDeltaNet (GDN) 预填充。可为 Qwen3.5/3.6 等混合架构模型带来预填充加速，但精度略有损失。|
 
 **示例（Blackwell 高精度 NVFP4 解码）：**

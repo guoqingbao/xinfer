@@ -163,8 +163,20 @@ impl Downloader {
 
         let path_string = path.to_string();
 
+        let root_tokenizer = Path::new(path).join("tokenizer.json");
+        let tokenizer_filename = if root_tokenizer.is_file() {
+            root_tokenizer
+        } else {
+            let compat_tokenizer = Path::new(path).join("tokenizer-compat/tokenizer.json");
+            if compat_tokenizer.is_file() {
+                compat_tokenizer
+            } else {
+                root_tokenizer
+            }
+        };
+
         Ok(ModelPaths {
-            tokenizer_filename: Path::new(path).join("tokenizer.json"),
+            tokenizer_filename,
             tokenizer_config_filename: Path::new(path).join("tokenizer_config.json"),
             config_filename: Path::new(path).join("config.json"),
             filenames: if Path::new(path)
@@ -652,7 +664,12 @@ impl Downloader {
         let mut filenames = vec![];
 
         if let Some(cache_path) = self.check_cache() {
-            let tokenizer_filename = cache_path.join("tokenizer.json");
+            let root_tokenizer_filename = cache_path.join("tokenizer.json");
+            let tokenizer_filename = if root_tokenizer_filename.is_file() {
+                root_tokenizer_filename
+            } else {
+                cache_path.join("tokenizer-compat/tokenizer.json")
+            };
             let config_filename = cache_path.join("config.json");
             let tokenizer_config_filename = cache_path.join("tokenizer_config.json");
             let generation_config_filename = cache_path.join("generation_config.json");
@@ -735,6 +752,7 @@ impl Downloader {
 
         let tokenizer_filename = api
             .get("tokenizer.json")
+            .or_else(|_| api.get("tokenizer-compat/tokenizer.json"))
             .map_err(candle_core::Error::wrap)?;
 
         let config_filename = api.get("config.json").map_err(candle_core::Error::wrap)?;
