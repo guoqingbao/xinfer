@@ -2,7 +2,7 @@
 //!
 //! Port of the vLLM reference (`vllm/models/qwen4_exp/nvidia/ple_layer.py`,
 //! `ops/ple.py`). A hashed n-gram lookup table (host-resident, memory-mapped
-//! from the checkpoint shards) is injected into the hyper-connection stream
+//! or copied into RAM from the checkpoint shards) is injected into the hyper-connection stream
 //! at the decoder layers listed in `ple_layer_ids` (1-based):
 //!
 //! ```text
@@ -18,24 +18,28 @@
 //!   xs      += delta
 //! ```
 //!
-//! The table is a pure row gather (never matmul), so it stays on host memory
-//! (mmap from the safetensors shards, served by the page cache) and only the
-//! small projections/gate/conv run on GPU. Because the gather happens on the
-//! CPU inside the forward pass, models with PLE are incompatible with CUDA
-//! graph capture (call sites disable graphs when PLE is configured).
+//! The table is a pure row gather (never matmul), so it stays on host memory.
+//! By default, the FP8 table is read into owned host buffers at startup. Set
+//! `XINFER_QWEN4_PLE_STORAGE=mmap` to keep it memory-mapped from the safetensors
+//! shards instead. Eager prefill gathers rows during the forward pass. For decode
+//! graphs, row gathers are prepared on the host before replay and copied into
+//! a stable device input; projections, gating, and the dilated convolution
+//! then run inside the graph.
 
 use attention_rs::InputMetadata;
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Linear, Module};
 use memmap2::Mmap;
 use rayon::prelude::*;
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::models::layers::distributed::shard;
 use crate::models::layers::VarBuilderX;
 use crate::utils::Qwen4PleConfig;
+
+const QWEN4_PLE_GRAPH_MAX_BATCH: usize = 32;
 
 // =============================================================================
 // Hashing (port of vLLM Qwen4ExpNGramEmbedding)
@@ -210,9 +214,24 @@ fn build_fp8_e4m3_lut() -> [f32; 256] {
 }
 
 struct PleShard {
-    mmap: Arc<Mmap>,
-    data_offset: usize, // absolute byte offset of the tensor data in the file
+    data: PleShardData,
+    data_offset: usize, // byte offset in the backing buffer
     rows: usize,
+}
+
+enum PleShardData {
+    Mmap(Arc<Mmap>),
+    Ram(Arc<Vec<u8>>),
+}
+
+impl PleShardData {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mmap(mmap) => mmap,
+            Self::Ram(bytes) => bytes.as_slice(),
+        }
+    }
 }
 
 struct PleTable {
@@ -222,16 +241,27 @@ struct PleTable {
     dtype: PleTableDtype,
     scale: f32,
     fp8_lut: [f32; 256],
+    ram_bytes: usize,
+}
+
+fn read_file_range(file: &mut std::fs::File, offset: usize, len: usize) -> Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset as u64))
+        .map_err(candle_core::Error::wrap)?;
+    let mut bytes = vec![0u8; len];
+    file.read_exact(&mut bytes)
+        .map_err(candle_core::Error::wrap)?;
+    Ok(bytes)
 }
 
 impl PleTable {
     /// Scan the model's safetensors files for `ngram_embedding.shard_*` tensors
-    /// (and the optional global `weight_scale`) and memory-map them.
+    /// (and the optional global `weight_scale`), using mmap or owned RAM buffers.
     fn scan(
         weight_files: &[PathBuf],
         tensor_prefix: &str,
         split_ngram_parts: usize,
         head_dim: usize,
+        ram_backed: bool,
     ) -> Result<Self> {
         let shard_key_prefix = format!("{tensor_prefix}.shard_");
         let scale_key = format!("{tensor_prefix}.weight_scale");
@@ -239,6 +269,7 @@ impl PleTable {
         let mut scale: Option<f32> = None;
         let mut table_dtype: Option<PleTableDtype> = None;
         let mut shard_rows = 0usize;
+        let mut ram_bytes = 0usize;
 
         for path in weight_files {
             let mut file = std::fs::File::open(path)
@@ -261,7 +292,13 @@ impl PleTable {
             {
                 continue;
             }
-            let mmap = Arc::new(unsafe { Mmap::map(&file) }.map_err(candle_core::Error::wrap)?);
+            let mmap = if ram_backed {
+                None
+            } else {
+                Some(Arc::new(
+                    unsafe { Mmap::map(&file) }.map_err(candle_core::Error::wrap)?,
+                ))
+            };
             let data_base = 8 + header_len;
             for (key, meta) in obj {
                 let offsets = meta["data_offsets"].as_array();
@@ -269,21 +306,27 @@ impl PleTable {
                 if key == &scale_key {
                     if let Some(offs) = offsets {
                         let begin = data_base + offs[0].as_u64().unwrap_or(0) as usize;
+                        let scale_len = match dtype_str {
+                            "F32" => 4,
+                            "BF16" => 2,
+                            other => {
+                                candle_core::bail!("Unsupported PLE weight_scale dtype {other}")
+                            }
+                        };
+                        let scale_bytes = read_file_range(&mut file, begin, scale_len)?;
                         scale = Some(match dtype_str {
                             "F32" => f32::from_le_bytes(
-                                mmap[begin..begin + 4]
+                                scale_bytes[..4]
                                     .try_into()
                                     .map_err(candle_core::Error::wrap)?,
                             ),
                             "BF16" => half::bf16::from_le_bytes(
-                                mmap[begin..begin + 2]
+                                scale_bytes[..2]
                                     .try_into()
                                     .map_err(candle_core::Error::wrap)?,
                             )
                             .to_f32(),
-                            other => {
-                                candle_core::bail!("Unsupported PLE weight_scale dtype {other}")
-                            }
+                            _ => unreachable!(),
                         });
                     }
                     continue;
@@ -330,14 +373,37 @@ impl PleTable {
                 } else if shape[0] != shard_rows && shard_idx != split_ngram_parts - 1 {
                     candle_core::bail!("PLE shards have inconsistent row counts");
                 }
-                let begin = data_base
-                    + offsets
-                        .and_then(|o| o.first())
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as usize;
+                let Some(offsets) = offsets else {
+                    candle_core::bail!("PLE shard {shard_idx} is missing data_offsets");
+                };
+                let start = offsets
+                    .first()
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| candle_core::Error::wrap("Invalid PLE shard start offset"))?
+                    as usize;
+                let end = offsets
+                    .get(1)
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| candle_core::Error::wrap("Invalid PLE shard end offset"))?
+                    as usize;
+                let begin = data_base + start;
+                let expected_bytes = shape[0] * head_dim * dt.elem_size();
+                if end.saturating_sub(start) != expected_bytes {
+                    candle_core::bail!(
+                        "PLE shard {shard_idx} has {} data bytes, expected {expected_bytes}",
+                        end.saturating_sub(start)
+                    );
+                }
+                let (data, data_offset) = if let Some(mmap) = &mmap {
+                    (PleShardData::Mmap(mmap.clone()), begin)
+                } else {
+                    let bytes = read_file_range(&mut file, begin, expected_bytes)?;
+                    ram_bytes += bytes.len();
+                    (PleShardData::Ram(Arc::new(bytes)), 0)
+                };
                 shards[shard_idx] = Some(PleShard {
-                    mmap: mmap.clone(),
-                    data_offset: begin,
+                    data,
+                    data_offset,
                     rows: shape[0],
                 });
             }
@@ -364,6 +430,7 @@ impl PleTable {
             dtype,
             scale: scale.unwrap_or(1.0),
             fp8_lut: build_fp8_e4m3_lut(),
+            ram_bytes,
         })
     }
 
@@ -383,33 +450,53 @@ impl PleTable {
         }
         let n = self.head_dim;
         let start = shard.data_offset + row * n * self.dtype.elem_size();
+        let bytes = shard.data.as_slice();
         match self.dtype {
             PleTableDtype::F8E4M3 => {
-                let bytes = &shard.mmap[start..start + n];
-                for (d, &b) in dst.iter_mut().zip(bytes.iter()) {
+                let row_bytes = bytes.get(start..start + n).ok_or_else(|| {
+                    candle_core::Error::wrap(format!(
+                        "PLE row {row_id} is outside its backing data"
+                    ))
+                })?;
+                for (d, &b) in dst.iter_mut().zip(row_bytes.iter()) {
                     *d = self.fp8_lut[b as usize] * self.scale;
                 }
             }
             PleTableDtype::BF16 => {
                 for (i, d) in dst.iter_mut().enumerate() {
                     let o = start + i * 2;
-                    *d = half::bf16::from_le_bytes([shard.mmap[o], shard.mmap[o + 1]]).to_f32();
+                    let row_bytes = bytes.get(o..o + 2).ok_or_else(|| {
+                        candle_core::Error::wrap(format!(
+                            "PLE row {row_id} is outside its backing data"
+                        ))
+                    })?;
+                    *d = half::bf16::from_le_bytes([row_bytes[0], row_bytes[1]]).to_f32();
                 }
             }
             PleTableDtype::F16 => {
                 for (i, d) in dst.iter_mut().enumerate() {
                     let o = start + i * 2;
-                    *d = half::f16::from_le_bytes([shard.mmap[o], shard.mmap[o + 1]]).to_f32();
+                    let row_bytes = bytes.get(o..o + 2).ok_or_else(|| {
+                        candle_core::Error::wrap(format!(
+                            "PLE row {row_id} is outside its backing data"
+                        ))
+                    })?;
+                    *d = half::f16::from_le_bytes([row_bytes[0], row_bytes[1]]).to_f32();
                 }
             }
             PleTableDtype::F32 => {
                 for (i, d) in dst.iter_mut().enumerate() {
                     let o = start + i * 4;
+                    let row_bytes = bytes.get(o..o + 4).ok_or_else(|| {
+                        candle_core::Error::wrap(format!(
+                            "PLE row {row_id} is outside its backing data"
+                        ))
+                    })?;
                     *d = f32::from_le_bytes([
-                        shard.mmap[o],
-                        shard.mmap[o + 1],
-                        shard.mmap[o + 2],
-                        shard.mmap[o + 3],
+                        row_bytes[0],
+                        row_bytes[1],
+                        row_bytes[2],
+                        row_bytes[3],
                     ]);
                 }
             }
@@ -420,8 +507,11 @@ impl PleTable {
     /// Gather rows → flat f32 vec of `row_ids.len() * head_dim`.
     fn gather(&self, row_ids: &[i64]) -> Result<Vec<f32>> {
         let mut out = vec![0f32; row_ids.len() * self.head_dim];
-        if row_ids.len() >= 4096 {
-            // Prefill: parallel gather from the page cache.
+        if row_ids.len() >= 8 {
+            // PLE decode batches contain only a small number of independent,
+            // randomly addressed rows. Parallelize once there is enough work
+            // to overlap cold host-page misses (notably for mmap-backed model
+            // tables on network or slower storage).
             let err = std::sync::Mutex::new(None);
             out.par_chunks_mut(self.head_dim)
                 .zip(row_ids.par_iter())
@@ -464,6 +554,8 @@ pub struct Qwen4Ple {
     norm_conv_w: Tensor,
     conv_weight: Tensor, // [C, K] f32
     table: PleTable,
+    /// Stable device input updated on the host before each captured decode.
+    graph_embedding: Tensor,
     multipliers: Vec<i64>,
     head_sizes: Vec<i64>,
     head_offsets: Vec<i64>,
@@ -543,6 +635,11 @@ impl Qwen4Ple {
             )?
             .reshape((hc_hidden, ple.ple_conv_kernel_size))?
             .to_dtype(DType::F32)?;
+        let graph_embedding = Tensor::zeros(
+            (QWEN4_PLE_GRAPH_MAX_BATCH, ple.ple_embed_dim),
+            dtype,
+            &device,
+        )?;
 
         // Hash parameters: prefer the checkpoint's persistent buffers (exact),
         // fall back to the deterministic construction, cross-check when both
@@ -597,12 +694,36 @@ impl Qwen4Ple {
         let weight_files = vb.weight_paths().ok_or_else(|| {
             candle_core::Error::wrap("PLE requires safetensors weight file paths".to_string())
         })?;
+        let ple_storage = std::env::var("XINFER_QWEN4_PLE_STORAGE")
+            .unwrap_or_else(|_| "ram".to_string())
+            .to_ascii_lowercase();
+        let ram_backed = match ple_storage.as_str() {
+            "mmap" => false,
+            "ram" => true,
+            other => candle_core::bail!(
+                "Unsupported XINFER_QWEN4_PLE_STORAGE={other}; expected `mmap` or `ram`"
+            ),
+        };
+        if ram_backed {
+            crate::log_info!(
+                "Loading Qwen4 PLE table into CPU RAM from safetensors; this checkpoint's FP8 table is about 20.5 GB"
+            );
+        }
+        let table_load_start = std::time::Instant::now();
         let table = PleTable::scan(
             &weight_files,
             &format!("{}.ple.ple_embedding.ngram_embedding", vb.module_path()),
             ple.split_ngram_parts,
             head_dim,
+            ram_backed,
         )?;
+        if ram_backed {
+            crate::log_info!(
+                "Qwen4 PLE table resident in CPU RAM: {:.2} GiB loaded in {:.1}s",
+                table.ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                table_load_start.elapsed().as_secs_f64()
+            );
+        }
 
         let eos_token_id = config
             .eos_token_id
@@ -623,6 +744,7 @@ impl Qwen4Ple {
             norm_conv_w,
             conv_weight,
             table,
+            graph_embedding,
             multipliers,
             head_sizes,
             head_offsets,
@@ -637,10 +759,14 @@ impl Qwen4Ple {
             dilation,
             state_len,
             state: Mutex::new(PleState {
-                conv_state: Tensor::zeros((0, state_len, hc_hidden), dtype, &device)?,
-                ctx: Vec::new(),
-                ctx_valid: Vec::new(),
-                capacity: 0,
+                conv_state: Tensor::zeros(
+                    (QWEN4_PLE_GRAPH_MAX_BATCH, state_len, hc_hidden),
+                    dtype,
+                    &device,
+                )?,
+                ctx: vec![vec![eos_token_id; ple.ngram_size - 1]; QWEN4_PLE_GRAPH_MAX_BATCH],
+                ctx_valid: vec![false; QWEN4_PLE_GRAPH_MAX_BATCH],
+                capacity: QWEN4_PLE_GRAPH_MAX_BATCH,
             }),
             device,
             dtype,
@@ -683,6 +809,102 @@ impl Qwen4Ple {
         }
     }
 
+    /// Hash the current token chunk and gather PLE rows on the CPU. This is
+    /// called by eager prefill/decode and by the graph replay setup before the
+    /// captured CUDA work is launched.
+    fn prepare_embedding_rows(
+        &self,
+        ids: &[i64],
+        positions: &[i64],
+        slots: &[usize],
+        req_lens: &[usize],
+    ) -> Result<Vec<f32>> {
+        let num_tokens = ids.len();
+        if positions.len() != num_tokens
+            || req_lens.len() != slots.len()
+            || req_lens.iter().sum::<usize>() != num_tokens
+        {
+            candle_core::bail!(
+                "Qwen4 PLE host input layout mismatch: ids={}, positions={}, requests={}, slots={}",
+                num_tokens,
+                positions.len(),
+                req_lens.len(),
+                slots.len()
+            );
+        }
+
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|e| candle_core::Error::wrap(format!("PLE state lock poisoned: {e}")))?;
+        let max_slot = slots.iter().copied().max().unwrap_or(0);
+        self.ensure_capacity(&mut st, max_slot + 1)?;
+
+        let mut row_ids = Vec::with_capacity(num_tokens * self.ngram_heads);
+        let mut offset = 0usize;
+        for (r, &len) in req_lens.iter().enumerate() {
+            let slot = slots[r];
+            let chunk = &ids[offset..offset + len];
+            let fresh = len > 0 && positions[offset] == 0;
+            let ctx = if fresh || !st.ctx_valid[slot] {
+                vec![self.eos_token_id; self.ngram_size - 1]
+            } else {
+                st.ctx[slot].clone()
+            };
+            self.hash_chunk(chunk, &ctx, &mut row_ids);
+
+            if len > 0 {
+                let mut hist = ctx;
+                hist.extend_from_slice(chunk);
+                let keep = self.ngram_size - 1;
+                st.ctx[slot] = hist[hist.len() - keep..].to_vec();
+                st.ctx_valid[slot] = true;
+                if fresh {
+                    let c = self.hc_count * self.hidden_size;
+                    let zeros = Tensor::zeros((1, self.state_len, c), self.dtype, &self.device)?;
+                    st.conv_state.copy_(&zeros, slot * self.state_len * c)?;
+                }
+            }
+            offset += len;
+        }
+        self.table.gather(&row_ids)
+    }
+
+    /// Prepare the host lookup before replaying the decode graph. The graph
+    /// reads the stable `graph_embedding` device buffer; no CPU tensor reads,
+    /// mmap accesses, or dynamic allocations occur inside graph capture.
+    pub fn prepare_graph_input(
+        &self,
+        input_ids: &[u32],
+        positions: &[i64],
+        slots: &[usize],
+    ) -> Result<()> {
+        if input_ids.is_empty() {
+            return Ok(());
+        }
+        if input_ids.len() > QWEN4_PLE_GRAPH_MAX_BATCH
+            || input_ids.len() != positions.len()
+            || input_ids.len() != slots.len()
+        {
+            candle_core::bail!(
+                "Qwen4 PLE graph batch mismatch: ids={}, positions={}, slots={}, max={}",
+                input_ids.len(),
+                positions.len(),
+                slots.len(),
+                QWEN4_PLE_GRAPH_MAX_BATCH
+            );
+        }
+        let ids = input_ids.iter().map(|&id| id as i64).collect::<Vec<_>>();
+        let req_lens = vec![1; input_ids.len()];
+        let embedding = self.prepare_embedding_rows(&ids, positions, slots, &req_lens)?;
+        let host = Tensor::from_vec(embedding, (input_ids.len(), self.embed_dim), &Device::Cpu)?;
+        let device = host.to_device(&self.device)?.to_dtype(self.dtype)?;
+        self.graph_embedding
+            .narrow(0, 0, input_ids.len())?
+            .copy_(&device, 0)?;
+        Ok(())
+    }
+
     fn ensure_capacity(&self, st: &mut PleState, needed: usize) -> Result<()> {
         if needed <= st.capacity {
             return Ok(());
@@ -701,6 +923,14 @@ impl Qwen4Ple {
         st.ctx_valid.resize(new_cap, false);
         st.capacity = new_cap;
         Ok(())
+    }
+
+    pub fn preallocate_state(&self, capacity: usize) -> Result<()> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|e| candle_core::Error::wrap(format!("PLE state lock poisoned: {e}")))?;
+        self.ensure_capacity(&mut st, capacity)
     }
 
     /// Grouped RMSNorm with (1 + weight) scale, rounding to model dtype at the
@@ -807,6 +1037,87 @@ impl Qwen4Ple {
         Tensor::cat(&outs, 0)
     }
 
+    fn short_conv_decode(&self, conv_input: &Tensor, slots: &Tensor) -> Result<Tensor> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|e| candle_core::Error::wrap(format!("PLE state lock poisoned: {e}")))?;
+        #[cfg(feature = "cuda")]
+        {
+            return attention_rs::qwen4::ple_conv_update_slots(
+                conv_input,
+                &self.conv_weight,
+                &mut st.conv_state,
+                slots,
+                self.dilation,
+            );
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (conv_input, slots, &mut st);
+            candle_core::bail!("Qwen4 PLE decode convolution requires CUDA")
+        }
+    }
+
+    fn forward_from_embedding(
+        &self,
+        xs: &Tensor,
+        emb: &Tensor,
+        prefill_layout: Option<(&[usize], &[usize])>,
+        seq_slots: &Tensor,
+    ) -> Result<Tensor> {
+        let key = self.key_proj.forward(emb)?;
+        let value = self.value_proj.forward(emb)?;
+        let (gated, conv_input) = self.gate(&key, &value, xs)?;
+        let conv_out = match prefill_layout {
+            Some((req_lens, host_slots)) => self.short_conv(&conv_input, req_lens, host_slots)?,
+            None => {
+                // Eager and CUDA-graph decode share the same slot-indexed CUDA
+                // kernel so their PLE state updates follow identical semantics.
+                self.short_conv_decode(&conv_input, seq_slots)?
+            }
+        };
+        gated + conv_out
+    }
+
+    pub fn reset_state(&self) -> Result<()> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|e| candle_core::Error::wrap(format!("PLE state lock poisoned: {e}")))?;
+        st.conv_state.zero_()?;
+        for ctx in &mut st.ctx {
+            ctx.fill(self.eos_token_id);
+        }
+        st.ctx_valid.fill(false);
+        Ok(())
+    }
+
+    /// Clear persistent state when the runner releases a sequence's Mamba slot.
+    pub fn release_slot(&self, slot: usize) -> Result<()> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|e| candle_core::Error::wrap(format!("PLE state lock poisoned: {e}")))?;
+        if slot >= st.capacity {
+            candle_core::bail!(
+                "Qwen4 PLE slot {slot} exceeds state capacity {}",
+                st.capacity
+            );
+        }
+        let channels = st.conv_state.dim(2)?;
+        let zero_state = Tensor::zeros(
+            (1, self.state_len, channels),
+            st.conv_state.dtype(),
+            st.conv_state.device(),
+        )?;
+        st.conv_state
+            .copy_(&zero_state, slot * self.state_len * channels)?;
+        st.ctx[slot].fill(self.eos_token_id);
+        st.ctx_valid[slot] = false;
+        Ok(())
+    }
+
     /// Returns the PLE delta to add to the hyper-connection stream `xs`.
     pub fn forward(
         &self,
@@ -878,54 +1189,37 @@ impl Qwen4Ple {
             );
         }
 
-        // Hash + gather on CPU (table is host-resident).
-        let emb = {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|e| candle_core::Error::wrap(format!("PLE state lock poisoned: {e}")))?;
-            let max_slot = slots.iter().copied().max().unwrap_or(0);
-            self.ensure_capacity(&mut st, max_slot + 1)?;
-
-            let mut row_ids = Vec::with_capacity(num_tokens * self.ngram_heads);
-            let mut offset = 0usize;
-            for (r, &len) in req_lens.iter().enumerate() {
-                let slot = slots[r];
-                let chunk = &ids[offset..offset + len];
-                let fresh = pos[offset] == 0;
-                let ctx = if fresh || !st.ctx_valid[slot] {
-                    vec![self.eos_token_id; self.ngram_size - 1]
-                } else {
-                    st.ctx[slot].clone()
-                };
-                self.hash_chunk(chunk, &ctx, &mut row_ids);
-                // Update the per-slot trailing context.
-                let mut hist = ctx;
-                hist.extend_from_slice(chunk);
-                let keep = self.ngram_size - 1;
-                st.ctx[slot] = hist[hist.len() - keep..].to_vec();
-                st.ctx_valid[slot] = true;
-                // A fresh sequence also resets the conv state.
-                if fresh {
-                    let c = self.hc_count * self.hidden_size;
-                    let zeros = Tensor::zeros((1, self.state_len, c), self.dtype, &self.device)?;
-                    // See the `copy_` note in `short_conv`: full-tensor dst +
-                    // explicit element offset (narrowed dsts are unsupported).
-                    st.conv_state.copy_(&zeros, slot * self.state_len * c)?;
-                }
-                offset += len;
-            }
-            self.table.gather(&row_ids)?
-        };
+        let emb = self.prepare_embedding_rows(&ids, &pos, &slots, &req_lens)?;
 
         let emb = Tensor::from_vec(emb, (num_tokens, self.embed_dim), &Device::Cpu)?
             .to_device(&self.device)?
             .to_dtype(self.dtype)?;
-        let key = self.key_proj.forward(&emb)?; // [T, hc*hidden]
-        let value = self.value_proj.forward(&emb)?; // [T, hidden]
+        self.forward_from_embedding(
+            xs,
+            &emb,
+            input_metadata
+                .is_prefill
+                .then_some((req_lens.as_slice(), slots.as_slice())),
+            seq_slots,
+        )
+    }
 
-        let (gated, conv_input) = self.gate(&key, &value, xs)?;
-        let conv_out = self.short_conv(&conv_input, &req_lens, &slots)?;
-        gated + conv_out
+    /// Decode path for a host-prepared PLE embedding. CUDA graph setup fills
+    /// this stable device buffer before replay; both graph and eager decode
+    /// use the same slot-indexed CUDA convolution in `forward_from_embedding`.
+    pub fn forward_prepared(&self, xs: &Tensor, seq_slots: &Tensor) -> Result<Tensor> {
+        let num_tokens = xs.dim(0)?;
+        if num_tokens == 0 {
+            return Tensor::zeros_like(xs);
+        }
+        if num_tokens > QWEN4_PLE_GRAPH_MAX_BATCH {
+            candle_core::bail!(
+                "Qwen4 PLE graph input batch {} exceeds {}",
+                num_tokens,
+                QWEN4_PLE_GRAPH_MAX_BATCH
+            );
+        }
+        let emb = self.graph_embedding.narrow(0, 0, num_tokens)?;
+        self.forward_from_embedding(xs, &emb, None, seq_slots)
     }
 }

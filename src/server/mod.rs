@@ -704,7 +704,7 @@ impl IntoResponse for ChatResponder {
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 pub struct Args {
-    /// Maximum number of concurrent sequences to allow, default 1 for interactive chat
+    /// Maximum active sequences to schedule together. Defaults to 1; raise this for batched server requests.
     #[arg(long, default_value_t = 1)]
     pub max_num_seqs: usize,
 

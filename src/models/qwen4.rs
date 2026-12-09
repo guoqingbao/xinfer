@@ -1,5 +1,5 @@
 // src/models/qwen4.rs
-// Qwen4-Exp MoE variant with hyper-connections, QSA attention, and GatedDeltaNet layers
+// Qwen4 text decoder with hyper-connections, QSA attention, and GatedDeltaNet layers
 use crate::models::layers::deltanet::GatedDeltaNet;
 use crate::models::layers::distributed::{Comm, VocabParallelLinear};
 use crate::models::layers::linear::LinearX as Linear;
@@ -32,6 +32,7 @@ use std::sync::Arc;
 // =============================================================================
 
 enum MoeOrMlp {
+    Dense(MLP),
     FusedMoe(FusedMoe),
     FusedMoeGGUF(FusedMoeGGUF),
     FusedMoeISQ(FusedMoeISQ),
@@ -44,6 +45,7 @@ enum MoeOrMlp {
 impl MoeOrMlp {
     fn forward(&self, xs: &Tensor, is_prefill: bool) -> Result<Tensor> {
         match self {
+            Self::Dense(m) => m.forward(xs),
             Self::FusedMoe(m) => m.forward(xs, is_prefill),
             Self::FusedMoeGGUF(m) => m.forward(xs, is_prefill),
             Self::FusedMoeISQ(m) => m.forward(xs, is_prefill),
@@ -83,7 +85,6 @@ impl Qwen4DecoderLayer {
     pub fn new(
         vb: VarBuilderX,
         comm: Rc<Comm>,
-        rotary_emb: Arc<ScalingRotaryEmbedding>,
         config: &Config,
         qwen4: &crate::utils::Qwen4Config,
         layer_type: &str,
@@ -119,9 +120,6 @@ impl Qwen4DecoderLayer {
             "mlp_hyper_connection",
         )?;
 
-        let cos_table = rotary_emb.0.cos.clone();
-        let sin_table = rotary_emb.0.sin.clone();
-
         let attn = if layer_type == "qwen_sparse_attention" {
             Qwen4AttnType::QSAAttention(Qwen4QSAAttention::new(
                 if is_qvar_builder {
@@ -133,8 +131,6 @@ impl Qwen4DecoderLayer {
                 config,
                 qwen4,
                 dtype,
-                cos_table,
-                sin_table,
             )?)
         } else {
             Qwen4AttnType::LinearAttention(GatedDeltaNet::new(
@@ -153,8 +149,21 @@ impl Qwen4DecoderLayer {
         let moe_cfg = config
             .moe_cfg
             .as_ref()
-            .expect("MoE config is not available!");
-        let mlp = if is_qvar_builder {
+            .filter(|moe_cfg| moe_cfg.num_experts.unwrap_or(0) > 0);
+        let mlp = if moe_cfg.is_none() {
+            MoeOrMlp::Dense(MLP::new(
+                vb.pp("mlp").clone(),
+                comm.clone(),
+                config.hidden_size,
+                config.intermediate_size,
+                &config.hidden_act,
+                &config.quantization_config,
+                &config.quant,
+                false,
+                dtype,
+                "",
+            )?)
+        } else if is_qvar_builder {
             MoeOrMlp::FusedMoeGGUF(FusedMoeGGUF::new(config, vb.clone(), comm.clone(), dtype)?)
         } else if let Some(quant_config) = &config.quantization_config {
             if quant_config.quant_method == "fp8" {
@@ -207,7 +216,7 @@ impl Qwen4DecoderLayer {
         };
 
         let (shared_gate, shared_expert) = if let Some(intermediate_size) =
-            moe_cfg.shared_expert_intermediate_size
+            moe_cfg.and_then(|moe_cfg| moe_cfg.shared_expert_intermediate_size)
         {
             if intermediate_size > 0 {
                 let ws = match &vb.0 {
@@ -304,12 +313,23 @@ impl Qwen4DecoderLayer {
         mamba_cache: &mut MambaCache,
         seq_slots: &Tensor,
         rotary_emb: &Arc<dyn ApplyRotaryEmbedding>,
+        use_prepared_ple: bool,
     ) -> Result<Tensor> {
+        let use_prepared_ple = use_prepared_ple
+            || input_metadata
+                .flashinfer_metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.use_cuda_graph);
         // PLE adds its n-gram delta directly to the multi-stream HC state
         // before the attention hyper-connection read (reference ordering).
         let ple_xs;
         let xs = if let Some(ple) = &self.ple {
-            ple_xs = (xs + ple.forward(xs, input_ids, positions, input_metadata, seq_slots)?)?;
+            let ple_delta = if use_prepared_ple {
+                ple.forward_prepared(xs, seq_slots)?
+            } else {
+                ple.forward(xs, input_ids, positions, input_metadata, seq_slots)?
+            };
+            ple_xs = (xs + ple_delta)?;
             &ple_xs
         } else {
             xs
@@ -323,6 +343,7 @@ impl Qwen4DecoderLayer {
                 positions,
                 cache,
                 input_metadata,
+                seq_slots,
             )?,
             Qwen4AttnType::LinearAttention(gdn) => {
                 gdn.forward(&attn_input, mamba_cache, input_metadata, seq_slots)?
@@ -358,10 +379,36 @@ impl Qwen4DecoderLayer {
     pub fn is_qsa_attention(&self) -> bool {
         matches!(&self.attn, Qwen4AttnType::QSAAttention(_))
     }
+
+    fn prepare_ple_graph_input(
+        &self,
+        input_ids: &[u32],
+        positions: &[i64],
+        slots: &[usize],
+    ) -> Result<()> {
+        if let Some(ple) = &self.ple {
+            ple.prepare_graph_input(input_ids, positions, slots)?;
+        }
+        Ok(())
+    }
+
+    fn reset_ple_state(&self) -> Result<()> {
+        if let Some(ple) = &self.ple {
+            ple.reset_state()?;
+        }
+        Ok(())
+    }
+
+    fn release_ple_slot(&self, slot: usize) -> Result<()> {
+        if let Some(ple) = &self.ple {
+            ple.release_slot(slot)?;
+        }
+        Ok(())
+    }
 }
 
 // =============================================================================
-// Qwen4 MoE Causal LM
+// Qwen4 Causal LM
 // =============================================================================
 
 pub struct Qwen4ForCausalLM {
@@ -412,17 +459,17 @@ impl Qwen4ForCausalLM {
         if let Some(slot_mapping) = &input_metadata.mamba_slot_mapping {
             if slot_mapping.dtype() != DType::I64 {
                 candle_core::bail!(
-                    "Qwen4 MoE expects mamba_slot_mapping dtype I64, got {:?}",
+                    "Qwen4 expects mamba_slot_mapping dtype I64, got {:?}",
                     slot_mapping.dtype()
                 )
             }
             let slot_count = slot_mapping.dim(0)?;
             if slot_count == 0 {
-                candle_core::bail!("Qwen4 MoE received empty mamba_slot_mapping")
+                candle_core::bail!("Qwen4 received empty mamba_slot_mapping")
             }
             if !input_metadata.is_prefill && slot_count != token_count {
                 candle_core::bail!(
-                    "Qwen4 MoE decode mamba_slot_mapping length mismatch: slots={} tokens={}",
+                    "Qwen4 decode mamba_slot_mapping length mismatch: slots={} tokens={}",
                     slot_count,
                     token_count
                 )
@@ -433,9 +480,9 @@ impl Qwen4ForCausalLM {
         let sequence_ids = input_metadata
             .sequence_ids
             .as_ref()
-            .ok_or_else(|| candle_core::Error::Msg("Qwen4 MoE requires sequence_ids".into()))?;
+            .ok_or_else(|| candle_core::Error::Msg("Qwen4 requires sequence_ids".into()))?;
         if sequence_ids.is_empty() {
-            candle_core::bail!("Qwen4 MoE received empty sequence_ids");
+            candle_core::bail!("Qwen4 received empty sequence_ids");
         }
 
         let slots = if input_metadata.is_prefill {
@@ -444,11 +491,11 @@ impl Qwen4ForCausalLM {
             self.get_mamba_slots_for_sequences(sequence_ids)?
         };
         if slots.is_empty() {
-            candle_core::bail!("Qwen4 MoE resolved empty mamba slots from sequence_ids");
+            candle_core::bail!("Qwen4 resolved empty mamba slots from sequence_ids");
         }
         if !input_metadata.is_prefill && slots.len() != token_count {
             candle_core::bail!(
-                "Qwen4 MoE decode mamba slot count mismatch: slots={} tokens={}",
+                "Qwen4 decode mamba slot count mismatch: slots={} tokens={}",
                 slots.len(),
                 token_count
             );
@@ -493,8 +540,8 @@ impl Qwen4ForCausalLM {
         let has_prefix = prefix.is_some();
         let mut prefix = prefix.unwrap_or("model.".to_string());
         let is_qvar_builder = vb.is_qvar_builder();
-        // Multimodal checkpoints (Qwen4ExpForConditionalGeneration) nest text
-        // weights under `model.language_model.` — auto-detect that layout.
+        // Multimodal Qwen4 checkpoints nest text weights under
+        // `model.language_model.` — auto-detect that layout.
         if !is_qvar_builder
             && prefix == "model."
             && !vb.has_key("model.embed_tokens.weight")
@@ -590,7 +637,6 @@ impl Qwen4ForCausalLM {
                 )
                 .as_str()),
                 comm.clone(),
-                rotary_emb.clone(),
                 &model_config,
                 &qwen4,
                 layer_type,
@@ -812,6 +858,7 @@ impl Qwen4ForCausalLM {
             true,
             None,
             &mut none_layers,
+            false,
         )?;
         let logits = if self.is_qvar_builder {
             self.lm_head.forward(&hidden)?
@@ -845,6 +892,7 @@ impl Qwen4ForCausalLM {
         return_hidden: bool,
         collect_layer_ids: Option<&[usize]>,
         collected_layers: &mut Option<Vec<Tensor>>,
+        use_prepared_ple: bool,
     ) -> Result<Tensor> {
         let seqlens = input_metadata.seqlens.clone().unwrap_or_default();
         let attention_mask = get_attention_causal_mask(
@@ -895,6 +943,7 @@ impl Qwen4ForCausalLM {
                 &mut mamba_cache,
                 &seq_slots,
                 &shared_rotary,
+                use_prepared_ple,
             )?;
 
             if let (Some(layer_ids), Some(layers)) = (collect_layer_ids, collected_layers.as_mut())
@@ -1004,6 +1053,41 @@ impl Qwen4ForCausalLM {
             false,
             None,
             &mut none_layers,
+            false,
+        )
+    }
+
+    /// CUDA graph decode entry point. PLE's host lookup has been prepared into
+    /// stable device buffers before the graph is replayed.
+    pub fn forward_graph(
+        &self,
+        input_ids: &Tensor,
+        positions: &Tensor,
+        kv_caches: Option<&Vec<(Tensor, Tensor)>>,
+        input_metadata: &InputMetadata,
+        embeded_inputs: bool,
+    ) -> Result<Tensor> {
+        if input_metadata.is_prefill {
+            candle_core::bail!("Qwen4 graph entry point is only valid for decode");
+        }
+        if input_metadata.is_mtp_verify && self.layers.iter().any(|layer| layer.ple.is_some()) {
+            candle_core::bail!(
+                "Qwen4 PLE does not support MTP/DFlash verify steps yet; disable speculative decoding"
+            );
+        }
+        let mut none_layers = None;
+        self.forward_inner(
+            input_ids,
+            positions,
+            kv_caches,
+            input_metadata,
+            embeded_inputs,
+            &None,
+            &None,
+            false,
+            None,
+            &mut none_layers,
+            true,
         )
     }
 
@@ -1027,6 +1111,7 @@ impl Qwen4ForCausalLM {
             true,
             None,
             &mut none_layers,
+            false,
         )
     }
 
@@ -1051,6 +1136,7 @@ impl Qwen4ForCausalLM {
             false,
             Some(target_layer_ids),
             &mut collected_layers,
+            false,
         )?;
         Ok((logits, collected_layers.unwrap_or_default()))
     }
@@ -1077,6 +1163,7 @@ impl Qwen4ForCausalLM {
             false,
             None,
             &mut none_layers,
+            false,
         )
     }
 
@@ -1095,6 +1182,21 @@ impl Qwen4ForCausalLM {
     }
 
     pub fn release_sequence_state(&self, sequence_id: usize) {
+        let slot = self
+            .mamba_cache
+            .read()
+            .get_slots_for_sequences(&[sequence_id])
+            .ok()
+            .and_then(|slots| slots.first().copied());
+        if let Some(slot) = slot {
+            for layer in &self.layers {
+                if let Err(error) = layer.release_ple_slot(slot) {
+                    crate::log_error!(
+                        "Failed to release Qwen4 PLE state for sequence {sequence_id}, slot {slot}: {error}"
+                    );
+                }
+            }
+        }
         self.mamba_cache.write().free_slot(sequence_id);
     }
 
@@ -1110,12 +1212,44 @@ impl Qwen4ForCausalLM {
             .get_slots_for_sequences(sequence_ids)
     }
 
+    pub fn prepare_graph_ple_inputs(
+        &self,
+        input_ids: &[u32],
+        positions: &[i64],
+        sequence_ids: &[usize],
+    ) -> Result<()> {
+        if !self.layers.iter().any(|layer| layer.ple.is_some()) {
+            return Ok(());
+        }
+        if input_ids.len() != positions.len() || input_ids.len() != sequence_ids.len() {
+            candle_core::bail!("Qwen4 graph PLE input lengths do not match");
+        }
+        let slots = self.get_mamba_slots_for_sequences(sequence_ids)?;
+        for layer in &self.layers {
+            layer.prepare_ple_graph_input(input_ids, positions, &slots)?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_ple_state(&self) -> Result<()> {
+        for layer in &self.layers {
+            layer.reset_ple_state()?;
+        }
+        Ok(())
+    }
+
     pub fn lock_mamba_cache_for_graph(&self) -> RwLockWriteGuard<'_, MambaCache> {
         self.mamba_cache.write()
     }
 
     pub fn preallocate_mamba_cache(&self, max_num_seqs: usize) -> Result<()> {
-        self.mamba_cache.write().reserve_capacity(max_num_seqs)
+        self.mamba_cache.write().reserve_capacity(max_num_seqs)?;
+        for layer in &self.layers {
+            if let Some(ple) = &layer.ple {
+                ple.preallocate_state(max_num_seqs)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn set_mamba_prefix_cache_capacity(&self, capacity: usize) {

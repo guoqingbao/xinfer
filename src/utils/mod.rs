@@ -1140,7 +1140,13 @@ struct Qwen4RawConfig {
 pub fn is_qwen4_arch_name(arch: &str) -> bool {
     matches!(
         arch,
-        "Qwen4ExpForConditionalGeneration" | "Qwen4ExpForCausalLM" | "qwen4_exp"
+        "Qwen4ExpForConditionalGeneration"
+            | "Qwen4ExpForCausalLM"
+            | "Qwen4ForCausalLM"
+            | "Qwen4ForConditionalGeneration"
+            | "Qwen4MoeForCausalLM"
+            | "Qwen4MoeForConditionalGeneration"
+            | "qwen4_exp"
     )
 }
 
@@ -1181,9 +1187,8 @@ pub fn resolve_qwen4_config(config: &Config) -> Result<Qwen4Config> {
     })
 }
 
-/// Whether the Qwen4 model has PLE (N-gram Embedding) layers. PLE gathers
-/// embedding rows from host-memory/disk-mapped tables inside the forward
-/// pass, which cannot be captured into CUDA graphs.
+/// Whether the Qwen4 model has PLE (N-gram Embedding) layers. The decode graph
+/// path stages PLE row gathers before replay and consumes a stable device buffer.
 pub fn qwen4_has_ple(config: &Config) -> bool {
     let is_qwen4 = config
         .architectures
@@ -1251,6 +1256,10 @@ pub fn is_qwen3_hybrid_arch_name(arch: &str) -> bool {
             | "Qwen3NextForConditionalGeneration"
             | "Qwen4ExpForConditionalGeneration"
             | "Qwen4ExpForCausalLM"
+            | "Qwen4ForCausalLM"
+            | "Qwen4ForConditionalGeneration"
+            | "Qwen4MoeForCausalLM"
+            | "Qwen4MoeForConditionalGeneration"
     )
 }
 
@@ -1268,6 +1277,12 @@ fn is_qwen_chat_template_arch_name(arch: &str) -> bool {
             | "Qwen3_5MoeForConditionalGeneration"
             | "Qwen3NextForCausalLM"
             | "Qwen3NextForConditionalGeneration"
+            | "Qwen4ForCausalLM"
+            | "Qwen4ForConditionalGeneration"
+            | "Qwen4MoeForCausalLM"
+            | "Qwen4MoeForConditionalGeneration"
+            | "Qwen4ExpForCausalLM"
+            | "Qwen4ExpForConditionalGeneration"
     )
 }
 
@@ -1539,6 +1554,8 @@ fn apply_qwen35_next_moe_norm_topk_default(config: &mut Config) {
             | "Qwen3NextForConditionalGeneration"
             | "Qwen4ExpForCausalLM"
             | "Qwen4ExpForConditionalGeneration"
+            | "Qwen4MoeForCausalLM"
+            | "Qwen4MoeForConditionalGeneration"
     ) {
         return;
     }
@@ -1665,7 +1682,8 @@ pub fn init_config_tokenizer(
                     }
                     "Qwen3VLMoeForConditionalGeneration"
                     | "Qwen3_5MoeForConditionalGeneration"
-                    | "Qwen4ExpForConditionalGeneration" => {
+                    | "Qwen4ExpForConditionalGeneration"
+                    | "Qwen4MoeForConditionalGeneration" => {
                         let mut config: Config = serde_json::from_value(config_value.clone())
                             .map_err(candle_core::Error::wrap)?;
                         let moe_cfg: MoEConfig = serde_json::from_value(config_value)
@@ -1808,6 +1826,8 @@ pub fn init_config_tokenizer(
                     | "Qwen3NextForConditionalGeneration"
                     | "Qwen4ExpForCausalLM"
                     | "Qwen4ExpForConditionalGeneration"
+                    | "Qwen4MoeForCausalLM"
+                    | "Qwen4MoeForConditionalGeneration"
                     | "MiniMaxM2ForCausalLM"
             )
         {
@@ -1859,6 +1879,18 @@ pub fn init_config_tokenizer(
             }
         };
         let tokenizer_file = model_pathes.get_tokenizer_filename();
+        let tokenizer_file = if tokenizer_file.is_file() {
+            tokenizer_file
+        } else if let Some(model_dir) = Path::new(&config_path).parent() {
+            let compat_tokenizer = model_dir.join("tokenizer-compat/tokenizer.json");
+            if compat_tokenizer.is_file() {
+                compat_tokenizer
+            } else {
+                tokenizer_file
+            }
+        } else {
+            tokenizer_file
+        };
 
         let mut tokenizer =
             Tokenizer::from_file(&tokenizer_file).map_err(candle_core::Error::wrap)?;
@@ -2337,6 +2369,12 @@ pub fn get_arch_rope(
         ("Qwen3_5MoeForConditionalGeneration", false),
         ("Qwen3NextForCausalLM", false),
         ("Qwen3NextForConditionalGeneration", false),
+        ("Qwen4ForCausalLM", false),
+        ("Qwen4ForConditionalGeneration", false),
+        ("Qwen4MoeForCausalLM", false),
+        ("Qwen4MoeForConditionalGeneration", false),
+        ("Qwen4ExpForCausalLM", false),
+        ("Qwen4ExpForConditionalGeneration", false),
         ("qwen35", false),
         ("qwen35moe", false),
         ("qwen3vl", false),
@@ -2375,7 +2413,13 @@ pub fn get_arch_rope(
             ModelType::Qwen3_5MoE,
             "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n".to_string(),
         ),
-        "Qwen4ExpForConditionalGeneration" | "Qwen4ExpForCausalLM" | "qwen4_exp" => (
+        "Qwen4ExpForConditionalGeneration"
+        | "Qwen4ExpForCausalLM"
+        | "Qwen4ForCausalLM"
+        | "Qwen4ForConditionalGeneration"
+        | "Qwen4MoeForCausalLM"
+        | "Qwen4MoeForConditionalGeneration"
+        | "qwen4_exp" => (
             ModelType::Qwen4,
             "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n".to_string(),
         ),

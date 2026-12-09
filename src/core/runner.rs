@@ -1062,6 +1062,23 @@ impl ModelRunner {
                             .replay(&input_ids, &positions, &input_metadata)?
                     }
                     Model::Qwen4(model) => {
+                        let (tokens, host_positions, sequence_ids) = match &seqs {
+                            Seqs::SeqRefs(seqs) => (
+                                seqs.iter().map(|seq| seq.last_token).collect::<Vec<_>>(),
+                                seqs.iter()
+                                    .map(|seq| seq.len().saturating_sub(1) as i64)
+                                    .collect::<Vec<_>>(),
+                                seqs.iter().map(|seq| seq.id).collect::<Vec<_>>(),
+                            ),
+                            Seqs::DecodeVec(seqs) => (
+                                seqs.iter().map(|seq| seq.last_token).collect::<Vec<_>>(),
+                                seqs.iter()
+                                    .map(|seq| seq.len.saturating_sub(1) as i64)
+                                    .collect::<Vec<_>>(),
+                                seqs.iter().map(|seq| seq.id).collect::<Vec<_>>(),
+                            ),
+                        };
+                        model.prepare_graph_ple_inputs(&tokens, &host_positions, &sequence_ids)?;
                         let _guard = model.lock_mamba_cache_for_graph();
                         self.decode_capturer
                             .replay(&input_ids, &positions, &input_metadata)?
@@ -2042,7 +2059,10 @@ impl ModelRunner {
         match &self.model {
             Model::Qwen3_5(model) => model.reset_mamba_cache()?,
             Model::Qwen3_5MoE(model) => model.reset_mamba_cache()?,
-            Model::Qwen4(model) => model.reset_mamba_cache()?,
+            Model::Qwen4(model) => {
+                model.reset_mamba_cache()?;
+                model.reset_ple_state()?;
+            }
             Model::Qwen3VL(model) => model.reset_mamba_cache()?,
             _ => {}
         }

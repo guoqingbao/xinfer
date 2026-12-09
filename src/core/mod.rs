@@ -176,6 +176,31 @@ macro_rules! graph_extra_arg {
 
 #[cfg(all(feature = "cuda", feature = "graph"))]
 #[macro_export]
+macro_rules! graph_model_forward {
+    (Qwen4, $model:ident, $input_ids:ident, $positions:ident, $kv_caches:ident,
+        $input_metadata:ident, $embeded_inputs:expr) => {
+        $model.forward_graph(
+            $input_ids,
+            $positions,
+            $kv_caches,
+            $input_metadata,
+            $embeded_inputs,
+        )
+    };
+    ($variant:ident, $model:ident, $input_ids:ident, $positions:ident, $kv_caches:ident,
+        $input_metadata:ident, $embeded_inputs:expr) => {
+        $model.forward(
+            $input_ids,
+            $positions,
+            $kv_caches,
+            $input_metadata,
+            $embeded_inputs,
+        )
+    };
+}
+
+#[cfg(all(feature = "cuda", feature = "graph"))]
+#[macro_export]
 macro_rules! graph_wrapper {
     ($model:expr, $device:expr,
         { $( $variant:ident => $arg:tt ),+ $(,)? }
@@ -188,12 +213,14 @@ macro_rules! graph_wrapper {
                                     kv_caches: Option<&Vec<(Tensor, Tensor)>>,
                                     input_metadata: &InputMetadata,
                                     embeded_inputs: bool| {
-                    model_arc.forward(
+                    crate::graph_model_forward!(
+                        $variant,
+                        model_arc,
                         input_ids,
                         positions,
                         kv_caches,
                         input_metadata,
-                        crate::graph_extra_arg!($arg, embeded_inputs),
+                        crate::graph_extra_arg!($arg, embeded_inputs)
                     )
                 };
                 let boxed_closure: Box<ModelFn> = Box::new(closure);
