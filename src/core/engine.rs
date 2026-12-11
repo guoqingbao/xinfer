@@ -46,7 +46,7 @@ use std::io::{BufRead, BufReader};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -2375,6 +2375,19 @@ impl LLMEngine {
                     let use_dflash = dflash_enabled && !is_prefill && owned_seqs.len() == 1;
                     let use_mtp =
                         !use_dflash && mtp_enabled && !is_prefill && owned_seqs.len() == 1;
+                    let prefill_trace = is_prefill.then(|| {
+                        (
+                            owned_seqs.iter().map(|seq| seq.id).collect::<Vec<_>>(),
+                            Instant::now(),
+                        )
+                    });
+                    if let Some((seq_ids, _)) = &prefill_trace {
+                        crate::log_info!(
+                            "Dispatching prefill for {} sequence(s) {:?}",
+                            owned_seqs.len(),
+                            seq_ids
+                        );
+                    }
 
                     let forward_result: Result<Vec<Vec<u32>>> = if use_mtp {
                         Self::run_forward_mtp(&runners, &owned_seqs)
@@ -2384,6 +2397,14 @@ impl LLMEngine {
                         Self::run_forward(&runners, &owned_seqs, is_prefill)
                             .map(|ids| ids.into_iter().map(|t| vec![t]).collect())
                     };
+                    if let Some((seq_ids, started)) = &prefill_trace {
+                        crate::log_info!(
+                            "Prefill runner returned for {:?} after {:.3}s (ok={})",
+                            seq_ids,
+                            started.elapsed().as_secs_f32(),
+                            forward_result.is_ok()
+                        );
+                    }
 
                     match forward_result {
                         Ok(multi_output_ids) => {
