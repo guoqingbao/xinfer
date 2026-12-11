@@ -12,7 +12,7 @@ use parking_lot::RwLock;
 use regex::Regex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
 pub struct Scheduler {
     waiting: VecDeque<Sequence>,
@@ -39,6 +39,7 @@ pub struct Scheduler {
     cfg: EngineConfig,
     pd_config: Option<PdConfig>,
     is_last_prefill: bool,
+    last_no_runnable_log: Option<Instant>,
     /// Sequence IDs whose hybrid GDN/Mamba active slots must be released on the
     /// runner after scheduler-side abort (swap-in failure, etc.).
     pending_runner_releases: Vec<usize>,
@@ -173,6 +174,7 @@ impl Scheduler {
             cfg: econfig.clone(),
             pd_config: econfig.pd_config.clone(),
             is_last_prefill: false,
+            last_no_runnable_log: None,
             pending_runner_releases: Vec::new(),
         }
     }
@@ -273,8 +275,20 @@ impl Scheduler {
         let pre_existing_running = self.running.len();
         let max_seqs_limit = self.active_sequence_limit();
         let token_budget = self.cfg.max_num_batched_tokens;
+        let skip_kv_blocked_prefills = !self.is_pd_mode();
+        let mut waiting_candidates = self.waiting.len();
+        let mut blocked_prefill_reason = None;
 
-        while let Some(mut seq) = self.waiting.pop_front() {
+        // In local mode, bypass a fresh request that cannot allocate KV this pass so
+        // a later chunked prefill can use the blocks it already owns. Preserve the
+        // existing FIFO transfer behavior in PD mode.
+        while !self.waiting.is_empty() && (!skip_kv_blocked_prefills || waiting_candidates > 0) {
+            if skip_kv_blocked_prefills {
+                waiting_candidates -= 1;
+            }
+            let Some(mut seq) = self.waiting.pop_front() else {
+                break;
+            };
             // Try to transfer prefill requests to PD server when applicable
             if self.is_pd_mode() && !self.is_pd_server() && self.try_transfer(&mut seq) {
                 break;
@@ -285,12 +299,31 @@ impl Scheduler {
             if self.running.len() >= max_seqs_limit
                 || scheduled_ids.len() >= max_seqs_limit
                 || num_tokens + effective_tokens > token_budget
-                || (seq.block_table.is_empty() && !self.block_manager.can_allocate(&seq))
-                // interleaved scheduling: alternate prefill/decode for fairness
-                // only block when there are pre-existing decode sequences
-                || (self.is_last_prefill && pre_existing_running > 0)
             {
-                // Put it back and break out if cannot schedule more
+                blocked_prefill_reason = Some("sequence/token budget limit");
+                self.waiting.push_front(seq);
+                break;
+            }
+
+            if seq.block_table.is_empty() {
+                let free_blocks = self.block_manager.get_num_free_blocks();
+                let required_blocks = self.block_manager.required_blocks(&seq);
+                if free_blocks < required_blocks {
+                    blocked_prefill_reason.get_or_insert("insufficient GPU KV blocks");
+                    if skip_kv_blocked_prefills {
+                        self.waiting.push_back(seq);
+                        continue;
+                    } else {
+                        self.waiting.push_front(seq);
+                        break;
+                    }
+                }
+            }
+
+            // Interleaved scheduling: alternate prefill/decode for fairness, but
+            // only block when there are pre-existing decode sequences.
+            if self.is_last_prefill && pre_existing_running > 0 {
+                blocked_prefill_reason = Some("decode fairness");
                 self.waiting.push_front(seq);
                 break;
             }
@@ -298,6 +331,7 @@ impl Scheduler {
             if seq.block_table.is_empty() {
                 self.block_manager.allocate(&mut seq)?;
             }
+
             seq.status = SequenceStatus::Running;
             num_tokens += effective_tokens;
             self.running.push(seq);
@@ -306,6 +340,7 @@ impl Scheduler {
 
         if !scheduled_ids.is_empty() {
             self.is_last_prefill = true;
+            self.last_no_runnable_log = None;
             return Ok((scheduled_ids, true));
         }
 
@@ -403,8 +438,66 @@ impl Scheduler {
             self.running.retain(|s| !pd_finished_ids.contains(&s.id));
         }
 
+        if decode_ids.is_empty() && (!self.waiting.is_empty() || !self.running.is_empty()) {
+            self.log_no_runnable_sequences(blocked_prefill_reason);
+        } else if !scheduled_ids.is_empty() || !decode_ids.is_empty() {
+            self.last_no_runnable_log = None;
+        }
+
         self.is_last_prefill = false;
         Ok((decode_ids, false))
+    }
+
+    fn log_no_runnable_sequences(&mut self, blocked_prefill_reason: Option<&str>) {
+        let now = Instant::now();
+        if self
+            .last_no_runnable_log
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.last_no_runnable_log = Some(now);
+
+        let waiting: Vec<String> = self
+            .waiting
+            .iter()
+            .take(4)
+            .map(|seq| {
+                format!(
+                    "{}:{}/{}t/{}b",
+                    seq.id,
+                    seq.num_cached_tokens,
+                    seq.len(),
+                    seq.block_table.len()
+                )
+            })
+            .collect();
+        let running: Vec<String> = self
+            .running
+            .iter()
+            .take(4)
+            .map(|seq| {
+                format!(
+                    "{}:+{}t/append={}",
+                    seq.id,
+                    seq.output_len(),
+                    self.block_manager.can_append(seq)
+                )
+            })
+            .collect();
+        crate::log_warn!(
+            "[Scheduler] No runnable work: reason={}; waiting={}/{} [{}]; running={}/{} [{}]; GPU KV free={}/{} blocks; prefix-cache={}",
+            blocked_prefill_reason.unwrap_or("none"),
+            waiting.len(),
+            self.waiting.len(),
+            waiting.join(", "),
+            running.len(),
+            self.running.len(),
+            running.join(", "),
+            self.block_manager.get_num_free_blocks(),
+            self.block_manager.get_num_total_blocks(),
+            self.block_manager.prefix_cache_blocks()
+        );
     }
 
     /// Provide immutable access to sequences by indexes (for model inference)
