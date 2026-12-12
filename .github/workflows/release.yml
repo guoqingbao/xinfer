@@ -847,4 +847,4 @@ jobs:
           "
       - name: Publish npm package
         if: env.NODE_AUTH_TOKEN != '' && steps.npm_version.outputs.exists != 'true'
-        run: npm publish ./npm --access public --provenance
+        run: npm stage publish ./npm --access public --provenance

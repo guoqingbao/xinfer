@@ -38,7 +38,7 @@ curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash
 
 **Option 2 — npm**
 ```bash
-npm install -g xinfer-ai
+npm install -g xinfer-ai --force
 ```
 
 ---

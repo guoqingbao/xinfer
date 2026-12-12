@@ -37,7 +37,7 @@ curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash
 
 **方式 2 — npm**
 ```bash
-npm install -g xinfer-ai
+npm install -g xinfer-ai --force
 ```
 install.sh 和 npm 会自动检测 GPU 的 CUDA 计算能力并下载对应的预编译二进制文件。
 
