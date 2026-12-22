@@ -233,6 +233,8 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server
 # 最多将四个活跃请求放入同一批次
 xinfer --m /data/Qwen4-35B-A3B-FP8 --ui-server --max-num-seqs 4
 
+xinfer --m unsloth/Qwen4-35B-A3B-GGUF --f UD-Q4_K_M
+
 # 可选：不预先将整个 PLE 表复制到 RAM；访问到的数据页仍可能进入操作系统页缓存
 XINFER_QWEN4_PLE_STORAGE=mmap xinfer --m /data/Qwen4-35B-A3B-FP8 --ui-server
 

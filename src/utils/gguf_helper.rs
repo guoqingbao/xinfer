@@ -18,6 +18,86 @@ use tokenizers::{
     processors, AddedToken, DecoderWrapper, ModelWrapper, NormalizerWrapper, Tokenizer,
 };
 
+/// Qwen4 stores a per-block recurrence mask instead of a fixed attention interval.
+pub(super) fn add_qwen4_config(
+    ct: &gguf_file::Content,
+    layers: usize,
+    extra: &mut serde_json::Value,
+) -> candle_core::Result<()> {
+    let field = |key: &str| {
+        ct.metadata
+            .get(&format!("qwen4exp.{key}"))
+            .ok_or_else(|| candle_core::Error::Msg(format!("Missing GGUF qwen4exp.{key}")))
+    };
+    let size = |key: &str| -> candle_core::Result<usize> {
+        let value = field(key)?.to_u32()? as usize;
+        if value == 0 {
+            candle_core::bail!("Invalid zero qwen4exp.{key}");
+        }
+        Ok(value)
+    };
+    let top_k = size("expert_used_count")?;
+    if top_k > size("expert_count")? || top_k > u16::MAX as usize {
+        candle_core::bail!("Invalid Qwen4 GGUF expert top-k {top_k}");
+    }
+    let recurrent = field("attention.recurrent_layers")?.to_vec()?;
+    let ratios = field("attention.compress_ratios")?.to_vec()?;
+    if layers == 0 || recurrent.len() < layers || ratios.len() < layers {
+        candle_core::bail!("Incomplete Qwen4 hybrid layer metadata for {layers} layers");
+    }
+    let mut types = Vec::with_capacity(layers);
+    let mut ratio = None;
+    for i in 0..layers {
+        if recurrent[i].to_bool()? {
+            types.push("linear_attention");
+        } else {
+            let r = super::gguf_value_u32(&ratios[i]).unwrap_or(0);
+            if r == 0 || ratio.is_some_and(|prev| prev != r) {
+                candle_core::bail!("Unsupported Qwen4 compression ratio at layer {i}");
+            }
+            ratio = Some(r);
+            types.push("full_attention");
+        }
+    }
+    extra["layer_types"] = serde_json::json!(types);
+    extra["indexer_compress_ratio"] = ratio.into();
+    for (name, key) in [
+        ("hc_count", "hyper_connection.count"),
+        ("hc_lowrank", "hyper_connection.low_rank"),
+        ("indexer_n_heads", "attention.indexer.head_count"),
+        ("indexer_head_dim", "attention.indexer.key_length"),
+        ("indexer_budget", "attention.indexer.top_k"),
+    ] {
+        extra[name] = size(key)?.into();
+    }
+    if let Some(ids) = ct.metadata.get("qwen4exp.ple.layers") {
+        let mut layer_ids = Vec::new();
+        for id in ids.to_vec()? {
+            let id = super::gguf_value_u32(id)
+                .filter(|&id| (id as usize) < layers)
+                .ok_or_else(|| {
+                    candle_core::Error::Msg("Invalid Qwen4 GGUF PLE layer index".into())
+                })?;
+            // xInfer's PLE layer numbers start at one.
+            layer_ids.push(id + 1);
+        }
+        let ngram = size("ple.ngram_size")?;
+        let heads = size("ple.heads_per_ngram")?;
+        let dim = size("embedding_length_per_layer_input")?;
+        let width = (ngram - 1)
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(dim))
+            .filter(|&width| width > 0)
+            .ok_or_else(|| candle_core::Error::Msg("Invalid Qwen4 GGUF PLE width".into()))?;
+        extra["ple_layer_ids"] = serde_json::json!(layer_ids);
+        extra["ngram_size"] = ngram.into();
+        extra["heads_per_ngram"] = heads.into();
+        extra["ple_embed_dim"] = width.into();
+        extra["ple_conv_kernel_size"] = size("ple.conv_kernel")?.into();
+    }
+    Ok(())
+}
+
 fn parse_gguf_value(value: &Value) -> String {
     match value {
         Value::Array(vs) => vs
@@ -542,7 +622,7 @@ fn gemma4_bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
 
 fn bpe_pre_tokenizer_regex(pre: Option<&str>) -> &'static str {
     match pre {
-        Some("qwen35") => {
+        Some("qwen35" | "qwen4") => {
             "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
         }
         Some("qwen2") | Some("deepseek-r1-qwen") | Some("kormo") => {
@@ -792,6 +872,7 @@ mod tests {
     #[test]
     fn qwen35_gguf_bpe_uses_qwen35_regex() {
         let regex = bpe_pre_tokenizer_regex(Some("qwen35"));
+        assert_eq!(regex, bpe_pre_tokenizer_regex(Some("qwen4")));
         assert!(regex.contains("\\p{M}"));
         assert!(regex.contains("(?:'[sS]"));
     }

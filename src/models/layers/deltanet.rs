@@ -230,6 +230,55 @@ impl GatedDeltaNet {
         let projection_size_qkvz = key_dim_global * 2 + value_dim_global * 2;
         let projection_size_ba = num_v_heads_global * 2;
 
+        if vb.is_qvar_builder() && vb.has_key("attn_qkv_gate.weight") {
+            // Qwen4 GGUF packs [Q,K,V,Z] and [beta,alpha] by projection.
+            // Restore tiled V heads before taking the rank-local slice.
+            let (rank, world) = (comm.rank(), comm.world_size());
+            let k = key_dim_global;
+            let v = value_dim_global;
+            let n = num_v_heads_global;
+            let local = |w: Tensor, head_dim: usize| {
+                let w = undo_tiled_v_heads_first_dim(&w, num_k_heads_global, n, head_dim)?;
+                tensor_parallel_chunk(&w, 0, rank, world, "Qwen4 GDN V heads")
+            };
+            let qkvz = vb
+                .get((projection_size_qkvz, hidden_size), "attn_qkv_gate.weight")?
+                .to_dtype(dtype)?;
+            let ba = vb
+                .get((projection_size_ba, hidden_size), "ssm_beta_alpha.weight")?
+                .to_dtype(dtype)?;
+            let qkvz = Tensor::cat(
+                &[
+                    qkvz.narrow(0, rank * (k / world), k / world)?,
+                    qkvz.narrow(0, k + rank * (k / world), k / world)?,
+                    local(qkvz.narrow(0, 2 * k, v)?, head_v_dim)?,
+                    local(qkvz.narrow(0, 2 * k + v, v)?, head_v_dim)?,
+                ],
+                0,
+            )?;
+            let ba = Tensor::cat(
+                &[
+                    local(ba.narrow(0, 0, n)?, 1)?,
+                    local(ba.narrow(0, n, n)?, 1)?,
+                ],
+                0,
+            )?;
+            return Ok(GdnProjection::PackedQkvzBa {
+                in_proj_qkvz: MergedParallelColumnLinear::from_packed_local(
+                    qkvz,
+                    None,
+                    vec![k / world, k / world, v / world, v / world],
+                    &None,
+                )?,
+                in_proj_ba: MergedParallelColumnLinear::from_packed_local(
+                    ba,
+                    None,
+                    vec![n / world, n / world],
+                    &None,
+                )?,
+            });
+        }
+
         let vb_qkvz = vb.pp("in_proj_qkvz");
         let (qc_qkvz, q_qkvz) =
             Self::resolve_quant_for_weight(&vb_qkvz, &quantization_config, &quant);
@@ -802,7 +851,8 @@ impl GatedDeltaNet {
         }
 
         let is_quantized = config.quantization_config.is_some();
-        let gdn_dtype = if vb.is_qvar_builder() || config.is_f16_mode {
+        let packed_gguf = vb.is_qvar_builder() && vb.has_key("attn_qkv_gate.weight");
+        let gdn_dtype = if (vb.is_qvar_builder() && !packed_gguf) || config.is_f16_mode {
             DType::F32
         } else {
             dtype
@@ -932,7 +982,20 @@ impl GatedDeltaNet {
         };
 
         // Output projection
-        let out_proj = if vb.is_qvar_builder() && num_k_heads_global != num_v_heads_global {
+        let out_proj = if packed_gguf {
+            let w = vb
+                .get((hidden_size, value_dim_global), "ssm_out.weight")?
+                .to_dtype(dtype)?;
+            let w = undo_tiled_v_heads_last_dim(
+                &w,
+                num_k_heads_global,
+                num_v_heads_global,
+                head_v_dim,
+            )?;
+            let local = tensor_parallel_chunk(&w, 1, rank, world_size, "ssm_out.weight")?;
+            let linear = crate::models::layers::linear::LinearX::new(local, None, &None)?;
+            TensorParallelRowLinear::new(linear, comm.clone(), dtype)
+        } else if vb.is_qvar_builder() && num_k_heads_global != num_v_heads_global {
             load_restored_gguf_row_linear(
                 &vb,
                 value_dim_global,
@@ -1030,7 +1093,7 @@ impl GatedDeltaNet {
             rms_norm_eps: config.rms_norm_eps,
             scale,
             gdn_dtype,
-            model_dtype: if vb.is_qvar_builder() {
+            model_dtype: if vb.is_qvar_builder() && !packed_gguf {
                 DType::F32
             } else {
                 dtype

@@ -136,6 +136,25 @@ fn keep_restored_gguf_dense(dtype: GgmlDType) -> bool {
     is_dense_gguf_dtype(dtype) || is_iq_gguf_dtype(dtype)
 }
 
+/// Materialize a small GGUF projection once in the activation dtype. This
+/// avoids switching activation quantization schemes with the batch size.
+pub(crate) fn load_dense_gguf_linear(
+    vb: &VarBuilderX,
+    name: &str,
+    shape: (usize, usize),
+    sd: Shard,
+    dtype: DType,
+) -> Result<Linear> {
+    let Either::Right(v) = &vb.0 else {
+        candle_core::bail!("Expected GGUF weight {name}");
+    };
+    let w = match v.get_sharded(shape, name, sd.dim, sd.rank, sd.world_size)? {
+        Some(w) => w.dequantize(v.device())?,
+        None => tensor_parallel_chunk(&vb.get(shape, name)?, sd.dim, sd.rank, sd.world_size, name)?,
+    };
+    Linear::new(w.to_dtype(dtype)?, None, &None)
+}
+
 pub fn load_restored_gguf_column_linear(
     vb: &VarBuilderX,
     in_dim: usize,
