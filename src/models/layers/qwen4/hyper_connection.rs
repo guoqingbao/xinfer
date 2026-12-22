@@ -1,8 +1,6 @@
 use crate::models::layers::distributed::{shard, Comm};
-use crate::models::layers::linear::LinearX as Linear;
 use crate::models::layers::VarBuilderX;
 use candle_core::{DType, Result, Tensor};
-use candle_nn::Module;
 use std::rc::Rc;
 
 /// Qwen4 Gated Residual (Hyper-Connection) read/write transform.
@@ -11,9 +9,9 @@ pub struct Qwen4HyperConnection {
     hc_count: usize,
     hidden_size: usize,
     hc_norm_weight: Tensor,
-    input_mix_weight_down: Linear,
-    input_mix_weight_up: Linear,
-    block_inject_weight: Option<Linear>,
+    // Down projection followed by optional injection rows, as in GGUF.
+    packed_down: Tensor,
+    input_mix_weight_up: Tensor,
     rms_norm_eps: f64,
 }
 
@@ -55,23 +53,13 @@ impl Qwen4HyperConnection {
             let up = vb
                 .get((hc_hidden, hc_lowrank), &name("up"))?
                 .to_dtype(dtype)?;
-            let block_inject_weight = if use_combine {
-                Some(Linear::new(
-                    packed.narrow(0, hc_lowrank, hc_count)?,
-                    None,
-                    &None,
-                )?)
-            } else {
-                None
-            };
             return Ok(Self {
                 hc_count,
                 hidden_size,
                 hc_norm_weight,
                 rms_norm_eps,
-                input_mix_weight_down: Linear::new(packed.narrow(0, 0, hc_lowrank)?, None, &None)?,
-                input_mix_weight_up: Linear::new(up, None, &None)?,
-                block_inject_weight,
+                packed_down: packed,
+                input_mix_weight_up: up,
             });
         }
         // HC weights are replicated on every TP rank. The HF tp_plan shards
@@ -85,59 +73,60 @@ impl Qwen4HyperConnection {
             rep,
             dtype,
         )?;
-        let input_mix_weight_down = Linear::new(
-            vb.get_with_hints_dtype(
-                (hc_lowrank, hc_hidden),
-                &format!("{prefix}.input_mix_weight_down.weight"),
+        let down = vb.get_with_hints_dtype(
+            (hc_lowrank, hc_hidden),
+            &format!("{prefix}.input_mix_weight_down.weight"),
+            rep,
+            dtype,
+        )?;
+        let input_mix_weight_up = vb.get_with_hints_dtype(
+            (hc_hidden, hc_lowrank),
+            &format!("{prefix}.input_mix_weight_up.weight"),
+            rep,
+            dtype,
+        )?;
+        let packed_down = if use_combine {
+            let inject = vb.get_with_hints_dtype(
+                (hc_count, hc_hidden),
+                &format!("{prefix}.block_inject_weight.weight"),
                 rep,
                 dtype,
-            )?,
-            None,
-            &None,
-        )?;
-        let input_mix_weight_up = Linear::new(
-            vb.get_with_hints_dtype(
-                (hc_hidden, hc_lowrank),
-                &format!("{prefix}.input_mix_weight_up.weight"),
-                rep,
-                dtype,
-            )?,
-            None,
-            &None,
-        )?;
-        let block_inject_weight = if use_combine {
-            Some(Linear::new(
-                vb.get_with_hints_dtype(
-                    (hc_count, hc_hidden),
-                    &format!("{prefix}.block_inject_weight.weight"),
-                    rep,
-                    dtype,
-                )?,
-                None,
-                &None,
-            )?)
+            )?;
+            Tensor::cat(&[&down, &inject], 0)?
         } else {
-            None
+            down
         };
         Ok(Self {
             hc_count,
             hidden_size,
             hc_norm_weight,
-            input_mix_weight_down,
+            packed_down,
             input_mix_weight_up,
-            block_inject_weight,
             rms_norm_eps,
         })
     }
 
     /// Read: collapse hc branches to block input.
     pub fn read(&self, hyper_input: &Tensor) -> Result<(Tensor, Qwen4HyperConnectionState)> {
-        // NOTE: the fused CUDA kernel (attention_rs::qwen4::hc_read) launches
-        // one block per token, so at decode batch=1 the two low-rank GEMVs
-        // (~13MB of weights) are pulled through a single SM — measured
-        // ~1.86ms/call vs ~0.1ms for the candle-op path below (cuBLAS uses
-        // the whole GPU). Use the candle path until the kernel is
-        // restructured with multi-block GEMV parallelism.
+        #[cfg(feature = "cuda")]
+        if hyper_input.device().is_cuda() && matches!(hyper_input.dtype(), DType::F16 | DType::BF16)
+        {
+            let (mixed, injection_weights) = attention_rs::qwen4::hc_read_grouped(
+                &hyper_input.contiguous()?,
+                &self.hc_norm_weight,
+                &self.packed_down,
+                &self.input_mix_weight_up,
+                self.hc_count,
+                self.rms_norm_eps as f32,
+            )?;
+            return Ok((
+                mixed,
+                Qwen4HyperConnectionState {
+                    hyper_input: hyper_input.clone(),
+                    injection_weights,
+                },
+            ));
+        }
         self.read_candle(hyper_input)
     }
 
@@ -158,14 +147,17 @@ impl Qwen4HyperConnection {
             .to_dtype(in_dtype)?
             .reshape((seq_len, hc, hidden))?;
         let flat = normed.flatten_from(1)?;
-        let mix_down = self.input_mix_weight_down.forward(&flat)?;
+        let rank = self.input_mix_weight_up.dim(1)?;
+        let down = self.packed_down.narrow(0, 0, rank)?;
+        let mix_down = flat.matmul(&down.t()?)?;
         let mix_down = candle_nn::ops::silu(&(mix_down / (hc as f64))?)?;
-        let mix_up = candle_nn::ops::sigmoid(&self.input_mix_weight_up.forward(&mix_down)?)?;
+        let mix_up = candle_nn::ops::sigmoid(&mix_down.matmul(&self.input_mix_weight_up.t()?)?)?;
         let mix_up = mix_up.reshape((seq_len, hc, hidden))?;
         let mixed = (mix_up * &normed)?.mean_keepdim(1)?.squeeze(1)?;
         // Reference: injection = 2 * sigmoid(W_inject @ normed / hc)
-        let injection_weights = if let Some(w) = &self.block_inject_weight {
-            let inj = candle_nn::ops::sigmoid(&(w.forward(&flat)? / (hc as f64))?)?;
+        let injection_weights = if self.packed_down.dim(0)? > rank {
+            let w = self.packed_down.narrow(0, rank, hc)?;
+            let inj = candle_nn::ops::sigmoid(&(flat.matmul(&w.t()?)? / (hc as f64))?)?;
             Some((inj * 2.0)?)
         } else {
             None
