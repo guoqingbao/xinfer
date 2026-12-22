@@ -44,7 +44,7 @@ The agent will inspect the local weights directly to extract config and tensor i
 The skill accepts multiple input forms — provide whichever is convenient:
 
 - **HuggingFace model ID** — e.g. `google/gemma-4-26B-A4B-it`
-- **Local safetensors directory (prefered)** — path containing `config.json` + `*.safetensors`
+- **Local safetensors directory (preferred)** — path containing `config.json` + `*.safetensors`
 - **Local GGUF file** — a single `.gguf` file
 - **Manual config + tensor info** — paste `config.json` contents (or the path/url) and weight tensor names/shapes (can be obtained by clicking model weights in Hugginface model/files repo)
 

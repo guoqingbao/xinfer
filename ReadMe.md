@@ -218,7 +218,7 @@ xinfer --m unsloth/Qwen3.5-4B-GGUF --f Qwen3.5-4B-Q4_K_M.gguf
 ---
 
 ## 📘 Usage
-> For **Python installaion**, running model with `python3 -m xinfer.server` 
+> For **Python installation**, running model with `python3 -m xinfer.server` 
 
 > For Docker builds, refer to [**Run xInfer in Docker →**](docs/docker.md)
 
