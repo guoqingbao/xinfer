@@ -1,7 +1,6 @@
 use crate::models::layers::attention::Attention;
 use crate::models::layers::distributed::{Comm, ReplicatedLinear};
-use crate::models::layers::others::{rms_norm, NormX};
-use crate::models::layers::rotary_emb::ApplyRotaryEmbedding;
+use crate::models::layers::rotary_emb::ScalingRotaryEmbedding;
 use crate::models::layers::VarBuilderX;
 use crate::utils::config::Config;
 use crate::utils::Qwen4Config;
@@ -16,15 +15,14 @@ use std::sync::{Arc, Mutex};
 pub struct Qwen4QSAAttention {
     attention: Attention,
     index_qk_proj: ReplicatedLinear,
-    q_norm: NormX,
-    k_norm: NormX,
+    q_norm: Tensor,
+    k_norm: Tensor,
     indexer_heads: usize,
     indexer_kv_heads: usize,
     indexer_head_dim: usize,
     indexer_budget: usize,
     compress_ratio: usize,
     indexer_eps: f32,
-    rotary_dtype: DType,
     compressed_cache: Mutex<Option<Tensor>>,
     pending_accum: Mutex<Option<Tensor>>,
 }
@@ -79,28 +77,25 @@ impl Qwen4QSAAttention {
             )?
         };
         let indexer_eps = config.rms_norm_eps as f32;
-        let q_norm = rms_norm(
-            qwen4.indexer_head_dim,
-            indexer_eps as f64,
-            vb.pp(if gguf {
-                "indexer.q_norm"
+        // GGUF stores effective RMSNorm weights. Safetensors store offsets.
+        let norm = |name: &str| {
+            let weight = vb.pp(name).get(qwen4.indexer_head_dim, "weight")?;
+            if gguf {
+                Ok(weight)
             } else {
-                "indexer.q_layernorm"
-            }),
-            dtype,
-            !gguf,
-        )?;
-        let k_norm = rms_norm(
-            qwen4.indexer_head_dim,
-            indexer_eps as f64,
-            vb.pp(if gguf {
-                "indexer.k_norm"
-            } else {
-                "indexer.k_layernorm"
-            }),
-            dtype,
-            !gguf,
-        )?;
+                weight.to_dtype(dtype)? + 1.0
+            }
+        };
+        let q_norm = norm(if gguf {
+            "indexer.q_norm"
+        } else {
+            "indexer.q_layernorm"
+        })?;
+        let k_norm = norm(if gguf {
+            "indexer.k_norm"
+        } else {
+            "indexer.k_layernorm"
+        })?;
 
         Ok(Self {
             attention,
@@ -113,12 +108,6 @@ impl Qwen4QSAAttention {
             indexer_budget: qwen4.indexer_budget,
             compress_ratio: qwen4.indexer_compress_ratio,
             indexer_eps,
-            // The indexer shares the main attention's rotary tables.
-            rotary_dtype: if gguf || config.higher_precision_required() {
-                DType::F32
-            } else {
-                dtype
-            },
             compressed_cache: Mutex::new(None),
             pending_accum: Mutex::new(None),
         })
@@ -183,13 +172,41 @@ impl Qwen4QSAAttention {
         Ok(accum.clone())
     }
 
+    fn prepare_index_qk(
+        &self,
+        xs: &Tensor,
+        positions: &Tensor,
+        cu_seqlens_q: Option<&Tensor>,
+        seq_slots: &Tensor,
+        rotary_emb: &ScalingRotaryEmbedding,
+        key_cache: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let rope = &rotary_emb.0;
+        attention_rs::qwen4::qsa_prepare_packed(
+            &self.index_qk_proj.forward(xs)?,
+            &self.q_norm,
+            &self.k_norm,
+            &rope.cos,
+            &rope.sin,
+            positions,
+            cu_seqlens_q,
+            seq_slots,
+            &self.pending_accumulator(key_cache)?,
+            self.indexer_heads,
+            self.indexer_kv_heads,
+            self.compress_ratio,
+            self.indexer_eps,
+            rope.is_rope_i,
+        )
+    }
+
     fn prepare_decode_groups(
         &self,
         xs: &Tensor,
         positions: &Tensor,
         input_metadata: &InputMetadata,
         seq_slots: &Tensor,
-        rotary_emb: &Arc<dyn ApplyRotaryEmbedding>,
+        rotary_emb: &Arc<ScalingRotaryEmbedding>,
         key_cache: &Tensor,
     ) -> Result<Tensor> {
         let (token_count, _) = xs.dims2()?;
@@ -199,53 +216,9 @@ impl Qwen4QSAAttention {
         let block_tables = input_metadata.block_tables.as_ref().ok_or_else(|| {
             candle_core::Error::Msg("Qwen4 QSA decode requires device page tables".into())
         })?;
-        let width = (self.indexer_heads + self.indexer_kv_heads) * self.indexer_head_dim;
-        let qk = self
-            .index_qk_proj
-            .forward(xs)?
-            .to_dtype(self.rotary_dtype)?;
-        if qk.dim(1)? != width {
-            candle_core::bail!("Qwen4 QSA index projection has unexpected width");
-        }
-        let q_width = self.indexer_heads * self.indexer_head_dim;
-        let q_raw = qk.narrow(1, 0, q_width)?;
-        let raw_keys = qk.narrow(1, q_width, self.indexer_kv_heads * self.indexer_head_dim)?;
-        let q_normed = self
-            .q_norm
-            .forward(&q_raw.reshape((token_count * self.indexer_heads, self.indexer_head_dim))?)?
-            .reshape((token_count, self.indexer_heads, self.indexer_head_dim))?;
-        let q_dummy = Tensor::zeros(
-            (token_count, 1, self.indexer_head_dim),
-            q_normed.dtype(),
-            xs.device(),
-        )?;
-        let q_rotated = rotary_emb.apply_rotary_emb_qkv(&q_normed, &q_dummy, positions)?;
-        let q_normed = q_rotated.map(|(q, _)| q).unwrap_or(q_normed);
-
-        let raw_keys = raw_keys
-            .reshape((token_count, self.indexer_kv_heads, self.indexer_head_dim))?
-            .mean(1)?;
-        let side_cache = self.side_cache(key_cache, raw_keys.dtype())?;
-        let pending_accum = self.pending_accumulator(key_cache)?;
-        let (pooled, group_positions) = attention_rs::qwen4::qsa_update_decode_pending(
-            &raw_keys,
-            positions,
-            seq_slots,
-            &pending_accum,
-            self.compress_ratio,
-        )?;
-        let normalized = self.k_norm.forward(&pooled)?;
-        let k = normalized.reshape((token_count, 1, self.indexer_head_dim))?;
-        let k_dummy = Tensor::zeros(
-            (token_count, 1, self.indexer_head_dim),
-            normalized.dtype(),
-            normalized.device(),
-        )?;
-        let k_rotated = rotary_emb.apply_rotary_emb_qkv(&k_dummy, &k, &group_positions)?;
-        let compressed = k_rotated
-            .map(|(_, k)| k)
-            .unwrap_or(k)
-            .reshape((token_count, self.indexer_head_dim))?;
+        let (q_normed, compressed) =
+            self.prepare_index_qk(xs, positions, None, seq_slots, rotary_emb, key_cache)?;
+        let side_cache = self.side_cache(key_cache, compressed.dtype())?;
         attention_rs::qwen4::qsa_store_groups_paged(
             &compressed,
             &side_cache,
@@ -353,7 +326,7 @@ impl Qwen4QSAAttention {
         positions: &Tensor,
         input_metadata: &InputMetadata,
         seq_slots: &Tensor,
-        rotary_emb: &Arc<dyn ApplyRotaryEmbedding>,
+        rotary_emb: &Arc<ScalingRotaryEmbedding>,
         key_cache: &Tensor,
     ) -> Result<Tensor> {
         if !input_metadata.is_prefill {
@@ -418,56 +391,16 @@ impl Qwen4QSAAttention {
             );
         }
 
-        let width = (self.indexer_heads + self.indexer_kv_heads) * self.indexer_head_dim;
-        let qk = self
-            .index_qk_proj
-            .forward(xs)?
-            .to_dtype(self.rotary_dtype)?;
-        if qk.dim(1)? != width {
-            candle_core::bail!("Qwen4 QSA index projection has unexpected width");
-        }
-        let q_width = self.indexer_heads * self.indexer_head_dim;
-        let q_raw = qk.narrow(1, 0, q_width)?;
-        let raw_keys = qk.narrow(1, q_width, self.indexer_kv_heads * self.indexer_head_dim)?;
-        let q_normed = self
-            .q_norm
-            .forward(&q_raw.reshape((token_count * self.indexer_heads, self.indexer_head_dim))?)?
-            .reshape((token_count, self.indexer_heads, self.indexer_head_dim))?;
-        let q_dummy = Tensor::zeros(
-            (token_count, 1, self.indexer_head_dim),
-            q_normed.dtype(),
-            device,
-        )?;
-        let q_rotated = rotary_emb.apply_rotary_emb_qkv(&q_normed, &q_dummy, positions)?;
-        let q_normed = q_rotated.map(|(q, _)| q).unwrap_or(q_normed);
-        let raw_keys = raw_keys
-            .reshape((token_count, self.indexer_kv_heads, self.indexer_head_dim))?
-            .mean(1)?;
-
-        let side_cache = self.side_cache(key_cache, raw_keys.dtype())?;
-        let page_size = key_cache.dim(1)?;
-        let block_size = page_size;
-        let pending_accum = self.pending_accumulator(key_cache)?;
-        let (pooled, group_positions) = attention_rs::qwen4::qsa_update_prefill_pending(
-            &raw_keys,
+        let (q_normed, compressed) = self.prepare_index_qk(
+            xs,
             positions,
-            cu_seqlens_q,
+            Some(cu_seqlens_q),
             seq_slots,
-            &pending_accum,
-            self.compress_ratio,
+            rotary_emb,
+            key_cache,
         )?;
-        let normalized = self.k_norm.forward(&pooled)?;
-        let k = normalized.reshape((token_count, 1, self.indexer_head_dim))?;
-        let k_dummy = Tensor::zeros(
-            (token_count, 1, self.indexer_head_dim),
-            normalized.dtype(),
-            normalized.device(),
-        )?;
-        let k_rotated = rotary_emb.apply_rotary_emb_qkv(&k_dummy, &k, &group_positions)?;
-        let compressed = k_rotated
-            .map(|(_, k)| k)
-            .unwrap_or(k)
-            .reshape((token_count, self.indexer_head_dim))?;
+        let side_cache = self.side_cache(key_cache, compressed.dtype())?;
+        let block_size = key_cache.dim(1)?;
         let block_tables = input_metadata.block_tables.as_ref().ok_or_else(|| {
             candle_core::Error::Msg("Qwen4 QSA requires device page tables".into())
         })?;
@@ -540,7 +473,7 @@ impl Qwen4QSAAttention {
     pub fn forward(
         &self,
         xs: &Tensor,
-        rotary_emb: &Arc<dyn ApplyRotaryEmbedding>,
+        rotary_emb: &Arc<ScalingRotaryEmbedding>,
         _attention_mask: Option<&Vec<Tensor>>,
         positions: &Tensor,
         cache: Option<(&Tensor, &Tensor)>,
@@ -560,7 +493,7 @@ impl Qwen4QSAAttention {
         )?;
         self.attention.forward_qsa_sparse(
             xs,
-            rotary_emb,
+            rotary_emb.clone(),
             positions,
             Some((key_cache, value_cache)),
             input_metadata,

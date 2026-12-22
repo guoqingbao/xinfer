@@ -11,7 +11,7 @@ use crate::models::layers::moe::{
 use crate::models::layers::others::embedding;
 use crate::models::layers::qwen4::ple::PlePrefixState;
 use crate::models::layers::qwen4::{Qwen4HyperConnection, Qwen4QSAAttention};
-use crate::models::layers::rotary_emb::{ApplyRotaryEmbedding, ScalingRotaryEmbedding};
+use crate::models::layers::rotary_emb::ScalingRotaryEmbedding;
 use crate::models::layers::VarBuilderX;
 use crate::utils::config::Config;
 use crate::utils::progress::ProgressLike;
@@ -48,7 +48,7 @@ impl MoeOrMlp {
         match self {
             Self::Dense(m) => m.forward(xs),
             Self::FusedMoe(m) => m.forward(xs, is_prefill),
-            Self::FusedMoeGGUF(m) => m.forward_qwen4(xs, is_prefill),
+            Self::FusedMoeGGUF(m) => m.forward(xs, is_prefill),
             Self::FusedMoeISQ(m) => m.forward(xs, is_prefill),
             Self::FusedMoeFp8(m) => m.forward(xs, is_prefill),
             Self::FusedMoeMxfp4(m) => m.forward(xs, is_prefill),
@@ -327,7 +327,7 @@ impl Qwen4DecoderLayer {
         input_metadata: &InputMetadata,
         mamba_cache: &mut MambaCache,
         seq_slots: &Tensor,
-        rotary_emb: &Arc<dyn ApplyRotaryEmbedding>,
+        rotary_emb: &Arc<ScalingRotaryEmbedding>,
         use_prepared_ple: bool,
     ) -> Result<Tensor> {
         let use_prepared_ple = use_prepared_ple
@@ -937,7 +937,6 @@ impl Qwen4ForCausalLM {
         let mut kv_cache_idx = 0usize;
         let seq_slots = self.resolve_seq_slots(input_metadata, xs.dim(0)?)?;
         let mut mamba_cache = self.mamba_cache.write();
-        let shared_rotary: Arc<dyn ApplyRotaryEmbedding> = self.rotary_emb.clone();
 
         for (i, layer) in self.layers.iter().enumerate() {
             let cache = if layer.is_qsa_attention() {
@@ -961,7 +960,7 @@ impl Qwen4ForCausalLM {
                 input_metadata,
                 &mut mamba_cache,
                 &seq_slots,
-                &shared_rotary,
+                &self.rotary_emb,
                 use_prepared_ple,
             )?;
 
