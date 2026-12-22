@@ -852,7 +852,7 @@ impl Attention {
     pub fn forward_qsa_sparse(
         &self,
         xs: &Tensor,
-        rotary_emb: &Arc<dyn ApplyRotaryEmbedding>,
+        rotary_emb: Arc<dyn ApplyRotaryEmbedding>,
         positions: &Tensor,
         cache: Option<(&Tensor, &Tensor)>,
         input_metadata: &InputMetadata,
@@ -861,7 +861,7 @@ impl Attention {
     ) -> Result<Tensor> {
         self.forward_with_kv_inner(
             xs,
-            &Some(rotary_emb.clone()),
+            &Some(rotary_emb),
             None,
             positions,
             cache,

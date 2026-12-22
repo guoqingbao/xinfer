@@ -1727,36 +1727,6 @@ impl FusedMoeGGUF {
     }
 
     pub fn forward(&self, xs: &Tensor, is_prefill: bool) -> Result<Tensor> {
-        self.forward_inner(xs, is_prefill, is_prefill)
-    }
-
-    /// Qwen4 GGUF mixes Q4_K, Q5_K and Q6_K experts. The CUDA WMMA
-    /// prefill path in attention-rs 89dd166 produces inconsistent Q4_K/Q5_K
-    /// results. Use the indexed kernel, including for prefill. Its grid Y
-    /// dimension has one block per token/expert assignment.
-    pub(crate) fn forward_qwen4(&self, xs: &Tensor, is_prefill: bool) -> Result<Tensor> {
-        if !cfg!(feature = "cuda") || !is_prefill {
-            return self.forward(xs, is_prefill);
-        }
-        let tokens = xs.dim(0)?;
-        let chunk = 65535 / self.routing.num_experts_per_tok;
-        if tokens <= chunk {
-            return self.forward_inner(xs, true, false);
-        }
-        let mut parts = Vec::new();
-        for offset in (0..tokens).step_by(chunk) {
-            let part = xs.narrow(0, offset, chunk.min(tokens - offset))?;
-            parts.push(self.forward_inner(&part, true, false)?);
-        }
-        Tensor::cat(&parts, 0)
-    }
-
-    fn forward_inner(
-        &self,
-        xs: &Tensor,
-        is_prefill: bool,
-        use_prefill_gemm: bool,
-    ) -> Result<Tensor> {
         let (num_tokens, hidden_dim) = xs.dims2()?;
         let original_dtype = xs.dtype();
         let xs = if xs.dtype() != DType::F32 {
@@ -1791,7 +1761,7 @@ impl FusedMoeGGUF {
                 &sorted_token_ids,
                 &expert_ids,
                 self.routing.num_experts_per_tok,
-                use_prefill_gemm,
+                is_prefill,
                 self.dtype,
             )?;
             let up = moe::moe_gemm_gguf(
@@ -1801,7 +1771,7 @@ impl FusedMoeGGUF {
                 &sorted_token_ids,
                 &expert_ids,
                 self.routing.num_experts_per_tok,
-                use_prefill_gemm,
+                is_prefill,
                 self.dtype,
             )?;
 
@@ -1813,7 +1783,7 @@ impl FusedMoeGGUF {
                 &sorted_token_ids,
                 &expert_ids,
                 self.routing.num_experts_per_tok,
-                use_prefill_gemm,
+                is_prefill,
                 self.dtype,
             )?
         };
