@@ -9,6 +9,7 @@ use crate::models::layers::moe::{
     FusedMoe, FusedMoeFp8, FusedMoeGGUF, FusedMoeISQ, FusedMoeMxfp4, FusedMoeNvfp4, FusedMoeWNA16,
 };
 use crate::models::layers::others::embedding;
+use crate::models::layers::qwen4::ple::PlePrefixState;
 use crate::models::layers::qwen4::{Qwen4HyperConnection, Qwen4QSAAttention};
 use crate::models::layers::rotary_emb::{ApplyRotaryEmbedding, ScalingRotaryEmbedding};
 use crate::models::layers::VarBuilderX;
@@ -47,7 +48,7 @@ impl MoeOrMlp {
         match self {
             Self::Dense(m) => m.forward(xs),
             Self::FusedMoe(m) => m.forward(xs, is_prefill),
-            Self::FusedMoeGGUF(m) => m.forward(xs, is_prefill),
+            Self::FusedMoeGGUF(m) => m.forward_qwen4(xs, is_prefill),
             Self::FusedMoeISQ(m) => m.forward(xs, is_prefill),
             Self::FusedMoeFp8(m) => m.forward(xs, is_prefill),
             Self::FusedMoeMxfp4(m) => m.forward(xs, is_prefill),
@@ -106,7 +107,11 @@ impl Qwen4DecoderLayer {
             config.rms_norm_eps,
             dtype,
             true,
-            "attn_hyper_connection",
+            if is_qvar_builder {
+                "hc_attn"
+            } else {
+                "attn_hyper_connection"
+            },
         )?;
         let mlp_hyper_connection = Qwen4HyperConnection::new(
             vb.clone(),
@@ -117,7 +122,11 @@ impl Qwen4DecoderLayer {
             config.rms_norm_eps,
             dtype,
             true,
-            "mlp_hyper_connection",
+            if is_qvar_builder {
+                "hc_ffn"
+            } else {
+                "mlp_hyper_connection"
+            },
         )?;
 
         let attn = if layer_type == "qwen_sparse_attention" {
@@ -231,28 +240,34 @@ impl Qwen4DecoderLayer {
                             .reshape((1, config.hidden_size))?
                     }
                 }
-                .to_dtype(if is_qvar_builder || config.quant.is_some() {
+                .to_dtype(if config.quant.is_some() {
                     DType::F32
                 } else {
                     dtype
                 })?;
                 let shared_gate = Linear::new(ws, None, &None)?;
-                let mlp = MLP::new(
-                    if is_qvar_builder {
-                        vb.clone()
-                    } else {
-                        vb.pp("mlp.shared_expert").clone()
-                    },
-                    comm.clone(),
-                    config.hidden_size,
-                    intermediate_size,
-                    &config.hidden_act,
-                    &config.quantization_config,
-                    &config.quant,
-                    false,
-                    dtype,
-                    if is_qvar_builder { "_shexp" } else { "" },
-                )?;
+                let mlp = if is_qvar_builder {
+                    MLP::qwen4_shared_gguf(
+                        &vb,
+                        comm.clone(),
+                        config.hidden_size,
+                        intermediate_size,
+                        dtype,
+                    )?
+                } else {
+                    MLP::new(
+                        vb.pp("mlp.shared_expert"),
+                        comm.clone(),
+                        config.hidden_size,
+                        intermediate_size,
+                        &config.hidden_act,
+                        &config.quantization_config,
+                        &config.quant,
+                        false,
+                        dtype,
+                        "",
+                    )?
+                };
                 (Some(shared_gate), Some(mlp))
             } else {
                 (None, None)
@@ -418,6 +433,7 @@ pub struct Qwen4ForCausalLM {
     rotary_emb: Arc<ScalingRotaryEmbedding>,
     lm_head: VocabParallelLinear,
     mamba_cache: RwLock<MambaCache>,
+    ple_prefixes: RwLock<HashMap<u64, Vec<PlePrefixState>>>,
     device: Device,
     config: Config,
     dtype: DType,
@@ -651,7 +667,7 @@ impl Qwen4ForCausalLM {
         let num_gdn_layers = gdn_layer_idx;
 
         let mixer_prefix = if is_qvar_builder {
-            "hyper_connection_mixer".to_string()
+            "output_hc".to_string()
         } else {
             format!("{}hyper_connection_mixer", prefix)
         };
@@ -747,6 +763,7 @@ impl Qwen4ForCausalLM {
             rotary_emb,
             lm_head,
             mamba_cache: RwLock::new(mamba_cache),
+            ple_prefixes: RwLock::new(HashMap::new()),
             device: device.clone(),
             config: model_config,
             dtype,
@@ -762,7 +779,9 @@ impl Qwen4ForCausalLM {
 
     pub fn embed_forward(&self, xs: &Tensor) -> Result<Tensor> {
         let xs = self.embed_tokens.forward(xs)?;
-        if (self.is_qvar_builder || self.config.quant.is_some()) && xs.dtype() != DType::F32 {
+        if self.is_qvar_builder {
+            xs.to_dtype(self.dtype)
+        } else if self.config.quant.is_some() && xs.dtype() != DType::F32 {
             xs.to_dtype(DType::F32)
         } else {
             Ok(xs)
@@ -1253,7 +1272,11 @@ impl Qwen4ForCausalLM {
     }
 
     pub fn set_mamba_prefix_cache_capacity(&self, capacity: usize) {
-        self.mamba_cache.write().set_prefix_cache_capacity(capacity);
+        let mut cache = self.mamba_cache.write();
+        cache.set_prefix_cache_capacity(capacity);
+        self.ple_prefixes
+            .write()
+            .retain(|hash, _| cache.has_prefix_state(*hash));
     }
 
     pub fn capture_mamba_prefix_state(
@@ -1262,24 +1285,56 @@ impl Qwen4ForCausalLM {
         hash: u64,
         preserve: bool,
     ) -> Result<bool> {
-        self.mamba_cache
-            .write()
-            .capture_prefix_state(seq_id, hash, preserve)
+        let mut cache = self.mamba_cache.write();
+        let Some(slot) = cache.get_slot(seq_id) else {
+            return Ok(false);
+        };
+        let snapshots = self
+            .layers
+            .iter()
+            .filter_map(|layer| layer.ple.as_ref())
+            .map(|ple| ple.capture_prefix(slot))
+            .collect::<Result<Vec<_>>>()?;
+        if !cache.capture_prefix_state(seq_id, hash, preserve)? {
+            return Ok(false);
+        }
+        let mut prefixes = self.ple_prefixes.write();
+        prefixes.retain(|hash, _| cache.has_prefix_state(*hash));
+        prefixes.insert(hash, snapshots);
+        Ok(true)
     }
 
     pub fn has_mamba_prefix_state(&self, hash: u64) -> bool {
-        self.mamba_cache.write().has_prefix_state(hash)
+        self.mamba_cache.read().has_prefix_state(hash)
+            && self.ple_prefixes.read().contains_key(&hash)
     }
 
     pub fn remove_mamba_prefix_state(&self, hash: u64) -> bool {
         let mut cache = self.mamba_cache.write();
         let existed = cache.has_prefix_state(hash);
         cache.remove_prefix_state(hash);
+        self.ple_prefixes.write().remove(&hash);
         existed
     }
 
     pub fn restore_mamba_prefix_state(&self, seq_id: usize, hash: u64) -> Result<bool> {
-        self.mamba_cache.write().restore_prefix_state(seq_id, hash)
+        let mut cache = self.mamba_cache.write();
+        let prefixes = self.ple_prefixes.read();
+        let (Some(slot), Some(snapshots)) = (cache.get_slot(seq_id), prefixes.get(&hash)) else {
+            return Ok(false);
+        };
+        if !cache.restore_prefix_state(seq_id, hash)? {
+            return Ok(false);
+        }
+        for (ple, state) in self
+            .layers
+            .iter()
+            .filter_map(|layer| layer.ple.as_ref())
+            .zip(snapshots)
+        {
+            ple.restore_prefix(slot, state)?;
+        }
+        Ok(true)
     }
 
     pub fn mtp_rollback_mamba(&self, seq_id: usize, keep_tokens: usize) -> Result<bool> {
@@ -1314,7 +1369,9 @@ impl Qwen4ForCausalLM {
     }
 
     pub fn reset_mamba_cache(&self) -> Result<()> {
-        self.mamba_cache.write().reset_all()
+        self.mamba_cache.write().reset_all()?;
+        self.ple_prefixes.write().clear();
+        self.reset_ple_state()
     }
 
     pub fn dtype(&self) -> DType {

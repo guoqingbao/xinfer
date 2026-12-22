@@ -234,6 +234,8 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server
 # Allow up to four active requests to be batched together
 xinfer --m /data/Qwen4-35B-A3B-FP8 --ui-server --max-num-seqs 4
 
+xinfer --m unsloth/Qwen4-35B-A3B-GGUF --f UD-Q4_K_M
+
 # Optional: avoid eagerly copying the PLE table into RAM; accessed pages use OS page cache
 XINFER_QWEN4_PLE_STORAGE=mmap xinfer --m /data/Qwen4-35B-A3B-FP8 --ui-server
 

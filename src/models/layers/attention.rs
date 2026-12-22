@@ -1,6 +1,6 @@
 use crate::models::layers::distributed::{
-    kv_head_shard, shard, Comm, MergedParallelColumnLinear, ReplicatedLinear,
-    TensorParallelColumnLinear, TensorParallelRowLinear,
+    kv_head_shard, load_dense_gguf_linear, shard, Comm, MergedParallelColumnLinear,
+    ReplicatedLinear, TensorParallelColumnLinear, TensorParallelRowLinear,
 };
 use crate::models::layers::others::{rms_norm, rms_norm_sharded, NormX};
 use crate::models::layers::rotary_emb::ApplyRotaryEmbedding;
@@ -498,7 +498,22 @@ impl Attention {
         let attention_heads = num_heads / world_size;
         let (kv_heads, kv_shard) = kv_head_shard(num_kv_heads, comm.rank(), world_size)?;
 
-        let qkv_proj = if kv_shared {
+        let qwen4_gguf = is_qvar_builder && crate::utils::is_qwen4_arch_name(&arch);
+        let qkv_proj = if qwen4_gguf {
+            let col = |name, rows, sd| {
+                load_dense_gguf_linear(&vb, name, (rows, hidden_size), sd, dtype)
+                    .map(TensorParallelColumnLinear::new)
+            };
+            QkvProjection::Separate {
+                q_proj: col(
+                    "attn_q.weight",
+                    q_out_dim,
+                    shard(0, comm.rank(), world_size),
+                )?,
+                k_proj: col("attn_k.weight", num_kv_heads * head_dim, kv_shard)?,
+                v_proj: col("attn_v.weight", num_kv_heads * head_dim, kv_shard)?,
+            }
+        } else if kv_shared {
             QkvProjection::QOnly {
                 q_proj: TensorParallelColumnLinear::load_with_hints(
                     hidden_size,
@@ -597,19 +612,30 @@ impl Attention {
             }
         };
 
-        let o_proj = TensorParallelRowLinear::load_with_hints(
-            num_heads * head_dim,
-            hidden_size,
-            if is_qvar_builder {
-                vb.pp(key_map["o_proj"])
-            } else {
-                vb.pp("o_proj")
-            },
-            comm.clone(),
-            &config.quantization_config,
-            &config.quant,
-            dtype,
-        )?;
+        let o_proj = if qwen4_gguf {
+            let out = load_dense_gguf_linear(
+                &vb,
+                "attn_output.weight",
+                (hidden_size, num_heads * head_dim),
+                shard(1, comm.rank(), world_size),
+                dtype,
+            )?;
+            TensorParallelRowLinear::new(out, comm.clone(), dtype)
+        } else {
+            TensorParallelRowLinear::load_with_hints(
+                num_heads * head_dim,
+                hidden_size,
+                if is_qvar_builder {
+                    vb.pp(key_map["o_proj"])
+                } else {
+                    vb.pp("o_proj")
+                },
+                comm.clone(),
+                &config.quantization_config,
+                &config.quant,
+                dtype,
+            )?
+        };
 
         let norm_dtype = if is_qvar_builder
             || config.quant.is_some()

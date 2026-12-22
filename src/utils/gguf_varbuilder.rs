@@ -226,6 +226,56 @@ impl VarBuilder {
             .map(|info| info.shape.dims().to_vec())
     }
 
+    /// Map only the requested tensor. Embedding tables can exceed device memory.
+    pub(crate) fn mmap_root_matrix(
+        &self,
+        key: &str,
+    ) -> Result<(memmap2::Mmap, GgmlDType, usize, usize)> {
+        let name = key.to_string();
+        let idx = self.resolve_shard(&name)?;
+        let shards = self.shards.lock().unwrap();
+        let shard = &shards[idx];
+        let info = &shard.content.tensor_infos[&name];
+        let (rows, cols) = info.shape.dims2()?;
+        let dtype = info.ggml_dtype;
+        let overflow = || candle_core::Error::Msg(format!("invalid GGUF matrix extent for {name}"));
+        if rows == 0 || cols == 0 || cols % dtype.block_size() != 0 {
+            return Err(overflow());
+        }
+        let len = rows
+            .checked_mul(cols / dtype.block_size())
+            .and_then(|n| n.checked_mul(dtype.type_size()))
+            .ok_or_else(overflow)?;
+        let offset = shard
+            .content
+            .tensor_data_offset
+            .checked_add(info.offset)
+            .ok_or_else(overflow)?;
+        if offset.checked_add(len as u64).ok_or_else(overflow)? > shard.file.metadata()?.len() {
+            return Err(overflow());
+        }
+        // The checkpoint is opened read-only and must remain unchanged while in use.
+        let data = unsafe {
+            memmap2::MmapOptions::new()
+                .offset(offset)
+                .len(len)
+                .map(&shard.file)?
+        };
+        Ok((data, dtype, rows, cols))
+    }
+
+    pub(crate) fn metadata_value(
+        &self,
+        key: &str,
+    ) -> Result<candle_core::quantized::gguf_file::Value> {
+        self.shards.lock().unwrap()[0]
+            .content
+            .metadata
+            .get(key)
+            .cloned()
+            .ok_or_else(|| candle::Error::Msg(format!("Missing GGUF metadata {key}")))
+    }
+
     pub fn tensor_dtype(&self, key: &str) -> Option<GgmlDType> {
         let path = self.path(key);
         let shard_idx = self.tensor_to_shard.get(&path)?;

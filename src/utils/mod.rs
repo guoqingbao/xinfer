@@ -157,7 +157,7 @@ fn gguf_value_u32(v: &candle_core::quantized::gguf_file::Value) -> Option<u32> {
 
 pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
     ct: &candle_core::quantized::gguf_file::Content,
-    reader: &mut R,
+    _reader: &mut R,
 ) -> Result<Config> {
     let md_get = |s: &str| match ct.metadata.get(s) {
         None => candle_core::bail!("cannot find {s} in metadata"),
@@ -167,6 +167,7 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
 
     let head_count = md_get(format!("{arch}.attention.head_count").as_str())?.to_u32()? as usize;
     let canonical_arch = match arch.as_str() {
+        "qwen4exp" => "Qwen4ExpForCausalLM".to_string(),
         "qwen35" => "Qwen3_5ForConditionalGeneration".to_string(),
         "qwen35moe" => "Qwen3_5MoeForConditionalGeneration".to_string(),
         "qwen3vl" => "Qwen3VLForConditionalGeneration".to_string(),
@@ -198,8 +199,8 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
                 .and_then(|v| v.to_vec())
                 .ok()
                 .and_then(|arr| arr.first().and_then(gguf_value_u32));
-            if arch == "qwen35moe" {
-                Ok(0) //Qwen3.5 MoE has no MLP layer
+            if matches!(arch.as_str(), "qwen35moe" | "qwen4exp") {
+                Ok(0) // All decoder layers use MoE.
             } else if let Some(first) = per_layer {
                 Ok(first as usize)
             } else {
@@ -371,7 +372,7 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
 
     let head_dim = head_dim.unwrap_or(embedding_length / head_count);
 
-    let has_output_weight = ct.tensor(reader, "output.weight", &Device::Cpu).is_ok();
+    let has_output_weight = ct.tensor_infos.contains_key("output.weight");
 
     let rope_dim = md_get(format!("{arch}.rope.dimension_count").as_str());
     let partial_rotary_factor = if rope_dim.is_ok() {
@@ -446,7 +447,7 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
         }
     } else if matches!(
         arch.as_str(),
-        "qwen3moe" | "qwen2moe" | "qwen35moe" | "glm-dsa" | "deepseek2"
+        "qwen3moe" | "qwen2moe" | "qwen35moe" | "qwen4exp" | "glm-dsa" | "deepseek2"
     ) {
         let expert_feed_forward_length =
             md_get(format!("{arch}.expert_feed_forward_length").as_str())?.to_u32()? as usize;
@@ -707,7 +708,7 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
         }
 
         Some(json_obj.to_string())
-    } else if matches!(arch.as_str(), "qwen35" | "qwen35moe") {
+    } else if matches!(arch.as_str(), "qwen35" | "qwen35moe" | "qwen4exp") {
         let conv_kernel_size =
             md_get(format!("{arch}.ssm.conv_kernel").as_str())?.to_u32()? as usize;
         let num_k_heads = md_get(format!("{arch}.ssm.group_count").as_str())?.to_u32()? as usize;
@@ -719,20 +720,31 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
         } else {
             key_head_dim
         };
-        let full_attention_interval =
-            md_get(format!("{arch}.full_attention_interval").as_str())?.to_u32()? as usize;
-        Some(
-            serde_json::json!({
-                "architectures": [canonical_arch.clone()],
-                "linear_conv_kernel_dim": conv_kernel_size,
-                "linear_num_key_heads": num_k_heads,
-                "linear_num_value_heads": num_v_heads,
-                "linear_key_head_dim": key_head_dim,
-                "linear_value_head_dim": value_head_dim,
-                "full_attention_interval": full_attention_interval,
-            })
-            .to_string(),
-        )
+        let mut extra = serde_json::json!({
+            "architectures": [canonical_arch.clone()],
+            "linear_conv_kernel_dim": conv_kernel_size,
+            "linear_num_key_heads": num_k_heads,
+            "linear_num_value_heads": num_v_heads,
+            "linear_key_head_dim": key_head_dim,
+            "linear_value_head_dim": value_head_dim,
+        });
+        if arch == "qwen4exp" {
+            if num_k_heads == 0
+                || num_v_heads == 0
+                || inner_size == 0
+                || inner_size % num_v_heads != 0
+                || key_head_dim == 0
+                || conv_kernel_size == 0
+            {
+                candle_core::bail!("Invalid Qwen4 GGUF GDN dimensions");
+            }
+            gguf_helper::add_qwen4_config(ct, block_count, &mut extra)?;
+        } else {
+            extra["full_attention_interval"] = md_get(&format!("{arch}.full_attention_interval"))?
+                .to_u32()?
+                .into();
+        }
+        Some(extra.to_string())
     } else {
         None
     };
@@ -758,7 +770,7 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
         attention_bias: None,
         qkv_bias: None,
         attn_output_gate: None,
-        output_gate_type: None,
+        output_gate_type: (arch == "qwen4exp").then(|| "sigmoid".to_string()),
         attn_logit_softcapping: None,
         final_logit_softcapping: None,
         tie_word_embeddings: Some(!has_output_weight),
@@ -2081,7 +2093,15 @@ pub fn init_config_tokenizer(
             model_max_length: Some(context_length.unwrap_or(config.max_position_embeddings) as f64),
             add_bos_token: Some(bos.is_some()),
             add_eos_token: Some(eos.is_some()),
-            chat_template,
+            chat_template: if config
+                .architectures
+                .as_ref()
+                .is_some_and(|a| a.iter().any(|name| is_qwen4_arch_name(name)))
+            {
+                Some(QWEN_THINKING_CHAT_TEMPLATE.to_string())
+            } else {
+                chat_template
+            },
             bos_token: bos,
             eos_token: eos,
             eot_token: None,
@@ -2377,6 +2397,7 @@ pub fn get_arch_rope(
         ("Qwen4ExpForConditionalGeneration", false),
         ("qwen35", false),
         ("qwen35moe", false),
+        ("qwen4exp", false),
         ("qwen3vl", false),
         ("qwen3vlmoe", false),
         ("gemma3", false),
@@ -2419,7 +2440,8 @@ pub fn get_arch_rope(
         | "Qwen4ForConditionalGeneration"
         | "Qwen4MoeForCausalLM"
         | "Qwen4MoeForConditionalGeneration"
-        | "qwen4_exp" => (
+        | "qwen4_exp"
+        | "qwen4exp" => (
             ModelType::Qwen4,
             "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n".to_string(),
         ),
@@ -2904,6 +2926,103 @@ mod tests {
 
         assert_eq!(config.num_hidden_layers, 32);
         assert_eq!(config.mtp_num_hidden_layers, Some(1));
+    }
+
+    #[test]
+    fn gguf_qwen4_resolves_hybrid_layers_moe_and_ple() -> candle_core::Result<()> {
+        let mut metadata = HashMap::new();
+        for (key, value) in [
+            ("block_count", 3),
+            ("nextn_predict_layers", 1),
+            ("embedding_length", 2048),
+            ("context_length", 1048576),
+            ("attention.head_count", 16),
+            ("attention.head_count_kv", 2),
+            ("attention.key_length", 256),
+            ("attention.value_length", 256),
+            ("rope.dimension_count", 64),
+            ("ssm.time_step_rank", 32),
+            ("ssm.group_count", 16),
+            ("ssm.state_size", 128),
+            ("ssm.inner_size", 4096),
+            ("ssm.conv_kernel", 4),
+            ("hyper_connection.count", 4),
+            ("hyper_connection.low_rank", 256),
+            ("attention.indexer.head_count", 4),
+            ("attention.indexer.key_length", 128),
+            ("attention.indexer.top_k", 2048),
+            ("expert_count", 256),
+            ("expert_used_count", 8),
+            ("expert_feed_forward_length", 512),
+            ("expert_shared_feed_forward_length", 512),
+            ("ple.ngram_size", 3),
+            ("ple.heads_per_ngram", 8),
+            ("ple.conv_kernel", 4),
+            ("embedding_length_per_layer_input", 128),
+        ] {
+            metadata.insert(format!("qwen4exp.{key}"), Value::U32(value));
+        }
+        metadata.extend([
+            (
+                "general.architecture".into(),
+                Value::String("qwen4exp".into()),
+            ),
+            ("qwen4exp.rope.freq_base".into(), Value::F32(1e7)),
+            (
+                "qwen4exp.attention.layer_norm_rms_epsilon".into(),
+                Value::F32(1e-6),
+            ),
+            (
+                "qwen4exp.attention.recurrent_layers".into(),
+                Value::Array(vec![
+                    Value::Bool(true),
+                    Value::Bool(false),
+                    Value::Bool(false),
+                ]),
+            ),
+            (
+                "qwen4exp.attention.compress_ratios".into(),
+                Value::Array(vec![Value::I32(0), Value::I32(4), Value::I32(4)]),
+            ),
+            (
+                "qwen4exp.ple.layers".into(),
+                Value::Array(vec![Value::I32(1)]),
+            ),
+            (
+                "tokenizer.ggml.tokens".into(),
+                Value::Array(vec![Value::String("stop".into())]),
+            ),
+            ("tokenizer.ggml.eos_token_id".into(), Value::U32(0)),
+        ]);
+        let mut content = Content {
+            magic: VersionedMagic::GgufV3,
+            metadata,
+            tensor_infos: HashMap::new(),
+            tensor_data_offset: 0,
+        };
+        let mut reader = Cursor::new(Vec::<u8>::new());
+        let cfg = config_from_gguf(&content, &mut reader)?;
+        assert_eq!(cfg.num_hidden_layers, 2);
+        assert_eq!(cfg.mtp_num_hidden_layers, Some(1));
+        assert_eq!(cfg.partial_rotary_factor, Some(0.25));
+        assert_eq!(cfg.output_gate_type.as_deref(), Some("sigmoid"));
+        assert_eq!(cfg.moe_cfg.as_ref().unwrap().num_experts_per_tok, 8);
+        assert_eq!(
+            super::resolve_qwen4_layer_types(&cfg),
+            ["linear_attention", "qwen_sparse_attention"]
+        );
+        assert_eq!(super::resolve_qwen3_hybrid_config(&cfg).num_v_heads, 32);
+        let qwen4 = super::resolve_qwen4_config(&cfg)?;
+        assert_eq!(qwen4.hc_lowrank, 256);
+        let ple = qwen4.ple.unwrap();
+        assert_eq!(ple.layer_ids, [2]);
+        assert_eq!(ple.ple_embed_dim, 2048);
+        content.metadata.insert(
+            "qwen4exp.ple.layers".into(),
+            Value::Array(vec![Value::I32(2)]),
+        );
+        assert!(config_from_gguf(&content, &mut reader).is_err());
+        Ok(())
     }
 
     #[test]

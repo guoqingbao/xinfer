@@ -36,6 +36,44 @@ impl Qwen4HyperConnection {
     ) -> Result<Self> {
         let _ = comm;
         let hc_hidden = hc_count * hidden_size;
+        if vb.is_qvar_builder() {
+            // GGUF folds the unit offset into the norm and packs injection
+            // rows after the low-rank down projection.
+            let name = |suffix| format!("{prefix}_{suffix}.weight");
+            let hc_norm_weight = (vb.get(hc_hidden, &name("norm"))? - 1.)?.to_dtype(dtype)?;
+            let rows = if use_combine {
+                hc_lowrank + hc_count
+            } else {
+                hc_lowrank
+            };
+            let packed = vb
+                .get(
+                    (rows, hc_hidden),
+                    &name(if use_combine { "down_inject" } else { "down" }),
+                )?
+                .to_dtype(dtype)?;
+            let up = vb
+                .get((hc_hidden, hc_lowrank), &name("up"))?
+                .to_dtype(dtype)?;
+            let block_inject_weight = if use_combine {
+                Some(Linear::new(
+                    packed.narrow(0, hc_lowrank, hc_count)?,
+                    None,
+                    &None,
+                )?)
+            } else {
+                None
+            };
+            return Ok(Self {
+                hc_count,
+                hidden_size,
+                hc_norm_weight,
+                rms_norm_eps,
+                input_mix_weight_down: Linear::new(packed.narrow(0, 0, hc_lowrank)?, None, &None)?,
+                input_mix_weight_up: Linear::new(up, None, &None)?,
+                block_inject_weight,
+            });
+        }
         // HC weights are replicated on every TP rank. The HF tp_plan shards
         // input_mix_weight_down row-wise (split input), which would require an
         // all-reduce of the low-rank mix output; these matrices are tiny

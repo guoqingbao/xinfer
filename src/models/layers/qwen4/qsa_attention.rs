@@ -24,6 +24,7 @@ pub struct Qwen4QSAAttention {
     indexer_budget: usize,
     compress_ratio: usize,
     indexer_eps: f32,
+    rotary_dtype: DType,
     compressed_cache: Mutex<Option<Tensor>>,
     pending_accum: Mutex<Option<Tensor>>,
 }
@@ -58,28 +59,47 @@ impl Qwen4QSAAttention {
         let indexer_width = (qwen4.indexer_n_heads + qwen4.indexer_kv_heads)
             .checked_mul(qwen4.indexer_head_dim)
             .ok_or_else(|| candle_core::Error::Msg("Qwen4 QSA indexer width overflow".into()))?;
-        let index_qk_proj = ReplicatedLinear::load_no_bias(
-            config.hidden_size,
-            indexer_width,
-            vb.pp("indexer.index_qk_proj"),
-            &config.quantization_config,
-            &None,
-            dtype,
-        )?;
+        let gguf = vb.is_qvar_builder();
+        let index_qk_proj = if gguf {
+            let proj = |name, heads: usize| {
+                vb.get((heads * qwen4.indexer_head_dim, config.hidden_size), name)?
+                    .to_dtype(dtype)
+            };
+            let q = proj("indexer.q_proj.weight", qwen4.indexer_n_heads)?;
+            let k = proj("indexer.k_proj.weight", qwen4.indexer_kv_heads)?;
+            ReplicatedLinear::from_weight_bias(Tensor::cat(&[q, k], 0)?, None)?
+        } else {
+            ReplicatedLinear::load_no_bias(
+                config.hidden_size,
+                indexer_width,
+                vb.pp("indexer.index_qk_proj"),
+                &config.quantization_config,
+                &None,
+                dtype,
+            )?
+        };
         let indexer_eps = config.rms_norm_eps as f32;
         let q_norm = rms_norm(
             qwen4.indexer_head_dim,
             indexer_eps as f64,
-            vb.pp("indexer.q_layernorm"),
+            vb.pp(if gguf {
+                "indexer.q_norm"
+            } else {
+                "indexer.q_layernorm"
+            }),
             dtype,
-            true,
+            !gguf,
         )?;
         let k_norm = rms_norm(
             qwen4.indexer_head_dim,
             indexer_eps as f64,
-            vb.pp("indexer.k_layernorm"),
+            vb.pp(if gguf {
+                "indexer.k_norm"
+            } else {
+                "indexer.k_layernorm"
+            }),
             dtype,
-            true,
+            !gguf,
         )?;
 
         Ok(Self {
@@ -93,6 +113,12 @@ impl Qwen4QSAAttention {
             indexer_budget: qwen4.indexer_budget,
             compress_ratio: qwen4.indexer_compress_ratio,
             indexer_eps,
+            // The indexer shares the main attention's rotary tables.
+            rotary_dtype: if gguf || config.higher_precision_required() {
+                DType::F32
+            } else {
+                dtype
+            },
             compressed_cache: Mutex::new(None),
             pending_accum: Mutex::new(None),
         })
@@ -174,7 +200,10 @@ impl Qwen4QSAAttention {
             candle_core::Error::Msg("Qwen4 QSA decode requires device page tables".into())
         })?;
         let width = (self.indexer_heads + self.indexer_kv_heads) * self.indexer_head_dim;
-        let qk = self.index_qk_proj.forward(xs)?;
+        let qk = self
+            .index_qk_proj
+            .forward(xs)?
+            .to_dtype(self.rotary_dtype)?;
         if qk.dim(1)? != width {
             candle_core::bail!("Qwen4 QSA index projection has unexpected width");
         }
@@ -390,7 +419,10 @@ impl Qwen4QSAAttention {
         }
 
         let width = (self.indexer_heads + self.indexer_kv_heads) * self.indexer_head_dim;
-        let qk = self.index_qk_proj.forward(xs)?;
+        let qk = self
+            .index_qk_proj
+            .forward(xs)?
+            .to_dtype(self.rotary_dtype)?;
         if qk.dim(1)? != width {
             candle_core::bail!("Qwen4 QSA index projection has unexpected width");
         }

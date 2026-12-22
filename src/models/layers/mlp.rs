@@ -1,6 +1,6 @@
 use crate::models::layers::distributed::{
-    shard, Comm, MergedParallelColumnLinear, ReplicatedLinear, TensorParallelColumnLinear,
-    TensorParallelRowLinear,
+    load_dense_gguf_linear, shard, Comm, MergedParallelColumnLinear, ReplicatedLinear,
+    TensorParallelColumnLinear, TensorParallelRowLinear,
 };
 use crate::models::layers::{collect_key_map, VarBuilderX};
 use crate::utils::config::QuantConfig;
@@ -39,6 +39,42 @@ pub struct MLP {
 }
 
 impl MLP {
+    pub(crate) fn qwen4_shared_gguf(
+        vb: &VarBuilderX,
+        comm: Rc<Comm>,
+        hidden: usize,
+        width: usize,
+        dtype: DType,
+    ) -> Result<Self> {
+        let col = |name| {
+            load_dense_gguf_linear(
+                vb,
+                name,
+                (width, hidden),
+                shard(0, comm.rank(), comm.world_size()),
+                dtype,
+            )
+            .map(TensorParallelColumnLinear::new)
+        };
+        let gate_up_proj = GateUpProjection::Separate {
+            gate_proj: col("ffn_gate_shexp.weight")?,
+            up_proj: col("ffn_up_shexp.weight")?,
+        };
+        let down = load_dense_gguf_linear(
+            vb,
+            "ffn_down_shexp.weight",
+            (hidden, width),
+            shard(1, comm.rank(), comm.world_size()),
+            dtype,
+        )?;
+        Ok(Self {
+            gate_up_proj,
+            down_proj: TensorParallelRowLinear::new(down, comm, dtype),
+            activation: Activation::Silu,
+            swiglu_limit: 0.,
+        })
+    }
+
     /// Join GGUF gate/up rows on-device without changing their quantized
     /// bytes. One packed projection shares activation quantization and launch
     /// overhead while producing the same two logical outputs.
