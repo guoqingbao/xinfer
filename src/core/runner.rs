@@ -47,16 +47,97 @@ use attention_rs::InputMetadata;
 use candle_core::{DType, Device, Result, Tensor, D};
 use interprocess::local_socket::Stream as LocalStream;
 use parking_lot::RwLock;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// Cached sampling parameters computed once during prefill, reused during decode
+/// Resolved settings for a single sampling row.
 #[derive(Clone, Debug)]
 pub struct CachedSamplingParams {
     pub sampling: Sampling,
     pub frequency_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
+}
+
+impl CachedSamplingParams {
+    fn resolve(
+        params: &SamplingParams,
+        cfg: Option<&crate::utils::config::GenerationConfig>,
+    ) -> Self {
+        let sampling = if params.temperature.is_some()
+            || params.top_k.is_some_and(|k| k > 0)
+            || params.top_p.is_some_and(|p| p > 0. && p < 1.)
+        {
+            LogitsProcessor::get_strategy(params.temperature, params.top_k, params.top_p)
+        } else if let Some(cfg) = cfg
+            .filter(|cfg| cfg.temperature.is_some() && (cfg.top_k.is_some() || cfg.top_p.is_some()))
+        {
+            LogitsProcessor::get_strategy(cfg.temperature, cfg.top_k, cfg.top_p)
+        } else {
+            Sampling::TopKThenTopP {
+                k: 32,
+                p: 0.95,
+                temperature: 0.7,
+            }
+        };
+        Self {
+            sampling,
+            frequency_penalty: params
+                .frequency_penalty
+                .or_else(|| cfg.and_then(|c| c.frequency_penalty)),
+            presence_penalty: params
+                .presence_penalty
+                .or_else(|| cfg.and_then(|c| c.presence_penalty)),
+        }
+    }
+
+    fn has_penalty(&self) -> bool {
+        self.frequency_penalty.unwrap_or_default() != 0.
+            || self.presence_penalty.unwrap_or_default() != 0.
+    }
+}
+
+// Deliberate warmup: retain one extra token to distinguish exactly 128
+// generated tokens from a full sliding window after warmup.
+const PENALTY_WINDOW: usize = 128;
+
+#[derive(Default)]
+struct PenaltyHistory(VecDeque<u32>);
+
+impl PenaltyHistory {
+    fn push(&mut self, token: u32) {
+        if self.0.len() > PENALTY_WINDOW {
+            self.0.pop_front();
+        }
+        self.0.push_back(token);
+    }
+
+    fn context(&self) -> Vec<u32> {
+        if self.0.len() <= PENALTY_WINDOW {
+            Vec::new()
+        } else {
+            self.0.iter().skip(1).copied().collect()
+        }
+    }
+}
+
+fn append_prefill_slots(slots: &mut Vec<i64>, seq: &Sequence, count: usize) -> Result<()> {
+    let mut pos = seq.num_cached_tokens;
+    let end = pos + count;
+    while pos < end {
+        let page = seq.block_table.get(pos / seq.block_size).ok_or_else(|| {
+            candle_core::Error::msg(format!(
+                "Missing KV block for sequence {} at position {pos}",
+                seq.id
+            ))
+        })?;
+        let offset = pos % seq.block_size;
+        let n = (seq.block_size - offset).min(end - pos);
+        let start = i64::from(*page) * seq.block_size as i64 + offset as i64;
+        slots.extend(start..start + n as i64);
+        pos += n;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -194,8 +275,7 @@ pub struct ModelRunner {
     #[cfg(feature = "flashinfer")]
     pub(crate) flashinfer_kv_params: Option<FlashInferKvParams>,
     logit_processor: LogitsProcessor,
-    cached_sampling: RwLock<Option<CachedSamplingParams>>,
-    seq_tokens: RwLock<HashMap<usize, Vec<u32>>>,
+    seq_tokens: RwLock<HashMap<usize, PenaltyHistory>>,
     restored_prefix_sequences: RwLock<HashSet<usize>>,
     guided_decoding: GuidedDecoding,
     transfer: Option<Arc<Transfer>>,
@@ -321,10 +401,6 @@ impl ModelRunner {
             false
         };
         has_safetensors_mtp_weights || has_gguf_mtp_weights
-    }
-
-    fn sample_processed_logits(&self, logits: &Tensor, sampling: &Sampling) -> Result<Vec<u32>> {
-        self.logit_processor.sample_with_strategy(logits, sampling)
     }
 
     #[allow(unused)]
@@ -882,7 +958,6 @@ impl ModelRunner {
             #[cfg(feature = "flashinfer")]
             flashinfer_kv_params,
             logit_processor: LogitsProcessor::new(seed, temperature, top_k, top_p),
-            cached_sampling: RwLock::new(None),
             seq_tokens: RwLock::new(HashMap::new()),
             restored_prefix_sequences: RwLock::new(HashSet::new()),
             guided_decoding: GuidedDecoding::new(llg_factory),
@@ -1227,7 +1302,39 @@ impl ModelRunner {
             )?
         };
         drop(kv_guard);
-        let output_ids = self.sample(&logits, seqs, is_prefill)?;
+        let output_ids = match seqs {
+            Seqs::SeqRefs(rows) if is_prefill => {
+                let chunk = self.config.effective_prefill_chunk_size();
+                let finished =
+                    |s: &Sequence| s.num_cached_tokens + s.prefill_chunk_tokens(chunk) == s.len();
+                if rows.iter().all(|s| finished(s)) {
+                    self.sample(&logits, seqs, true)?
+                } else {
+                    let mut output = vec![0; rows.len()];
+                    let mut selected = Vec::new();
+                    let mut indices = Vec::new();
+                    for (i, &s) in rows.iter().enumerate() {
+                        if finished(s) {
+                            selected.push(s);
+                            indices.push(i as u32);
+                        }
+                    }
+                    if !selected.is_empty() {
+                        let ids = Tensor::from_slice(&indices, indices.len(), logits.device())?;
+                        let sampled = self.sample(
+                            &logits.index_select(&ids, 0)?,
+                            Seqs::SeqRefs(&selected),
+                            true,
+                        )?;
+                        for (i, token) in indices.into_iter().zip(sampled) {
+                            output[i as usize] = token;
+                        }
+                    }
+                    output
+                }
+            }
+            _ => self.sample(&logits, seqs, is_prefill)?,
+        };
         #[cfg(feature = "nvtx")]
         nvtx::range_pop!();
         Ok(output_ids)
@@ -1320,7 +1427,9 @@ impl ModelRunner {
     fn prepare_prefill(&self, seqs: &[&Sequence]) -> Result<(Tensor, Tensor, InputMetadata)> {
         let mut input_ids: Vec<u32> = Vec::new();
         let mut positions = Vec::new();
+        #[cfg(feature = "flashinfer")]
         let mut batch_indices_vec: Vec<u32> = Vec::new();
+        #[cfg(feature = "flashinfer")]
         let mut positions_vec: Vec<u32> = Vec::new();
         let mut prefill_tokens: Vec<usize> = Vec::new();
         let mut cu_seqlens_q = vec![0];
@@ -1330,16 +1439,15 @@ impl ModelRunner {
         let mut slot_mapping = Vec::new();
         let chunk_size = self.config.effective_prefill_chunk_size();
         let mut max_context_len = 0;
-        for (seq_idx, seq) in seqs.iter().enumerate() {
+        for (_seq_idx, seq) in seqs.iter().enumerate() {
             let num_tokens = seq.prefill_chunk_tokens(chunk_size);
             input_ids
                 .extend(&seq.token_ids[seq.num_cached_tokens..seq.num_cached_tokens + num_tokens]);
-            positions.extend(
-                (seq.num_cached_tokens as i64..(seq.num_cached_tokens + num_tokens) as i64)
-                    .collect::<Vec<_>>(),
-            );
+            positions
+                .extend(seq.num_cached_tokens as i64..(seq.num_cached_tokens + num_tokens) as i64);
+            #[cfg(feature = "flashinfer")]
             for pos in 0..num_tokens {
-                batch_indices_vec.push(seq_idx as u32);
+                batch_indices_vec.push(_seq_idx as u32);
                 positions_vec.push((seq.num_cached_tokens + pos) as u32);
             }
             prefill_tokens.push(num_tokens);
@@ -1358,31 +1466,12 @@ impl ModelRunner {
             max_seqlen_q = std::cmp::max(max_seqlen_q, seqlen_q);
             max_seqlen_k = std::cmp::max(max_seqlen_k, seqlen_k);
 
-            let mut slot_mapping_tokens: i64 = 0;
-            for i in seq.num_cached_blocks()..seq.num_blocks() {
-                let start = (seq.block_table[i] * self.config.block_size as u32) as i64;
-                let start = if i == seq.num_cached_blocks() {
-                    start + (seq.num_cached_tokens as i64 % self.config.block_size as i64)
-                } else {
-                    start
-                };
-                let end = start
-                    + std::cmp::min(
-                        num_tokens as i64 - slot_mapping_tokens,
-                        self.config.block_size as i64,
-                    );
-                slot_mapping.extend((start..end).collect::<Vec<i64>>());
-                slot_mapping_tokens += end - start;
-                if slot_mapping_tokens >= num_tokens as i64 {
-                    break;
-                }
-            }
+            append_prefill_slots(&mut slot_mapping, seq, num_tokens)?;
         }
 
-        assert!(
-            input_ids.len() > 0 && positions.len() > 0 && slot_mapping.len() > 0,
-            "Invalid inputs!"
-        );
+        if input_ids.is_empty() {
+            candle_core::bail!("Cannot prefill an empty batch");
+        }
         // Validate lengths
         if input_ids.len() != slot_mapping.len() {
             candle_core::bail!(
@@ -1550,11 +1639,12 @@ impl ModelRunner {
         let mamba_slot_mapping = self.prepare_mamba_slot_mapping(&sequence_ids_vec, true)?;
         let sequence_ids = Some(sequence_ids_vec);
         // Host block tables for V4 hybrid pages (CPU, prepared here — no D2H in forward).
-        let block_tables_host = Some(
-            seqs.iter()
-                .map(|s| s.block_table().to_vec())
-                .collect::<Vec<_>>(),
-        );
+        let block_tables_host =
+            matches!(self.model, Model::DeepSeekV4(_) | Model::Qwen4(_)).then(|| {
+                seqs.iter()
+                    .map(|s| s.block_table().to_vec())
+                    .collect::<Vec<_>>()
+            });
 
         let input_metadata = InputMetadata {
             is_prefill: true,
@@ -1611,7 +1701,7 @@ impl ModelRunner {
                     block_table.len()
                 );
             }
-            let active_block_table = block_table[..active_num_blocks].to_vec();
+            let active_block_table = &block_table[..active_num_blocks];
             let last_block_tokens = (seq_len - 1) % self.config.block_size + 1;
             let last_block = active_block_table[active_num_blocks - 1];
 
@@ -1629,12 +1719,21 @@ impl ModelRunner {
         let positions = Tensor::from_vec(positions, (length,), &self.device)?;
         let s_len = slot_mapping.len();
         let c_len = context_lens.len();
-        let max_context_len = context_lens.clone().into_iter().max().unwrap() as usize;
+        let max_context_len = context_lens
+            .iter()
+            .copied()
+            .max()
+            .ok_or_else(|| candle_core::Error::msg("Empty decode batch"))?
+            as usize;
 
         let slot_mapping = Tensor::from_vec(slot_mapping, (s_len,), &self.device)?;
         let context_lens_host = context_lens.clone();
         let context_lens = Tensor::from_vec(context_lens, (c_len,), &self.device)?;
-        let max_active_blocks = active_block_tables.iter().map(Vec::len).max().unwrap_or(0);
+        let max_active_blocks = active_block_tables
+            .iter()
+            .map(|bt| bt.len())
+            .max()
+            .unwrap_or(0);
         let mut flat_block_tables = Vec::with_capacity(seq_refs.len() * max_active_blocks);
         for block_table in &active_block_tables {
             flat_block_tables.extend_from_slice(block_table);
@@ -1750,7 +1849,8 @@ impl ModelRunner {
             mamba_slot_mapping,
             slot_mapping,
             block_tables: Some(block_tables),
-            block_tables_host: Some(active_block_tables.clone()),
+            block_tables_host: matches!(self.model, Model::DeepSeekV4(_) | Model::Qwen4(_))
+                .then(|| active_block_tables.iter().map(|bt| bt.to_vec()).collect()),
             context_lens_host: Some(context_lens_host),
             context_lens: Some(context_lens),
             cu_seqlens_q: None,
@@ -1778,216 +1878,112 @@ impl ModelRunner {
             Seqs::DecodeVec(v) => v.iter().map(|s| s.id()).collect(),
         };
 
-        // Get the batch size for deciding whether to use parallel sampling
-        let batch_size = match seqs {
-            Seqs::SeqRefs(seqs) => seqs.len(),
-            Seqs::DecodeVec(v) => v.len(),
-        };
-
-        // Compute and cache sampling params (including penalties) during prefill, reuse during decode
-        let cached_params = match (is_prefill, &seqs) {
-            // Prefill: compute sampling strategy and penalties, cache for decode phase
-            (true, Seqs::SeqRefs(seqs)) => {
-                // Check if generation_cfg has valid sampling params (temperature AND top_k/top_p)
-                let has_valid_sampling_cfg =
-                    self.config.generation_cfg.as_ref().map_or(false, |cfg| {
-                        cfg.temperature.is_some() && (cfg.top_k.is_some() || cfg.top_p.is_some())
-                    });
-                let user_params = &seqs[0].sampling_params;
-
-                // Log thinking parameter only from first rank to avoid duplicate logs in multi-GPU
-                if self.is_first_rank && seqs[0].num_cached_tokens == 0 {
-                    crate::log_info!(
-                        "User's thinking preference for reasoning models: {:?}",
-                        user_params.thinking
-                    );
-                }
-
-                // Determine frequency/presence penalties (user params > generation_cfg)
-                let gen_cfg_freq = self
-                    .config
-                    .generation_cfg
-                    .as_ref()
-                    .and_then(|c| c.frequency_penalty);
-                let gen_cfg_pres = self
-                    .config
-                    .generation_cfg
-                    .as_ref()
-                    .and_then(|c| c.presence_penalty);
-                let frequency_penalty = user_params.frequency_penalty.or(gen_cfg_freq);
-                let presence_penalty = user_params.presence_penalty.or(gen_cfg_pres);
-
-                let user_has_temperature = user_params.temperature.is_some();
-                let user_wants_greedy = matches!(user_params.temperature, Some(t) if t == 0.0);
-                let has_user_config = user_has_temperature
-                    || matches!(user_params.top_k, Some(k) if k > 0)
-                    || matches!(user_params.top_p, Some(p) if p > 0.0 && p < 1.0);
-
-                let sampling = if user_wants_greedy {
-                    if self.is_first_rank && seqs[0].num_cached_tokens == 0 {
-                        crate::log_warn!("Using greedy decoding (temperature=0.0)");
-                    }
-                    Sampling::ArgMax
-                } else if has_user_config {
-                    if self.is_first_rank && seqs[0].num_cached_tokens == 0 {
-                        crate::log_warn!(
-                            "Using user's sampling params: temp={:?}, top_k={:?}, top_p={:?}, freq_penalty={:?}, pres_penalty={:?}",
-                            user_params.temperature,
-                            user_params.top_k,
-                            user_params.top_p,
-                            frequency_penalty,
-                            presence_penalty
-                        );
-                    }
-                    LogitsProcessor::get_strategy(
-                        user_params.temperature,
-                        user_params.top_k,
-                        user_params.top_p,
-                    )
-                } else if has_valid_sampling_cfg {
-                    let cfg = self.config.generation_cfg.as_ref().unwrap();
-                    if self.is_first_rank && seqs[0].num_cached_tokens == 0 {
-                        crate::log_warn!(
-                            "Using sampling from generation_config: temp={:?}, top_k={:?}, top_p={:?}, freq_penalty={:?}, pres_penalty={:?}",
-                            cfg.temperature,
-                            cfg.top_k,
-                            cfg.top_p,
-                            frequency_penalty,
-                            presence_penalty
-                        );
-                    }
-                    LogitsProcessor::get_strategy(cfg.temperature, cfg.top_k, cfg.top_p)
-                } else {
-                    if self.is_first_rank && seqs[0].num_cached_tokens == 0 {
-                        crate::log_warn!(
-                            "No generation_config, using default sampling (temperature=0.7, top_k=32, top_p=0.95)"
-                        );
-                    }
-                    Sampling::TopKThenTopP {
-                        k: 32,
-                        p: 0.95,
-                        temperature: 0.7,
-                    }
-                };
-
-                let cached = CachedSamplingParams {
-                    sampling,
-                    frequency_penalty,
-                    presence_penalty,
-                };
-
-                // Cache for decode phase
-                *self.cached_sampling.write() = Some(cached.clone());
-                cached
-            }
-            // Decode or non-SeqRefs: use cached parameters
-            _ => self
-                .cached_sampling
-                .read()
-                .clone()
-                .unwrap_or(CachedSamplingParams {
-                    sampling: Sampling::TopKThenTopP {
-                        k: 32,
-                        p: 0.95,
-                        temperature: 0.7,
-                    },
-                    frequency_penalty: None,
-                    presence_penalty: None,
-                }),
-        };
-
-        // Apply penalties before LLG masking (matches vLLM/SGLang order).
-        // Grammar mask must override penalties cleanly for disallowed tokens.
-        let has_any_penalty =
-            cached_params.frequency_penalty.is_some() || cached_params.presence_penalty.is_some();
-
-        let logits = if !is_prefill && has_any_penalty {
-            let seq_tokens = self.seq_tokens.write();
-            let reference_tokens: Vec<Vec<u32>> = seq_ids
-                .iter()
-                .map(|id| {
-                    if let Some(tokens) = seq_tokens.get(&id) {
-                        if tokens.len() > 128 {
-                            tokens[tokens.len().saturating_sub(128)..].to_vec()
-                        } else {
-                            vec![]
-                        }
-                    } else {
-                        vec![]
-                    }
-                })
-                .collect();
-
-            self.logit_processor.apply_batch_repeat_penalty(
-                &logits,
-                vec![cached_params.frequency_penalty.unwrap_or(0.0); batch_size],
-                vec![cached_params.presence_penalty.unwrap_or(0.0); batch_size],
-                reference_tokens,
-            )?
-        } else {
-            logits.to_owned()
-        };
-
-        let guided_requests = guided_decoding_requests(&seqs, &seq_ids);
-        let guided_positions: Vec<usize> = guided_requests
-            .iter()
-            .enumerate()
-            .filter_map(|(index, request)| request.grammar.is_some().then_some(index))
+        let batch = seq_ids.len();
+        if batch == 0 || logits.dim(0)? != batch {
+            candle_core::bail!(
+                "Expected one logits row per sequence, got {:?} for {batch} sequences",
+                logits.dims()
+            );
+        }
+        // Keep the shared strategy on backends without batched mixed sampling.
+        // Always resolve from the current batch, never a previous prefill.
+        let mixed = cfg!(feature = "metal") && logits.device().is_metal();
+        let params: Vec<_> = (0..if mixed { batch } else { 1 })
+            .map(|i| {
+                CachedSamplingParams::resolve(
+                    sampling_params_for_batch_index(&seqs, i),
+                    self.config.generation_cfg.as_ref(),
+                )
+            })
             .collect();
-        let tokens = if guided_positions.is_empty() {
-            self.sample_processed_logits(&logits, &cached_params.sampling)?
-        } else {
-            let guided_indices = Tensor::from_vec(
-                guided_positions.iter().map(|&index| index as u32).collect(),
-                (guided_positions.len(),),
-                logits.device(),
-            )?;
-            let original_guided_logits = logits.index_select(&guided_indices, 0)?;
-            let guided_requests: Vec<_> = guided_positions
-                .iter()
-                .map(|&index| guided_requests[index])
-                .collect();
-            let (guided_logits, guided_step) = self
-                .guided_decoding
-                .apply(&original_guided_logits, &guided_requests)?;
-            let sample_logits = if guided_positions.len() == seq_ids.len() {
-                guided_logits
-            } else {
-                let guided_delta = (&guided_logits - &original_guided_logits)?;
-                logits.index_add(&guided_indices, &guided_delta, 0)?
+        let settings = |i: usize| &params[if mixed { i } else { 0 }];
+        if is_prefill && self.is_first_rank {
+            crate::log_info!(
+                "Sampling {batch} row(s), first strategy {:?}",
+                params[0].sampling
+            );
+        }
+        let has_any_penalty = params.iter().any(CachedSamplingParams::has_penalty);
+        let logits = if !is_prefill && has_any_penalty {
+            let reference_tokens = {
+                let history = self.seq_tokens.read();
+                seq_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| {
+                        history
+                            .get(id)
+                            .filter(|_| settings(i).has_penalty())
+                            .map(PenaltyHistory::context)
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
             };
-            let mut tokens =
-                self.sample_processed_logits(&sample_logits, &cached_params.sampling)?;
-            self.guided_decoding
-                .apply_fast_forward(&seq_ids, &mut tokens);
-            self.guided_decoding.commit(&seq_ids, &tokens, guided_step);
-            tokens
+            if reference_tokens.iter().all(Vec::is_empty) {
+                logits
+            } else {
+                self.logit_processor.apply_batch_repeat_penalty(
+                    &logits,
+                    (0..batch)
+                        .map(|i| settings(i).frequency_penalty.unwrap_or_default())
+                        .collect(),
+                    (0..batch)
+                        .map(|i| settings(i).presence_penalty.unwrap_or_default())
+                        .collect(),
+                    reference_tokens,
+                )?
+            }
+        } else {
+            logits
         };
+
+        let sample = |input: &Tensor| {
+            #[cfg(feature = "metal")]
+            if mixed
+                && params
+                    .iter()
+                    .skip(1)
+                    .any(|p| p.sampling != params[0].sampling)
+            {
+                let strategies = params
+                    .iter()
+                    .map(|p| p.sampling.clone())
+                    .collect::<Vec<_>>();
+                return self.logit_processor.sample_metal_batch(input, &strategies);
+            }
+            self.logit_processor
+                .sample_with_strategy(input, &params[0].sampling)
+        };
+        let tokens =
+            if (0..batch).any(|i| sampling_params_for_batch_index(&seqs, i).grammar.is_some()) {
+                // GuidedDecoding keeps unconstrained rows unchanged. Applying its
+                // mask directly also avoids subtracting and re-adding infinities.
+                let requests = guided_decoding_requests(&seqs, &seq_ids);
+                let (masked, guided_step) = self.guided_decoding.apply(&logits, &requests)?;
+                let mut tokens = sample(&masked)?;
+                self.guided_decoding
+                    .apply_fast_forward(&seq_ids, &mut tokens);
+                self.guided_decoding.commit(&seq_ids, &tokens, guided_step);
+                tokens
+            } else {
+                sample(&logits)?
+            };
 
         // Track tokens for sequences when penalties are enabled
         if has_any_penalty {
             let mut seq_tokens = self.seq_tokens.write();
-            for i in 0..seq_ids.len() {
-                if seq_tokens.contains_key(&seq_ids[i]) {
-                    seq_tokens
-                        .get_mut(&seq_ids[i])
-                        .expect("no entry")
-                        .push(tokens[i]);
-                } else {
-                    seq_tokens.insert(seq_ids[i], vec![tokens[i]].into());
+            for (i, &id) in seq_ids.iter().enumerate() {
+                if settings(i).has_penalty() {
+                    seq_tokens.entry(id).or_default().push(tokens[i]);
                 }
             }
         }
-
-        // Guided token commits are handled immediately after sampling.
         Ok(tokens)
     }
 
     pub fn finished(&self, id: usize) {
-        let mut seq_tokens = self.seq_tokens.write();
-        let _ = seq_tokens.remove(&id);
-        let mut restored = self.restored_prefix_sequences.write();
-        let _ = restored.remove(&id);
+        self.seq_tokens.write().remove(&id);
+        self.restored_prefix_sequences.write().remove(&id);
         self.guided_decoding.finish(id);
         if let Some(drafter) = self.dflash_drafter.as_ref() {
             drafter.clear_seq_hidden(id);
@@ -2278,6 +2274,34 @@ mod tests {
     use crate::core::sequence::DecodeSequence;
     use crate::utils::config::SamplingParams;
     use llguidance::api::TopLevelGrammar;
+
+    #[test]
+    fn penalty_window_preserves_warmup_and_bounds_storage() {
+        let mut history = super::PenaltyHistory::default();
+        for token in 0..128 {
+            history.push(token);
+            assert!(history.context().is_empty());
+        }
+        history.push(128);
+        assert_eq!(history.context(), (1..=128).collect::<Vec<_>>());
+        for token in 129..1000 {
+            history.push(token);
+        }
+        assert_eq!(history.0.len(), 129);
+        assert_eq!(history.context(), (872..1000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn unaligned_prefill_resumes_on_noncontiguous_pages() {
+        let mut seq = super::Sequence::new(vec![0; 11], 4, SamplingParams::default(), &None, -1);
+        seq.num_cached_tokens = 3;
+        seq.block_table = vec![7, 1, 9];
+        let mut slots = vec![];
+        super::append_prefill_slots(&mut slots, &seq, 8).unwrap();
+        assert_eq!(slots, [31, 4, 5, 6, 7, 36, 37, 38]);
+        seq.block_table.pop();
+        assert!(super::append_prefill_slots(&mut vec![], &seq, 8).is_err());
+    }
 
     fn decode_sequence(
         id: usize,

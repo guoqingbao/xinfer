@@ -39,6 +39,10 @@ xinfer --m AxionML/Qwen3.5-4B-NVFP4 --kvcache-dtype turbo4 --ui-server
 
 | Model | Batch Size | Output Tokens | Time (s) | Throughput (tokens/s) |
 |-------|------------|---------------|----------|----------------------|
+| Qwen3-0.6B (F16) | 32 | 2,048 | 1.80s | **1,139.68** |
+| Qwen3-0.6B (F16) | 16 | 1,024 | 1.57s | 650.57 |
+| Qwen3-0.6B (F16) | 4 | 256 | 1.33s | 192.77 |
+| Qwen3-0.6B (F16) | 1 | 64 | 1.22s | 52.46 |
 | Qwen3-0.6B (BF16) | 128 | 63,488 | 83.13s | **763.73** |
 | Qwen3-0.6B (BF16) | 32 | 15,872 | 23.53s | **674.43** |
 | Qwen3-0.6B (BF16) | 1 | 456 | 9.23s | 49.42 |
@@ -47,6 +51,8 @@ xinfer --m AxionML/Qwen3.5-4B-NVFP4 --kvcache-dtype turbo4 --ui-server
 | Qwen3.5-4B (Q3_K_M) | 1 | 1,592 | 69.04s | 23.06 |
 | Qwen3.5-2B (NVFP4) | 1 | 1,883 | 60.76s | 30.99 |
 | Qwen3.5-2B (NVFP4) | 2 | 3,942 | 81.96s | 48.10 |
+
+Qwen3-0.6B F16 results show median decode throughput over three runs with 64 output tokens per request. The BF16 runs used longer outputs.
 
 ## 📊 Performance Notes
 

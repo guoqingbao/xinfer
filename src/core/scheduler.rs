@@ -294,6 +294,13 @@ impl Scheduler {
                 break;
             }
 
+            if !scheduled_ids.is_empty()
+                && (seq.images.is_some() || self.running[pre_existing_running].images.is_some())
+            {
+                self.waiting.push_front(seq);
+                break;
+            }
+
             let effective_tokens = seq.prefill_chunk_tokens(chunk_size);
 
             if self.running.len() >= max_seqs_limit
@@ -306,8 +313,21 @@ impl Scheduler {
             }
 
             if seq.block_table.is_empty() {
+                let mut required_blocks = self.block_manager.required_blocks(&seq);
+                if skip_kv_blocked_prefills
+                    && self.running.is_empty()
+                    && self.block_manager.get_num_free_blocks() < required_blocks
+                {
+                    while self
+                        .block_manager
+                        .evict_prefix_cache_until_free(required_blocks)
+                        > 0
+                    {
+                        // Eviction can remove a prefix this row was using.
+                        required_blocks = self.block_manager.required_blocks(&seq);
+                    }
+                }
                 let free_blocks = self.block_manager.get_num_free_blocks();
-                let required_blocks = self.block_manager.required_blocks(&seq);
                 if free_blocks < required_blocks {
                     blocked_prefill_reason.get_or_insert("insufficient GPU KV blocks");
                     if skip_kv_blocked_prefills {
@@ -333,7 +353,8 @@ impl Scheduler {
             }
 
             seq.status = SequenceStatus::Running;
-            num_tokens += effective_tokens;
+            // Allocation may have reused prompt pages.
+            num_tokens += seq.prefill_chunk_tokens(chunk_size);
             self.running.push(seq);
             scheduled_ids.push(self.running.len() - 1); // index of newly pushed seq
         }
@@ -416,10 +437,6 @@ impl Scheduler {
             if seq.status == SequenceStatus::Finished {
                 continue;
             }
-            if !self.block_manager.can_append(&seq) {
-                // filter out seq that unable to acquire resources
-                continue;
-            }
             if is_pd_server && seq.status == SequenceStatus::Cached {
                 if let Ok(success) = self.block_manager.try_check_kvcache_release(seq.id) {
                     if success {
@@ -431,11 +448,33 @@ impl Scheduler {
                 }
                 continue;
             }
+            if !self.block_manager.can_append(seq) {
+                continue;
+            }
             self.block_manager.may_append(seq)?;
-            decode_ids.push(idx);
+            decode_ids.push(idx - pd_finished_ids.len());
         }
         if !pd_finished_ids.is_empty() {
             self.running.retain(|s| !pd_finished_ids.contains(&s.id));
+        }
+
+        #[cfg(not(feature = "cuda"))]
+        if decode_ids.is_empty()
+            && !self.is_pd_mode()
+            && !self.running.is_empty()
+            && self.block_manager.prefix_cache_blocks() == 0
+            && self.waiting.iter().all(|s| s.block_table.is_empty())
+            && self
+                .running
+                .iter()
+                .all(|s| !self.block_manager.can_append(s))
+        {
+            // Unified memory has no CPU swap pool. Fail just the newest
+            // blocked request so older requests can finish and free pages.
+            if let Some(id) = self.running.iter().map(|s| s.id).max() {
+                crate::log_error!("KV capacity exhausted, releasing blocked sequence {id}");
+                self.request_runner_release(id);
+            }
         }
 
         if decode_ids.is_empty() && (!self.waiting.is_empty() || !self.running.is_empty()) {
@@ -682,75 +721,54 @@ impl Scheduler {
                 continue;
             }
 
-            for &token in tokens {
-                if self.running[idx].sampling_params.mcp_mode.is_some() {
-                    let is_end = self.is_tool_call_end(token, idx);
-                    if is_end {
-                        crate::log_info!(
-                            "[Seq {}] Detected </tool_call> token {}, finishing for external handling",
-                            seq_id,
-                            token
-                        );
-                        let seq = &mut self.running[idx];
-                        seq.append_token(token);
-                        seq.is_tool_call_end = true;
-                        seq.status = SequenceStatus::Finished;
-                        let _ = self
-                            .block_manager
-                            .capture_mamba_prefix_state(seq, seq.len());
-                        self.block_manager.cache_sequence(seq);
-                        self.block_manager.deallocate(seq);
-                        break;
-                    }
-                }
-
-                let matched_stop_sequence_idx =
-                    self.stop_sequence_match_index(token, &self.running[idx]);
-                let hit_stop_sequence = matched_stop_sequence_idx.is_some();
+            let model_limit = self
+                .cfg
+                .max_model_len
+                .unwrap_or(self.cfg.max_kv_cache_tokens.max(1));
+            for (i, &token) in tokens.iter().enumerate() {
+                // Speculative verification leaves recurrent state at the end of the accepted run.
+                let last = i + 1 == tokens.len();
+                let seq = &self.running[idx];
+                let output_limit = seq.sampling_params.max_tokens.unwrap_or(16384);
+                let at_limit = seq.output_len() >= output_limit || seq.len() >= model_limit;
+                let tool_end = !at_limit
+                    && seq.sampling_params.mcp_mode == Some(true)
+                    && self.is_tool_call_end(token, idx);
+                let stop = self.stop_sequence_match_index(token, seq);
+                let eos = !seq.sampling_params.ignore_eos && self.eos_token_id.contains(&token);
                 let seq = &mut self.running[idx];
-
-                if hit_stop_sequence
-                    || (!seq.sampling_params.ignore_eos && self.eos_token_id.contains(&token))
-                    || seq.output_len() >= seq.sampling_params.max_tokens.unwrap_or(16384)
-                    || seq.len()
-                        > self
-                            .cfg
-                            .max_model_len
-                            .unwrap_or(self.cfg.max_kv_cache_tokens.max(1))
+                let computed = seq.len();
+                if !at_limit && (tool_end || (!eos && stop.is_none())) {
+                    seq.append_token(token);
+                    seq.is_tool_call_end = tool_end;
+                } else if let Some(index) = stop {
+                    seq.hit_stop_sequence = true;
+                    seq.stop_sequence = seq
+                        .sampling_params
+                        .stop_sequences
+                        .as_ref()
+                        .and_then(|stops| stops.get(index))
+                        .cloned();
+                }
+                if tool_end
+                    || eos
+                    || stop.is_some()
+                    || seq.output_len() >= output_limit
+                    || seq.len() >= model_limit
                 {
-                    if hit_stop_sequence {
-                        crate::log_info!(
-                            "[Seq {}] Detected stop sequence token {}, finishing",
-                            seq_id,
-                            token
-                        );
-                        seq.hit_stop_sequence = true;
-                        seq.stop_sequence = matched_stop_sequence_idx.and_then(|stop_idx| {
-                            seq.sampling_params
-                                .stop_sequences
-                                .as_ref()
-                                .and_then(|stops| stops.get(stop_idx))
-                                .cloned()
-                        });
-                    }
                     seq.status = SequenceStatus::Finished;
-                    let _ = self
-                        .block_manager
-                        .capture_mamba_prefix_state(seq, seq.len());
-                    self.block_manager.cache_sequence(seq);
+                    if last {
+                        self.block_manager.capture_mamba_prefix_state(seq, computed);
+                    }
+                    self.block_manager.cache_computed_prefix(seq, computed);
                     self.block_manager.deallocate(seq);
                     break;
-                } else {
-                    seq.append_token(token);
-                    if seq.len() % self.cfg.block_size == 1 && seq.len() > 1 {
-                        let _ = self.block_manager.may_append(seq);
-                    }
-                    if seq.len() % self.cfg.block_size == 0 {
-                        let _ = self
-                            .block_manager
-                            .capture_mamba_prefix_state(seq, seq.len());
-                    }
                 }
+                if last && computed % self.cfg.block_size == 0 {
+                    self.block_manager.capture_mamba_prefix_state(seq, computed);
+                }
+                // Decode scheduling allocates any missing page before the
+                // next forward. No speculative or duplicate reservation here.
             }
         }
     }
@@ -910,55 +928,57 @@ impl Scheduler {
         self.running.retain(|seq| seq.id != seq_id);
     }
 
-    #[allow(non_snake_case)]
-    pub fn filter_prefill_finished(
-        &mut self,
-        scheduled_ids: &Vec<usize>,
-    ) -> (Vec<usize>, Vec<usize>) {
-        let mut finished_seqs = Vec::new();
-        let mut remove_ids = Vec::new();
-        let mut chunked_info: Vec<(usize, usize, usize)> = Vec::new(); // (seq_id, cached, remain)
-        let mut chunk_finished_info: Vec<(usize, usize)> = Vec::new(); // (seq_id, total_len)
+    pub fn filter_prefill_finished(&mut self, scheduled_ids: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        let mut indices = Vec::new();
+        let mut finished_indices = Vec::new();
+        let mut chunked_info = Vec::new();
+        let mut chunk_finished_info = Vec::new();
         let chunk_size = self.cfg.effective_prefill_chunk_size();
-        for (i, id) in scheduled_ids.iter().enumerate() {
-            if *id < self.running.len() {
-                let seq = &self.running[*id];
-                let chunk_tokens = seq.prefill_chunk_tokens(chunk_size);
-                if chunk_tokens == 0 || seq.num_cached_tokens + chunk_tokens >= seq.len() {
-                    let _ = self
-                        .block_manager
-                        .capture_mamba_prefix_state(seq, seq.len());
-                    if seq.len() > chunk_size {
-                        chunk_finished_info.push((seq.id, seq.len()));
-                    }
-                    finished_seqs.push((i, seq.id));
-                } else {
-                    let _ = self
-                        .block_manager
-                        .capture_mamba_prefix_state(seq, seq.num_cached_tokens + chunk_tokens);
-                    remove_ids.push(seq.id);
-                    let mut seq = seq.clone();
-                    seq.num_cached_tokens += chunk_tokens;
-                    // The active mamba slot already contains the state at this
-                    // chunk boundary. Keep the captured snapshot available for
-                    // other requests, but do not force this in-progress request
-                    // to revalidate it on the next scheduling pass.
-                    seq.mamba_prefix_hash = None;
-                    if seq.active_mamba_prefix_warmup_target().is_none() {
-                        seq.clear_mamba_prefix_warmup();
-                    }
-                    seq.status = SequenceStatus::Waiting;
-                    chunked_info.push((
-                        seq.id,
-                        seq.num_cached_tokens,
-                        seq.len() - seq.num_cached_tokens,
-                    ));
-                    self.waiting.push_back(seq);
+        for (i, &idx) in scheduled_ids.iter().enumerate() {
+            let Some(seq) = self.running.get_mut(idx) else {
+                continue;
+            };
+            let processed = seq.num_cached_tokens + seq.prefill_chunk_tokens(chunk_size);
+            self.block_manager
+                .capture_mamba_prefix_state(seq, processed);
+            if processed >= seq.len() {
+                if seq.len() > chunk_size {
+                    chunk_finished_info.push((seq.id, seq.len()));
                 }
+                indices.push(i);
+                finished_indices.push(idx);
+            } else {
+                seq.num_cached_tokens = processed;
+                seq.mamba_prefix_hash = None;
+                if seq.active_mamba_prefix_warmup_target().is_none() {
+                    seq.clear_mamba_prefix_warmup();
+                }
+                seq.status = SequenceStatus::Waiting;
+                chunked_info.push((seq.id, processed, seq.len() - processed));
             }
         }
-
         if !chunked_info.is_empty() {
+            // Compact once. These rows already own KV pages and potentially
+            // live Mamba slots, so resume them before admitting fresh work.
+            let mut new_indices = Vec::with_capacity(self.running.len());
+            let mut next = 0;
+            let pending: Vec<_> = self
+                .running
+                .extract_if(.., |seq| {
+                    new_indices.push(next);
+                    let waiting = seq.status == SequenceStatus::Waiting;
+                    if !waiting {
+                        next += 1;
+                    }
+                    waiting
+                })
+                .collect();
+            for idx in &mut finished_indices {
+                *idx = new_indices[*idx];
+            }
+            for seq in pending.into_iter().rev() {
+                self.waiting.push_front(seq);
+            }
             let total_chunked: usize = chunked_info.iter().map(|(_, c, _)| *c).sum();
             let seq_details: Vec<String> = chunked_info
                 .iter()
@@ -982,12 +1002,6 @@ impl Scheduler {
             );
         }
 
-        self.running.retain(|s| !remove_ids.contains(&s.id));
-        let (indices, finished_ids): (Vec<usize>, Vec<usize>) = finished_seqs.into_iter().unzip();
-        let finished_indices: Vec<usize> = finished_ids
-            .iter()
-            .filter_map(|&target_id| self.running.iter().position(|seq| seq.id == target_id))
-            .collect();
         (indices, finished_indices)
     }
 

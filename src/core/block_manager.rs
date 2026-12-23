@@ -130,6 +130,9 @@ impl BlockManager {
     }
 
     fn allocate_fresh(&mut self, seq: &mut Sequence) -> Result<()> {
+        if self.free_block_ids.len() < seq.num_blocks() {
+            candle_core::bail!("Insufficient free KV blocks for prompt");
+        }
         seq.num_cached_tokens = 0;
         seq.mamba_prefix_hash = None;
         for _ in 0..seq.num_blocks() {
@@ -271,23 +274,18 @@ impl BlockManager {
     }
 
     pub fn can_append(&self, seq: &Sequence) -> bool {
-        let mut need_block: usize = 1;
-        if seq.len() % self.block_size != 0 {
-            need_block += 1;
-        }
-        self.free_block_ids.len() >= need_block
+        self.free_block_ids.len() >= seq.num_blocks().saturating_sub(seq.block_table.len())
     }
 
+    // Postprocessing, decode scheduling and speculative verification can
+    // all visit the same boundary. Charge only pages we don't already own.
     pub fn may_append(&mut self, seq: &mut Sequence) -> Result<()> {
-        let len_mod = seq.len() % self.block_size;
-        if len_mod == 1 {
-            //approaching next block
-            let block_id = self
-                .free_block_ids
-                .pop_front()
-                .ok_or_else(|| candle_core::Error::msg("No free blocks available, retry later!"))?;
-            self.allocate_block(block_id);
-            seq.block_table.push(block_id as u32);
+        if !self.can_append(seq) {
+            candle_core::bail!("No free blocks available, retry later!");
+        }
+        while seq.block_table.len() < seq.num_blocks() {
+            seq.block_table
+                .push(self.alloc_free_block().expect("capacity checked") as u32);
         }
         Ok(())
     }
@@ -451,6 +449,9 @@ impl BlockManager {
             }
         }
 
+        if self.free_block_ids.len() < seq.num_blocks().saturating_sub(matched_blocks) {
+            candle_core::bail!("Insufficient free KV blocks for uncached prompt suffix");
+        }
         let cached_tokens = matched_blocks * self.block_size;
         seq.mamba_prefix_warmup_tokens = None;
         if self.mamba_prefix_enabled && raw_matched_blocks > matched_blocks {
@@ -534,8 +535,10 @@ impl BlockManager {
             return None;
         }
         let processed_tokens = processed_tokens.min(seq.token_ids.len());
+        // Recurrent state includes every processed token. A partial page
+        // cannot be restored under the hash of the preceding full page.
         let full_blocks = processed_tokens / self.block_size;
-        if full_blocks == 0 {
+        if full_blocks == 0 || processed_tokens % self.block_size != 0 {
             return None;
         }
         // Keep prompt/prefill captures dense. During decode, capture only at
@@ -665,6 +668,11 @@ impl BlockManager {
     }
 
     pub fn cache_sequence(&mut self, seq: &Sequence) {
+        self.cache_computed_prefix(seq, seq.len());
+    }
+
+    // A sampled token has no KV entry until the next forward pass.
+    pub(super) fn cache_computed_prefix(&mut self, seq: &Sequence, computed: usize) {
         let Some(prefix_cache) = self.prefix_cache.as_mut() else {
             return;
         };
@@ -678,7 +686,7 @@ impl BlockManager {
             return;
         }
 
-        let tokens = &seq.token_ids;
+        let tokens = &seq.token_ids[..computed.min(seq.len())];
         let full_blocks = tokens.len() / self.block_size;
         if full_blocks == 0 {
             return;
@@ -1325,5 +1333,72 @@ impl BlockManager {
                 if swap_in { "in" } else { "out" }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool(blocks: usize) -> BlockManager {
+        BlockManager::new(
+            Arc::new(RwLock::new(RunnerType::Process(vec![]))),
+            blocks,
+            0,
+            4,
+            PrefixCacheConfig {
+                enabled: true,
+                max_cached_blocks: 4,
+            },
+            false,
+            1,
+        )
+    }
+
+    #[test]
+    fn boundary_allocation_is_idempotent_even_with_no_spare_pages() -> Result<()> {
+        let mut pool = pool(2);
+        let mut seq = Sequence::new(vec![1; 4], 4, Default::default(), &None, -1);
+        pool.may_append(&mut seq)?;
+        seq.append_token(2);
+        pool.may_append(&mut seq)?;
+        assert_eq!(pool.get_num_free_blocks(), 0);
+        for _ in 0..3 {
+            pool.may_append(&mut seq)?;
+            assert_eq!(seq.block_table, [0, 1]);
+            seq.append_token(2);
+        }
+        assert!(pool.can_append(&seq));
+        seq.append_token(3);
+        assert!(!pool.can_append(&seq));
+        assert!(pool.may_append(&mut seq).is_err());
+        pool.deallocate(&seq);
+        assert_eq!(pool.get_num_free_blocks(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn never_cache_an_uncomputed_final_token() -> Result<()> {
+        let mut pool = pool(2);
+        let mut seq = Sequence::new(vec![1; 7], 4, Default::default(), &None, -1);
+        pool.may_append(&mut seq)?;
+        seq.append_token(2);
+        pool.cache_computed_prefix(&seq, 7);
+        pool.deallocate(&seq);
+        assert_eq!(pool.prefix_cache_blocks(), 1);
+        assert_eq!(pool.get_num_free_blocks(), 1);
+        assert_eq!(pool.evict_prefix_cache_blocks(1), 1);
+        assert_eq!(pool.get_num_free_blocks(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_prompt_allocation_keeps_free_list_intact() {
+        let mut pool = pool(1);
+        let mut seq = Sequence::new(vec![1; 5], 4, Default::default(), &None, -1);
+        assert!(pool.allocate(&mut seq).is_err());
+        assert!(pool.allocate_without_prefix(&mut seq).is_err());
+        assert!(seq.block_table.is_empty());
+        assert_eq!(pool.get_num_free_blocks(), 1);
     }
 }

@@ -1,6 +1,6 @@
 //src/core/engine.rs
 use super::runner::{ModelRunner, RunnerType, Seqs};
-use super::scheduler::{Scheduler, KVCACHE_SWAP_THRESHOLD};
+use super::scheduler::Scheduler;
 use super::sequence::Sequence;
 use crate::core::scheduler::PD_PREFILL_STATUS_CHECK_COOLING_PERIOD;
 use crate::core::sequence::{DecodeSequence, SequenceStatus};
@@ -44,7 +44,7 @@ use rayon::iter::ParallelIterator;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
@@ -106,6 +106,7 @@ pub struct LLMEngine {
     last_check_throughput_time: usize,
     active_requests: HashSet<usize>,
     cancelled_sequences: Vec<usize>,
+    work_ready: Arc<tokio::sync::Notify>,
     stop_flag: Arc<AtomicBool>,
     has_vision: bool,
     model_name: String,
@@ -113,6 +114,27 @@ pub struct LLMEngine {
     pub tool_config: ToolConfig,
     pub img_cfg: Option<ImageProcessConfig>,
     pub guidance_tokens: GuidanceTokens,
+}
+
+enum ForwardInputs {
+    Prefill(Vec<Sequence>),
+    Decode(Vec<DecodeSequence>),
+}
+
+impl ForwardInputs {
+    fn into_request(self) -> MessageType {
+        match self {
+            Self::Prefill(rows) => MessageType::RunPrefill((rows, true)),
+            Self::Decode(rows) => MessageType::RunDecode((rows, false)),
+        }
+    }
+}
+
+impl Drop for LLMEngine {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        self.work_ready.notify_one();
+    }
 }
 
 impl LLMEngine {
@@ -587,6 +609,7 @@ impl LLMEngine {
             last_check_throughput_time: 0,
             active_requests: HashSet::new(),
             cancelled_sequences: Vec::new(),
+            work_ready: Arc::new(tokio::sync::Notify::new()),
             stop_flag: stop_flag.clone(),
             has_vision: config.is_multi_model.unwrap_or(false),
             model_type,
@@ -631,9 +654,12 @@ impl LLMEngine {
         image_idx: i32,
     ) -> Result<(usize, usize)> {
         let length = token_ids.len();
+        if length == 0 {
+            candle_core::bail!("Cannot generate from an empty token sequence");
+        }
         let raw_replay_token_ids = self.match_prompt_replay_candidate(&token_ids);
         if let Some(max_model_len) = self.econfig.max_model_len {
-            if length > max_model_len - 1 {
+            if length >= max_model_len {
                 candle_core::bail!(
                     "Inputs token length {} exceed max_model_len {}",
                     length,
@@ -652,10 +678,13 @@ impl LLMEngine {
         };
         let requested_max_tokens = max_tokens;
 
-        let max_model_len = self.econfig.max_model_len.unwrap_or(max_tokens);
+        let max_model_len = self
+            .econfig
+            .max_model_len
+            .unwrap_or(self.econfig.max_kv_cache_tokens);
         //we also need to consider prompt length
-        if length + max_tokens > max_model_len {
-            max_tokens = max_model_len - length;
+        if max_tokens > max_model_len.saturating_sub(length) {
+            max_tokens = max_model_len.saturating_sub(length);
             params.max_tokens = Some(max_tokens);
             log_warn!(
                 "Adjusted max_tokens to {} to fit within max_model_len {} (with prompt length {}, requested max_tokens {})",
@@ -724,9 +753,16 @@ impl LLMEngine {
         );
 
         let prompt_required_blocks = self.scheduler.block_manager.required_blocks(&seq);
-        let requested_decode_blocks = max_tokens.div_ceil(self.econfig.block_size);
+        // The last sampled token is returned without a further forward.
+        // Reuse the prompt's tail page before reserving more decode pages.
+        let extra_pages = |tokens: usize| {
+            (length + tokens.saturating_sub(1))
+                .div_ceil(self.econfig.block_size)
+                .saturating_sub(seq.num_blocks())
+        };
+        let requested_decode_blocks = extra_pages(max_tokens);
         let minimum_decode_budget_tokens = max_tokens.min(REQUEST_ADMISSION_DECODE_BUDGET_TOKENS);
-        let minimum_decode_blocks = minimum_decode_budget_tokens.div_ceil(self.econfig.block_size);
+        let minimum_decode_blocks = extra_pages(minimum_decode_budget_tokens);
         let mut target_required_blocks =
             prompt_required_blocks.saturating_add(requested_decode_blocks);
         let mut minimum_required_blocks =
@@ -798,6 +834,7 @@ impl LLMEngine {
             self.stream_decoders.insert(seq_id, boxed_decoder);
         }
         self.active_requests.insert(seq_id);
+        self.work_ready.notify_one();
         Ok((seq_id, length))
     }
 
@@ -1021,20 +1058,33 @@ impl LLMEngine {
             }
         }
         if !self.cancelled_sequences.is_empty() {
-            self.check_canceled(None);
+            self.check_canceled(Some("Insufficient resources to resume generation".into()));
         }
     }
 
     /// Phase 1: Schedule sequences and prepare data for the forward pass.
     /// Returns (scheduled_ids, is_prefill, cloned_sequences) or None if no work.
     pub fn prepare_step(&mut self) -> Result<Option<(Vec<usize>, bool, Vec<Sequence>)>> {
-        let (scheduled_ids, is_prefill) = match self.scheduler.schedule() {
-            Ok((ids, prefill)) => (ids, prefill),
-            Err(e) => {
-                crate::log_error!("[Scheduler] Schedule error: {:?}", e);
-                (vec![], true)
-            }
+        let Some((scheduled_ids, is_prefill)) = self.schedule_step()? else {
+            return Ok(None);
         };
+        let seqs = self.scheduler.get_sequences(&scheduled_ids);
+        let owned_seqs: Vec<Sequence> = seqs
+            .iter()
+            .map(|s| {
+                if is_prefill {
+                    s.clone_for_prefill_forward()
+                } else {
+                    (*s).clone()
+                }
+            })
+            .collect();
+        Ok(Some((scheduled_ids, is_prefill, owned_seqs)))
+    }
+
+    fn schedule_step(&mut self) -> Result<Option<(Vec<usize>, bool)>> {
+        self.check_canceled(None);
+        let (scheduled_ids, is_prefill) = self.scheduler.schedule()?;
         if scheduled_ids.is_empty() {
             return Ok(None);
         }
@@ -1052,7 +1102,7 @@ impl LLMEngine {
         }
 
         // Pre-allocate blocks for speculative verify positions before cloning sequences
-        if !is_prefill {
+        if !is_prefill && scheduled_ids.len() == 1 {
             if self.econfig.num_speculative_tokens.unwrap_or(0) > 0
                 && (crate::speculative::uses_builtin_mtp(&self.econfig)
                     || crate::speculative::uses_dflash(&self.econfig))
@@ -1063,18 +1113,35 @@ impl LLMEngine {
             }
         }
 
-        let seqs = self.scheduler.get_sequences(&scheduled_ids);
-        let owned_seqs: Vec<Sequence> = seqs
-            .iter()
-            .map(|s| {
-                if is_prefill {
-                    s.clone_for_prefill_forward()
-                } else {
-                    (*s).clone()
-                }
-            })
-            .collect();
-        Ok(Some((scheduled_ids, is_prefill, owned_seqs)))
+        Ok(Some((scheduled_ids, is_prefill)))
+    }
+
+    // Release the engine lock for inference without copying prompt, output
+    // history and image data on every decode step.
+    fn prepare_inputs(&mut self) -> Result<Option<(Vec<usize>, ForwardInputs)>> {
+        let Some((ids, prefill)) = self.schedule_step()? else {
+            return Ok(None);
+        };
+        let rows = self.scheduler.get_sequences(&ids);
+        let inputs = if prefill {
+            // Local runners can use the actual warmup boundary so a partial
+            // prompt never consumes a sample. IPC omits that field.
+            let local = matches!(&*self.runners.read(), RunnerType::Thread(_));
+            ForwardInputs::Prefill(
+                rows.into_iter()
+                    .map(|seq| {
+                        if local {
+                            seq.clone()
+                        } else {
+                            seq.clone_for_prefill_forward()
+                        }
+                    })
+                    .collect(),
+            )
+        } else {
+            ForwardInputs::Decode(rows.into_iter().map(DecodeSequence::new).collect())
+        };
+        Ok(Some((ids, inputs)))
     }
 
     /// Phase 2: Run the forward pass. Does NOT require the engine lock - only the runner lock.
@@ -1083,27 +1150,31 @@ impl LLMEngine {
         owned_seqs: &[Sequence],
         is_prefill: bool,
     ) -> Result<Vec<u32>> {
+        let inputs = if is_prefill {
+            ForwardInputs::Prefill(owned_seqs.to_vec())
+        } else {
+            ForwardInputs::Decode(owned_seqs.iter().map(DecodeSequence::new).collect())
+        };
+        Self::run_inputs(runners, inputs)
+    }
+
+    fn run_inputs(runners: &Arc<RwLock<RunnerType>>, inputs: ForwardInputs) -> Result<Vec<u32>> {
         match &mut *runners.write() {
-            RunnerType::Thread(model_runner) => {
-                let seq_refs: Vec<&Sequence> = owned_seqs.iter().collect();
-                model_runner.run(Seqs::SeqRefs(&seq_refs), is_prefill)
-            }
-            RunnerType::Process(ref mut runner_streams) => {
-                Self::run_forward_on_local_streams(runner_streams, owned_seqs, is_prefill)
+            RunnerType::Thread(model_runner) => match inputs {
+                ForwardInputs::Prefill(rows) => {
+                    let refs: Vec<_> = rows.iter().collect();
+                    model_runner.run(Seqs::SeqRefs(&refs), true)
+                }
+                ForwardInputs::Decode(rows) => model_runner.run(Seqs::DecodeVec(&rows), false),
+            },
+            RunnerType::Process(runner_streams) => {
+                Self::run_forward_on_local_streams(runner_streams, &inputs.into_request())
             }
             RunnerType::MultiNodeMaster {
-                ref mut local_streams,
-                ref mut remote_streams,
+                local_streams,
+                remote_streams,
             } => {
-                let request = if is_prefill {
-                    MessageType::RunPrefill((owned_seqs.to_vec(), true))
-                } else {
-                    let sequences = owned_seqs
-                        .iter()
-                        .map(|s| DecodeSequence::new(s))
-                        .collect::<Vec<_>>();
-                    MessageType::RunDecode((sequences, false))
-                };
+                let request = inputs.into_request();
                 let serialized =
                     bincode::serialize(&request).expect("Bincode serialization failed");
 
@@ -1116,8 +1187,7 @@ impl LLMEngine {
                 }
 
                 // Run on local runners (which also participate in the NCCL collective)
-                let result =
-                    Self::run_forward_on_local_streams(local_streams, owned_seqs, is_prefill);
+                let result = Self::run_forward_on_local_streams(local_streams, &request);
 
                 // Collect acks from remote workers
                 for tcp_stream in remote_streams.iter_mut() {
@@ -1148,19 +1218,8 @@ impl LLMEngine {
 
     fn run_forward_on_local_streams(
         runner_streams: &mut Vec<LocalStream>,
-        owned_seqs: &[Sequence],
-        is_prefill: bool,
+        request: &MessageType,
     ) -> Result<Vec<u32>> {
-        let request = if is_prefill {
-            MessageType::RunPrefill((owned_seqs.to_vec(), true))
-        } else {
-            let sequences = owned_seqs
-                .iter()
-                .map(|s| DecodeSequence::new(s))
-                .collect::<Vec<_>>();
-            MessageType::RunDecode((sequences, false))
-        };
-
         let cloned_streams: Vec<LocalStream> = runner_streams
             .iter_mut()
             .map(|s| s.try_clone().expect("clone failed"))
@@ -1169,8 +1228,7 @@ impl LLMEngine {
         let all_outputs: Result<Vec<Vec<u32>>> = cloned_streams
             .into_par_iter()
             .map(|mut stream| {
-                let msg = request.clone();
-                send_local(&mut vec![stream.try_clone()?], &msg, false)?;
+                send_local(&mut vec![stream.try_clone()?], request, false)?;
                 let response = receive_local(&mut stream, false)?;
 
                 match response {
@@ -1238,20 +1296,15 @@ impl LLMEngine {
     /// Returns Vec<Vec<u32>> where each inner vec contains all accepted tokens for that sequence.
     fn run_forward_mtp(
         runners: &Arc<RwLock<RunnerType>>,
-        owned_seqs: &[Sequence],
+        sequences: Vec<DecodeSequence>,
     ) -> Result<Vec<Vec<u32>>> {
         match &mut *runners.write() {
             RunnerType::Thread(model_runner) => {
-                let seq_refs: Vec<&Sequence> = owned_seqs.iter().collect();
-                model_runner.run_mtp_decode(Seqs::SeqRefs(&seq_refs))
+                model_runner.run_mtp_decode(Seqs::DecodeVec(&sequences))
             }
             RunnerType::Process(ref mut runner_streams) => {
                 use crate::runner::MessageType;
 
-                let sequences = owned_seqs
-                    .iter()
-                    .map(|s| DecodeSequence::new(s))
-                    .collect::<Vec<_>>();
                 let request = MessageType::RunDecodeMTP(sequences);
                 Self::run_mtp_on_local_streams(runner_streams, &request)
             }
@@ -1261,10 +1314,6 @@ impl LLMEngine {
             } => {
                 use crate::runner::MessageType;
 
-                let sequences = owned_seqs
-                    .iter()
-                    .map(|s| DecodeSequence::new(s))
-                    .collect::<Vec<_>>();
                 let request = MessageType::RunDecodeMTP(sequences);
                 let serialized =
                     bincode::serialize(&request).expect("Bincode serialization failed");
@@ -1316,18 +1365,13 @@ impl LLMEngine {
 
     fn run_forward_dflash(
         runners: &Arc<RwLock<RunnerType>>,
-        owned_seqs: &[Sequence],
+        sequences: Vec<DecodeSequence>,
     ) -> Result<Vec<Vec<u32>>> {
         match &mut *runners.write() {
             RunnerType::Thread(model_runner) => {
-                let seq_refs: Vec<&Sequence> = owned_seqs.iter().collect();
-                model_runner.run_dflash_decode(Seqs::SeqRefs(&seq_refs))
+                model_runner.run_dflash_decode(Seqs::DecodeVec(&sequences))
             }
             RunnerType::Process(runner_streams) => {
-                let sequences = owned_seqs
-                    .iter()
-                    .map(|sequence| DecodeSequence::new(sequence))
-                    .collect::<Vec<_>>();
                 let request = MessageType::RunDecodeDFlash(sequences);
                 Self::run_dflash_on_local_streams(runner_streams, &request)
             }
@@ -1335,10 +1379,6 @@ impl LLMEngine {
                 local_streams,
                 remote_streams,
             } => {
-                let sequences = owned_seqs
-                    .iter()
-                    .map(|sequence| DecodeSequence::new(sequence))
-                    .collect::<Vec<_>>();
                 let request = MessageType::RunDecodeDFlash(sequences);
                 let serialized =
                     bincode::serialize(&request).expect("Bincode serialization failed");
@@ -1370,62 +1410,25 @@ impl LLMEngine {
             );
         }
 
-        // `scheduled_ids` are indexes into scheduler.running, while
-        // `multi_output_ids` is dense and ordered by position in scheduled_ids.
-        // Keep that association explicit; a running index is not an output index.
-        let (indices, output_by_running_index) = if is_prefill {
-            let (indices, finished_indices) =
-                self.scheduler.filter_prefill_finished(&scheduled_ids);
+        // Keep the dense output order through prefill compaction.
+        let (indices, outputs) = if is_prefill {
+            let (positions, indices) = self.scheduler.filter_prefill_finished(&scheduled_ids);
             if indices.is_empty() {
                 self.check_canceled(None);
-                return Ok(0);
-            } else {
-                if indices.len() != finished_indices.len() {
-                    candle_core::bail!(
-                        "Prefill result mapping mismatch: {} output position(s), {} running sequence(s)",
-                        indices.len(),
-                        finished_indices.len()
-                    );
-                }
-                let wrapped: Vec<Vec<u32>> = indices
-                    .iter()
-                    .map(|&output_idx| {
-                        multi_output_ids.get(output_idx).cloned().ok_or_else(|| {
-                            candle_core::Error::msg(format!(
-                                "Prefill output index {} out of range for {} output row(s)",
-                                output_idx,
-                                multi_output_ids.len()
-                            ))
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-                self.scheduler.postprocess(&finished_indices, &wrapped);
-                let output_map = finished_indices
-                    .iter()
-                    .copied()
-                    .zip(wrapped)
-                    .collect::<HashMap<_, _>>();
-                (finished_indices, output_map)
+                return Ok(scheduled_ids.len());
             }
+            let mut rows = multi_output_ids;
+            let outputs = positions
+                .into_iter()
+                .map(|i| std::mem::take(&mut rows[i]))
+                .collect();
+            (indices, outputs)
         } else {
-            self.scheduler
-                .postprocess(&scheduled_ids, &multi_output_ids);
-            let output_map = scheduled_ids
-                .iter()
-                .copied()
-                .zip(multi_output_ids)
-                .collect::<HashMap<_, _>>();
-            (scheduled_ids, output_map)
+            (scheduled_ids, multi_output_ids)
         };
-
+        self.scheduler.postprocess(&indices, &outputs);
         let mut prefill_batch: Vec<(usize, usize, f32, bool)> = Vec::new();
-        for &idx in &indices {
-            let step_tokens = output_by_running_index.get(&idx).ok_or_else(|| {
-                candle_core::Error::msg(format!(
-                    "Missing forward output for running sequence index {}",
-                    idx
-                ))
-            })?;
+        for (&idx, step_tokens) in indices.iter().zip(&outputs) {
             let sq = self.scheduler.get_running(idx);
             if let Some(s) = sq {
                 let seq_id = s.id;
@@ -1447,31 +1450,24 @@ impl LLMEngine {
                                 decode_finish_time
                             };
 
-                            if s.is_tool_call_end {
+                            // Limit and tool-call termination may append tokens in
+                            // this very step. EOS and stop markers append nothing.
+                            let previous = self.decode_length.get(&seq_id).copied().unwrap_or(0);
+                            let appended = &s.output_ids[previous.min(s.output_len())..];
+                            let replay =
+                                self.seq_prompt_replays.remove(&seq_id).unwrap_or_default();
+                            for tok in replay.into_iter().chain(appended.iter().copied()) {
                                 if *request_type == RequestType::Stream {
-                                    if let Some(decoder) = self.stream_decoders.get_mut(&seq_id) {
-                                        if let Some(tok) = decoder.step(s.last_token)? {
-                                            let _ = sender
-                                                .try_send(StreamItem::Token(tok, s.last_token));
-                                        }
-                                    }
-                                } else {
-                                    let _ = sender.try_send(StreamItem::TokenID(s.last_token));
-                                }
-                            }
-
-                            if *request_type == RequestType::Stream {
-                                let num_appended = s.output_ids.len()
-                                    - self.decode_length.get(&seq_id).copied().unwrap_or(0);
-                                let tokens_to_stream =
-                                    &step_tokens[..num_appended.min(step_tokens.len())];
-                                for &tok in tokens_to_stream {
                                     if let Some(decoder) = self.stream_decoders.get_mut(&seq_id) {
                                         if let Some(text) = decoder.step(tok)? {
                                             let _ = sender.try_send(StreamItem::Token(text, tok));
                                         }
                                     }
+                                } else {
+                                    let _ = sender.try_send(StreamItem::TokenID(tok));
                                 }
+                            }
+                            if *request_type == RequestType::Stream {
                                 let _ = sender.try_send(StreamItem::Done((
                                     prompt_start_time,
                                     decode_start_time,
@@ -1492,18 +1488,14 @@ impl LLMEngine {
                     }
 
                     self.stream_senders.remove(&seq_id);
+                    self.request_types.remove(&seq_id);
                     self.stream_decoders.remove(&seq_id);
-                    if let Some(_) = self.active_requests.get(&seq_id) {
-                        self.active_requests.remove(&seq_id);
-                    }
+                    self.active_requests.remove(&seq_id);
                     self.decode_start_times.remove(&seq_id);
                     self.decode_length.remove(&seq_id);
                     self.seq_prefilled_reasoning_end.remove(&seq_id);
                     self.seq_prompt_replays.remove(&seq_id);
                     let _ = self.notify_runner_finished(seq_id);
-                    if self.econfig.server_mode.unwrap_or(true) {
-                        self.scheduler.print_free_blocks();
-                    }
                 } else {
                     if !self.decode_start_times.contains_key(&seq_id) {
                         let cur_time = SystemTime::now()
@@ -1511,22 +1503,19 @@ impl LLMEngine {
                             .expect("Time went backwards")
                             .as_millis() as usize;
                         self.decode_start_times.insert(seq_id, cur_time);
-                        self.decode_length.insert(seq_id, 1);
 
-                        let time_costs = cur_time - s.created_time();
+                        let time_costs = cur_time.saturating_sub(s.created_time());
                         if time_costs / 100 > 0 && s.len() > 0 {
                             prefill_batch.push((
                                 seq_id,
-                                s.len(),
+                                s.len().saturating_sub(s.output_len()),
                                 time_costs as f32 / 1000f32,
                                 s.num_cached_tokens > 0,
                             ));
                         }
                     }
 
-                    if let Some(length) = self.decode_length.get_mut(&seq_id) {
-                        *length = s.output_len();
-                    }
+                    self.decode_length.insert(seq_id, s.output_len());
 
                     let mut token_ids = if step_tokens.len() > 1 {
                         step_tokens.to_vec()
@@ -1595,32 +1584,11 @@ impl LLMEngine {
                 );
             }
         }
-        self.scheduler.clear_finished();
-
-        if indices.is_empty()
-            && self.scheduler.kv_cache_usage_percent() > KVCACHE_SWAP_THRESHOLD + 0.01f32
-        {
-            if !self.try_release_cache(0) {
-                if let Some(oldest_seq_id) = self.active_requests.clone().iter().min() {
-                    crate::log_error!(
-                        "Unable to schedule task(s), drop the oldest active request (seq_id: {:?})",
-                        oldest_seq_id
-                    );
-                    self.cancelled_sequences.push(*oldest_seq_id);
-                    self.check_canceled(Some(
-                        "Unable to schedule task(s), this request has been dropped!".to_string(),
-                    ));
-                }
-                if self.scheduler.kv_cache_usage_percent() > 0.99f32 {
-                    self.free_resources();
-                }
-            }
-        } else {
-            self.check_canceled(None);
-        }
         if self.econfig.server_mode.unwrap_or(true) {
             self.may_print_decoding_throughput(&indices);
         }
+        self.scheduler.clear_finished();
+        self.check_canceled(None);
         Ok(indices.len())
     }
 
@@ -1642,21 +1610,15 @@ impl LLMEngine {
                 self.scheduler.cancel(seq_id);
                 // Ensure model-side per-sequence state (e.g., Qwen3.5 Mamba cache slot) is released.
                 let _ = self.notify_runner_finished(seq_id);
-                if let Some(_) = self.active_requests.get(&seq_id) {
-                    self.active_requests.remove(&seq_id);
-                }
+                self.active_requests.remove(&seq_id);
+                self.request_types.remove(&seq_id);
+                self.decode_length.remove(&seq_id);
                 self.stream_decoders.remove(&seq_id);
                 self.decode_start_times.remove(&seq_id);
                 self.seq_prefilled_reasoning_end.remove(&seq_id);
                 self.seq_prompt_replays.remove(&seq_id);
-                if let Some(r) = &reason {
-                    if let Some(sender) = self.stream_senders.get_mut(&seq_id) {
-                        if let Some(request_type) = self.request_types.get(&seq_id) {
-                            if *request_type == RequestType::Stream {
-                                let _ = sender.try_send(StreamItem::Error(r.clone()));
-                            }
-                        }
-                    }
+                if let (Some(r), Some(sender)) = (&reason, self.stream_senders.get(&seq_id)) {
+                    let _ = sender.try_send(StreamItem::Error(r.clone()));
                 }
                 self.stream_senders.remove(&seq_id);
             }
@@ -1674,7 +1636,7 @@ impl LLMEngine {
             .duration_since(UNIX_EPOCH)
             .expect("Time went backwards")
             .as_millis() as usize;
-        if cur_time - self.last_check_throughput_time < 10000 {
+        if cur_time.saturating_sub(self.last_check_throughput_time) < 10000 {
             return;
         }
         self.last_check_throughput_time = cur_time;
@@ -1689,14 +1651,14 @@ impl LLMEngine {
                     total_decoded_length += length;
                 }
                 if let Some(start_time) = self.decode_start_times.get(&seq.id) {
-                    total_decoded_time_costs += cur_time - start_time;
+                    total_decoded_time_costs += cur_time.saturating_sub(*start_time);
                 }
                 seq_ids.push(seq.id);
             }
         }
 
         if total_decoded_length > 0 && total_decoded_time_costs / 1000 > 0 {
-            let avg_throughput = total_decoded_length / (total_decoded_time_costs / 1000);
+            let avg_throughput = total_decoded_length * 1000 / total_decoded_time_costs;
             crate::log_info!(
                 "Decoding: {} active request(s) [Seq: {:?}], avg. {} tokens/s per request (total: {} tokens/s)",
                 active_indices.len(),
@@ -1868,15 +1830,29 @@ impl LLMEngine {
             if let Some(ref l) = logger {
                 l.log_prompt(&pp.prompt);
             }
-            let (seq_id, prompt_length, rx) = self.add_request_pretokenized(
+            match self.add_request_pretokenized(
                 &pp.params,
                 &pp.prompt,
                 pp.token_ids,
                 RequestType::Completion,
                 &images,
                 pp.image_idx,
-            )?;
-            receivers.push((seq_id, prompt_length, rx));
+            ) {
+                Ok(receiver) => receivers.push(receiver),
+                Err(err) => {
+                    // The write lock is still held. None of the earlier
+                    // rows in this batch has reached a runner yet.
+                    for (id, _, _) in receivers {
+                        self.scheduler.cancel(id);
+                        self.active_requests.remove(&id);
+                        self.stream_senders.remove(&id);
+                        self.request_types.remove(&id);
+                        self.seq_prefilled_reasoning_end.remove(&id);
+                        self.seq_prompt_replays.remove(&id);
+                    }
+                    return Err(err);
+                }
+            }
         }
         Ok(receivers)
     }
@@ -1886,34 +1862,17 @@ impl LLMEngine {
         tokenizer: Arc<Tokenizer>,
         logger: Option<Arc<ChatCompletionLogger>>,
     ) -> Result<Vec<GenerationOutput>> {
-        let decoded_tokens = Arc::new(AtomicUsize::new(0));
-        let decode_start_time = Arc::new(AtomicUsize::new(0));
-
         // Create futures for each receiver (do NOT spawn detached tasks)
         let tasks = receivers
             .into_iter()
             .map(|(seq_id, prompt_length, mut rx)| {
-                let decoded_tokens = decoded_tokens.clone();
-                let decode_start_time_clone = decode_start_time.clone();
                 let tokenizer = Arc::clone(&tokenizer);
                 let logger = logger.clone();
                 async move {
                     let mut output: Option<GenerationOutput> = None;
-                    let mut collected_token_ids: Vec<u32> = Vec::new();
 
                     // Initialize decoder for incremental logging if needed
-                    let mut decoder = if logger.is_some() {
-                        let tokenizer_clone = tokenizer.as_ref().clone();
-                        let leaked: &'static _ = Box::leak(Box::new(tokenizer_clone));
-                        let decoder = leaked.decode_stream(true);
-                        let wrapped = super::StreamWithTokenizer {
-                            _tokenizer: unsafe { Box::from_raw(leaked as *const _ as *mut _) },
-                            stream: decoder,
-                        };
-                        Some(Box::new(wrapped) as Box<dyn super::DecodeStreamTrait + Send + Sync>)
-                    } else {
-                        None
-                    };
+                    let mut decoder = logger.as_ref().map(|_| tokenizer.decode_stream(true));
 
                     while let Some(msg) = rx.recv().await {
                         match msg {
@@ -1927,7 +1886,7 @@ impl LLMEngine {
                                 let decoded_len = decoded_ids.len();
                                 let decode_output = tokenizer
                                     .decode(&decoded_ids, true)
-                                    .expect("unable to decode!");
+                                    .map_err(|e| candle_core::Error::msg(e.to_string()))?;
 
                                 output = Some(GenerationOutput {
                                     seq_id,
@@ -1941,26 +1900,8 @@ impl LLMEngine {
                                 });
                                 break;
                             }
-                            StreamItem::Token(_, _) => {
-                                decoded_tokens.fetch_add(1, Ordering::Relaxed);
-
-                                decode_start_time_clone
-                                    .compare_exchange(
-                                        0,
-                                        SystemTime::now()
-                                            .duration_since(UNIX_EPOCH)
-                                            .unwrap()
-                                            .as_millis()
-                                            as usize,
-                                        Ordering::SeqCst,
-                                        Ordering::SeqCst,
-                                    )
-                                    .ok();
-                            }
+                            StreamItem::Token(_, _) => {}
                             StreamItem::TokenID(id) => {
-                                decoded_tokens.fetch_add(1, Ordering::Relaxed);
-                                collected_token_ids.push(id);
-
                                 if let Some(d) = decoder.as_mut() {
                                     if let Ok(Some(text)) = d.step(id) {
                                         if let Some(l) = &logger {
@@ -1968,42 +1909,30 @@ impl LLMEngine {
                                         }
                                     }
                                 }
-
-                                decode_start_time_clone
-                                    .compare_exchange(
-                                        0,
-                                        SystemTime::now()
-                                            .duration_since(UNIX_EPOCH)
-                                            .unwrap()
-                                            .as_millis()
-                                            as usize,
-                                        Ordering::SeqCst,
-                                        Ordering::SeqCst,
-                                    )
-                                    .ok();
                             }
                             StreamItem::Done(_) => {
                                 crate::log_info!("Sequence [seq_id {}] finished!", seq_id);
                                 break;
                             }
                             StreamItem::Error(e) => {
-                                crate::log_error!("Error in Seq {}: {}", seq_id, e);
-                                break;
+                                candle_core::bail!("Error in sequence {seq_id}: {e}");
                             }
                         }
                     }
 
-                    output
+                    output.ok_or_else(|| {
+                        candle_core::Error::msg(format!(
+                            "Sequence {seq_id} closed before completion"
+                        ))
+                    })
                 }
             });
 
         // Wait for all decoding tasks
         let outputs = join_all(tasks).await;
 
-        // Collect successful outputs
-        let results: Vec<_> = outputs.into_iter().filter_map(|r| r).collect();
-
-        Ok(results)
+        // Never silently shift responses into the wrong batch positions.
+        outputs.into_iter().collect()
     }
 
     pub fn free_resources(&mut self) {
@@ -2330,8 +2259,9 @@ impl LLMEngine {
 
     pub fn start_engine(engine: Arc<RwLock<Self>>) {
         GLOBAL_RT.spawn(async move {
-            let engine = engine.clone();
-            let (is_pd_server, runners, mtp_enabled, dflash_enabled) = {
+            let weak_engine = Arc::downgrade(&engine);
+            let mut engine = engine;
+            let (is_pd_server, runners, mtp_enabled, dflash_enabled, work_ready) = {
                 let guard = engine.read();
                 let has_mtp = crate::speculative::uses_builtin_mtp(&guard.econfig);
                 let has_dflash = crate::speculative::uses_dflash(&guard.econfig);
@@ -2340,6 +2270,7 @@ impl LLMEngine {
                     guard.runners.clone(),
                     has_mtp,
                     has_dflash,
+                    guard.work_ready.clone(),
                 )
             };
             loop {
@@ -2349,7 +2280,14 @@ impl LLMEngine {
                 };
 
                 if idle {
-                    tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+                    // Waiting must not keep an unused model resident. Notify
+                    // retains a permit if admission races the idle check.
+                    drop(engine);
+                    work_ready.notified().await;
+                    let Some(active) = weak_engine.upgrade() else {
+                        break;
+                    };
+                    engine = active;
                     continue;
                 }
 
@@ -2358,44 +2296,40 @@ impl LLMEngine {
                 // Phase 1: Schedule (engine lock held briefly)
                 let prep = {
                     let mut guard = engine.write();
-                    match guard.prepare_step() {
+                    match guard.prepare_inputs() {
                         Ok(p) => p,
                         Err(e) => {
                             crate::log_error!("[Engine Loop] Prepare error: {:?}", e);
-                            if !guard.cancel_all_with_reason(Some(e.to_string())) {
-                                std::process::exit(1);
-                            }
+                            guard.cancel_all_with_reason(Some(e.to_string()));
                             None
                         }
                     }
                 };
                 // Engine lock released -- server can accept new requests during forward pass
 
-                if let Some((scheduled_ids, is_prefill, owned_seqs)) = prep {
-                    let use_dflash = dflash_enabled && !is_prefill && owned_seqs.len() == 1;
-                    let use_mtp =
-                        !use_dflash && mtp_enabled && !is_prefill && owned_seqs.len() == 1;
-                    let prefill_trace = is_prefill.then(|| {
-                        (
-                            owned_seqs.iter().map(|seq| seq.id).collect::<Vec<_>>(),
-                            Instant::now(),
-                        )
-                    });
-                    if let Some((seq_ids, _)) = &prefill_trace {
-                        crate::log_info!(
-                            "Dispatching prefill for {} sequence(s) {:?}",
-                            owned_seqs.len(),
-                            seq_ids
-                        );
-                    }
-
-                    let forward_result: Result<Vec<Vec<u32>>> = if use_mtp {
-                        Self::run_forward_mtp(&runners, &owned_seqs)
-                    } else if use_dflash {
-                        Self::run_forward_dflash(&runners, &owned_seqs)
-                    } else {
-                        Self::run_forward(&runners, &owned_seqs, is_prefill)
-                            .map(|ids| ids.into_iter().map(|t| vec![t]).collect())
+                if let Some((scheduled_ids, inputs)) = prep {
+                    let is_prefill = matches!(inputs, ForwardInputs::Prefill(_));
+                    let prefill_trace = match &inputs {
+                        ForwardInputs::Prefill(rows) => {
+                            let ids = rows.iter().map(|s| s.id).collect::<Vec<_>>();
+                            crate::log_info!(
+                                "Dispatching prefill for {} sequence(s) {:?}",
+                                rows.len(),
+                                ids
+                            );
+                            Some((ids, Instant::now()))
+                        }
+                        _ => None,
+                    };
+                    let forward_result: Result<Vec<Vec<u32>>> = match inputs {
+                        ForwardInputs::Decode(rows) if dflash_enabled && rows.len() == 1 => {
+                            Self::run_forward_dflash(&runners, rows)
+                        }
+                        ForwardInputs::Decode(rows) if mtp_enabled && rows.len() == 1 => {
+                            Self::run_forward_mtp(&runners, rows)
+                        }
+                        inputs => Self::run_inputs(&runners, inputs)
+                            .map(|ids| ids.into_iter().map(|t| vec![t]).collect()),
                     };
                     if let Some((seq_ids, started)) = &prefill_trace {
                         crate::log_info!(
