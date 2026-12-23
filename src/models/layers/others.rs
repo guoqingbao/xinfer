@@ -12,7 +12,7 @@ pub struct NormX {
     v4_weight: Option<Tensor>,
     v4_eps: f32,
     dtype: DType,
-    /// Effective F32 RMSNorm weight for the fused CUDA kernel.  Set only for
+    /// Effective F32 RMSNorm weight for the fused CUDA and Metal kernels.  Set only for
     /// RMSNorm modules whose weight is F32, which is how quantized models keep
     /// norm statistics in F32 while activations stay BF16/F16.
     fused_weight: Option<Tensor>,
@@ -61,8 +61,44 @@ impl NormX {
         Ok((normed, sum))
     }
 
-    /// One-launch RMSNorm for CUDA tensors when the norm weight is F32.
+    #[cfg(feature = "metal")]
+    fn mixed_metal_norm(
+        &self,
+        x: &Tensor,
+        residual: Option<&Tensor>,
+        weight: &Tensor,
+    ) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        if !x.device().is_metal()
+            || !matches!(x.dtype(), DType::F16 | DType::BF16)
+            || !x.is_contiguous()
+            || !weight.is_contiguous()
+            || x.elem_count() == 0
+            || x.elem_count() > i32::MAX as usize
+            || residual.is_some_and(|r| r.dtype() != x.dtype() || r.dims() != x.dims())
+        {
+            return Ok(None);
+        }
+        let dim = x.dim(candle_core::D::Minus1)?;
+        let shape = (x.elem_count() / dim, dim);
+        let residual = residual.map(|r| r.reshape(shape)).transpose()?;
+        let (out, sum) = attention_rs::norm::rms_norm_mixed_metal(
+            &x.reshape(shape)?,
+            residual.as_ref(),
+            weight,
+            self.eps,
+        )?;
+        Ok(Some((
+            out.reshape(x.shape())?,
+            sum.map(|s| s.reshape(x.shape())).transpose()?,
+        )))
+    }
+
+    /// One-launch RMSNorm for activations with F32 weights.
     fn try_fused_forward(&self, xs: &Tensor, weight: &Tensor) -> Result<Option<Tensor>> {
+        #[cfg(feature = "metal")]
+        if xs.device().is_metal() {
+            return Ok(self.mixed_metal_norm(xs, None, weight)?.map(|(out, _)| out));
+        }
         if !matches!(xs.device(), candle_core::Device::Cuda(_)) {
             return Ok(None);
         }
@@ -90,6 +126,12 @@ impl NormX {
         residual: &Tensor,
         weight: &Tensor,
     ) -> Result<Option<(Tensor, Tensor)>> {
+        #[cfg(feature = "metal")]
+        if x.device().is_metal() {
+            return Ok(self
+                .mixed_metal_norm(x, Some(residual), weight)?
+                .and_then(|(out, sum)| sum.map(|s| (out, s))));
+        }
         if !matches!(x.device(), candle_core::Device::Cuda(_)) {
             return Ok(None);
         }

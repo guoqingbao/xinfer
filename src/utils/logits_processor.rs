@@ -7,6 +7,8 @@ use parking_lot::Mutex;
 use rand::{distr::Distribution, SeedableRng};
 use rayon::iter::IntoParallelIterator;
 use rayon::iter::ParallelIterator;
+#[cfg(feature = "metal")]
+use rayon::prelude::{IndexedParallelIterator, IntoParallelRefMutIterator};
 use std::sync::Arc;
 #[derive(Clone, PartialEq, Debug)]
 pub enum Sampling {
@@ -76,10 +78,48 @@ impl LogitsProcessor {
         Ok(next_token)
     }
 
+    // Preserve token order for the final RNG draw. Most rows reach the
+    // nucleus threshold in a small prefix. Sort the rest only if needed.
+    #[cfg(feature = "metal")]
+    fn retain_nucleus(prs: &mut [f32], p: f32) {
+        if !(p > 0. && p < 1.) {
+            return;
+        }
+        let mut order: Vec<_> = (0..prs.len()).collect();
+        let compare = |&a: &usize, &b: &usize| prs[b].total_cmp(&prs[a]).then(a.cmp(&b));
+        let prefix = 256.min(order.len());
+        if prefix < order.len() {
+            order.select_nth_unstable_by(prefix, compare);
+        }
+        order[..prefix].sort_unstable_by(compare);
+        let mut sum = 0.;
+        let mut keep = 0;
+        while keep < order.len() && sum < p {
+            if keep == prefix {
+                order[prefix..].sort_unstable_by(compare);
+            }
+            sum += prs[order[keep]];
+            keep += 1;
+        }
+        for &i in &order[keep..] {
+            prs[i] = 0.;
+        }
+    }
+
     /// top-p sampling (or "nucleus sampling") samples from the smallest set of tokens that exceed
     /// probability top_p. This way we never sample tokens that have very low probabilities and are
     /// less likely to go "off the rails".
     fn sample_topp(&self, logits: &Tensor, top_p: f32) -> Result<Vec<u32>> {
+        #[cfg(feature = "metal")]
+        if logits.device().is_metal() {
+            let mut rows = logits.to_vec2::<f32>()?;
+            rows.par_iter_mut()
+                .for_each(|row| Self::retain_nucleus(row, top_p));
+            return rows
+                .iter()
+                .map(|row| self.sample_multinomial(row))
+                .collect();
+        }
         #[cfg(feature = "cuda")]
         let asort = logits.arg_sort(false)?;
         #[cfg(not(feature = "cuda"))]
@@ -202,6 +242,18 @@ impl LogitsProcessor {
     }
 
     #[cfg(feature = "metal")]
+    fn metal_topk(scaled: &Tensor, k: usize) -> Result<(Tensor, Tensor)> {
+        if k <= 64 && scaled.dim(1)? > 4096 {
+            return attention_rs::topk::vocab_topk(scaled, k);
+        }
+        let ids = scaled
+            .arg_sort_last_dim(false)?
+            .narrow(1, 0, k)?
+            .contiguous()?;
+        Ok((scaled.gather(&ids, 1)?, ids))
+    }
+
+    #[cfg(feature = "metal")]
     fn sample_metal_topk(
         &self,
         logits: &Tensor,
@@ -219,14 +271,9 @@ impl LogitsProcessor {
             return Err(Error::Msg("sampling top-k must be positive".into()));
         }
 
-        // Sort on Metal and transfer only the selected candidates to the CPU
-        // sampler. The previous Metal path copied and sorted the full vocab.
+        // Transfer only the selected candidates to the host.
         let scaled = (&logits / temperature as f64)?;
-        let top_indices = scaled
-            .arg_sort_last_dim(false)?
-            .narrow(D::Minus1, 0, top_k)?
-            .contiguous()?;
-        let top_logits = scaled.gather(&top_indices, D::Minus1)?;
+        let (top_logits, top_indices) = Self::metal_topk(&scaled, top_k)?;
         // Normalize after top-k filtering, matching the sampler chain used by
         // llama.cpp. This softmax is only over the selected candidates.
         let probabilities = candle_nn::ops::softmax_last_dim(&top_logits)?.contiguous()?;
@@ -235,22 +282,139 @@ impl LogitsProcessor {
 
         let mut tokens = Vec::with_capacity(indices.len());
         for (indices, mut probabilities) in indices.into_iter().zip(probabilities) {
-            if let Some(top_p) = top_p {
-                if top_p > 0.0 && top_p < 1.0 {
-                    let mut cumulative = 0.0;
-                    for probability in &mut probabilities {
-                        if cumulative >= top_p {
-                            *probability = 0.0;
-                        } else {
-                            cumulative += *probability;
-                        }
-                    }
-                }
-            }
+            Self::filter_top_p(&mut probabilities, top_p);
             let candidate = self.sample_multinomial(&probabilities)? as usize;
             tokens.push(indices[candidate]);
         }
         Ok(tokens)
+    }
+
+    /// Keep one GPU selection for the entire batch even when k, p and
+    /// temperature vary. RNG draws stay in request order and skip greedy rows.
+    #[cfg(feature = "metal")]
+    pub(crate) fn sample_metal_batch(
+        &self,
+        logits: &Tensor,
+        strategies: &[Sampling],
+    ) -> Result<Vec<u32>> {
+        let (batch, vocab) = logits.dims2()?;
+        if batch == 0 || batch != strategies.len() || vocab == 0 {
+            candle_core::bail!("expected a nonempty sampling strategy per logits row");
+        }
+        if strategies.iter().all(|s| s == &strategies[0]) {
+            return self.sample_with_strategy(logits, &strategies[0]);
+        }
+        let dev = logits.device();
+        let mut inv_temp = Vec::with_capacity(batch);
+        let mut widths = Vec::with_capacity(batch);
+        let mut top_p = Vec::with_capacity(batch);
+        let mut limited = Vec::new();
+        let mut full = Vec::new();
+        for (row, strategy) in strategies.iter().enumerate() {
+            let (temperature, k, p) = match *strategy {
+                Sampling::ArgMax => (1., Some(1), None),
+                Sampling::TopK { k, temperature } => (temperature, Some(k), None),
+                Sampling::TopKThenTopP { k, temperature, p } => (temperature, Some(k), Some(p)),
+                Sampling::All { temperature } => (temperature, None, None),
+                Sampling::TopP { temperature, p } => (temperature, None, Some(p)),
+            };
+            if k == Some(0) {
+                candle_core::bail!("sampling top-k must be positive");
+            }
+            inv_temp.push((1.0 / f64::from(temperature)) as f32);
+            widths.push(k.unwrap_or(vocab).min(vocab));
+            top_p.push(p);
+            if k.is_some() {
+                limited.push(row as u32);
+            } else {
+                full.push(row as u32);
+            }
+        }
+        let scaled = logits
+            .to_dtype(DType::F32)?
+            .broadcast_mul(&Tensor::from_vec(inv_temp, (batch, 1), dev)?)?;
+        let select_rows = |rows: &[u32]| {
+            if rows.len() == batch {
+                Ok(scaled.clone())
+            } else {
+                scaled.index_select(&Tensor::from_slice(rows, rows.len(), dev)?, 0)
+            }
+        };
+        let candidates = if let Some(k) = limited.iter().map(|&i| widths[i as usize]).max() {
+            let (mut scores, indices) = Self::metal_topk(&select_rows(&limited)?, k)?;
+            if limited.iter().any(|&i| widths[i as usize] != k) {
+                // Mask before softmax, so top-p sees the normalized top-k distribution.
+                let mask: Vec<_> = limited
+                    .iter()
+                    .flat_map(|&row| {
+                        let width = widths[row as usize];
+                        (0..k).map(move |col| u8::from(col < width))
+                    })
+                    .collect();
+                scores = Tensor::from_vec(mask, (limited.len(), k), dev)?.where_cond(
+                    &scores,
+                    &Tensor::full(f32::NEG_INFINITY, scores.shape(), dev)?,
+                )?;
+            }
+            Some((indices, candle_nn::ops::softmax_last_dim(&scores)?))
+        } else {
+            None
+        };
+        let mut tokens = vec![0; batch];
+        let mut probabilities = vec![Vec::new(); batch];
+        let mut token_ids = vec![Vec::new(); batch];
+        if !full.is_empty() {
+            let mut prs =
+                candle_nn::ops::softmax_last_dim(&select_rows(&full)?)?.to_vec2::<f32>()?;
+            prs.par_iter_mut().enumerate().for_each(|(i, row)| {
+                if let Some(p) = top_p[full[i] as usize] {
+                    Self::retain_nucleus(row, p);
+                }
+            });
+            for (&row, row_probs) in full.iter().zip(prs) {
+                probabilities[row as usize] = row_probs;
+            }
+        }
+        if let Some((ids, probs)) = candidates {
+            for ((&row, ids), mut probs) in limited
+                .iter()
+                .zip(ids.to_vec2::<u32>()?)
+                .zip(probs.to_vec2::<f32>()?)
+            {
+                let i = row as usize;
+                probs.truncate(widths[i]);
+                Self::filter_top_p(&mut probs, top_p[i]);
+                probabilities[i] = probs;
+                token_ids[i] = ids;
+            }
+        }
+        for i in 0..batch {
+            tokens[i] = if strategies[i] == Sampling::ArgMax {
+                token_ids[i][0]
+            } else {
+                let index = self.sample_multinomial(&probabilities[i])?;
+                if token_ids[i].is_empty() {
+                    index
+                } else {
+                    token_ids[i][index as usize]
+                }
+            };
+        }
+        Ok(tokens)
+    }
+
+    #[cfg(feature = "metal")]
+    fn filter_top_p(probabilities: &mut [f32], top_p: Option<f32>) {
+        if let Some(p) = top_p.filter(|&p| p > 0. && p < 1.) {
+            let mut cumulative = 0.;
+            for probability in probabilities {
+                if cumulative >= p {
+                    *probability = 0.;
+                } else {
+                    cumulative += *probability;
+                }
+            }
+        }
     }
 
     /// Sample tokens using a pre-computed sampling strategy.
@@ -315,8 +479,8 @@ impl LogitsProcessor {
             Sampling::All { temperature } => {
                 let prs = prs(*temperature as f64)?.to_vec2()?;
                 (0..batch)
-                    .map(|b| self.sample_multinomial(&prs[b]).unwrap())
-                    .collect()
+                    .map(|b| self.sample_multinomial(&prs[b]))
+                    .collect::<Result<_>>()?
             }
             Sampling::TopP { p, temperature } => {
                 let prs = prs(*temperature as f64)?;
@@ -324,8 +488,8 @@ impl LogitsProcessor {
                     // simply sample from the predicted probability distribution
                     let prs = prs.to_vec2()?;
                     (0..batch)
-                        .map(|b| self.sample_multinomial(&prs[b]).unwrap())
-                        .collect()
+                        .map(|b| self.sample_multinomial(&prs[b]))
+                        .collect::<Result<_>>()?
                 } else {
                     // top-p (nucleus) sampling, clamping the least likely tokens to zero
                     self.sample_topp(&prs, *p as f32)?
@@ -355,28 +519,6 @@ impl LogitsProcessor {
         self.sample_with_strategy(logits, &sampling)
     }
 
-    fn apply_penalties(
-        &self,
-        logits: &mut [f32],
-        context: &[u32],
-        frequency_penalty: f32,
-        presence_penalty: f32,
-    ) {
-        let mut counts = vec![0.0f32; logits.len()];
-        for ctx in context.iter() {
-            if *ctx as usize >= logits.len() {
-                continue;
-            }
-            counts[*ctx as usize] += 1.0;
-        }
-        for (token_id, logit) in logits.iter_mut().enumerate() {
-            let count = counts[token_id];
-            *logit = *logit
-                - count * frequency_penalty
-                - if count > 0.0 { 1. } else { 0. } * presence_penalty;
-        }
-    }
-
     pub fn apply_batch_repeat_penalty(
         &self,
         logits: &Tensor,
@@ -384,34 +526,248 @@ impl LogitsProcessor {
         presence_penalties: Vec<f32>,
         context: Vec<Vec<u32>>,
     ) -> Result<Tensor> {
-        let device = logits.device();
-        let batch = logits.layout().dims()[0];
-        let logits_len = logits.layout().dims()[1];
-        let logits: Vec<Vec<f32>> = if logits.dtype() != candle_core::DType::F32 {
-            logits.to_dtype(candle_core::DType::F32)?.to_vec2::<f32>()?
-        } else {
-            logits.to_vec2::<f32>()?
-        };
-        let vec_ret: Vec<Vec<f32>> = (0..batch)
-            .into_par_iter()
-            .map(|b| {
-                let mut logits = logits[b].to_vec();
-                if context[b].len() > 1
-                    && ((frequency_penalties[b] != 1.0 && frequency_penalties[b] != 0.)
-                        || (presence_penalties[b] != 1.0 && presence_penalties[b] != 0.))
-                {
-                    self.apply_penalties(
-                        &mut logits,
-                        &context[b],
-                        frequency_penalties[b],
-                        presence_penalties[b],
-                    );
+        let (batch, vocab) = logits.dims2()?;
+        if context.len() != batch
+            || frequency_penalties.len() != batch
+            || presence_penalties.len() != batch
+        {
+            candle_core::bail!("penalty parameters and history must match the logits batch");
+        }
+        let logits = logits.to_dtype(DType::F32)?;
+        // Count only generated tokens. Send sparse updates to the device
+        // instead of copying every vocabulary row to the host and back.
+        let mut indices = Vec::new();
+        let mut frequency = Vec::new();
+        let mut presence = Vec::new();
+        for (row, mut history) in context.into_iter().enumerate() {
+            let freq = frequency_penalties[row];
+            let pres = presence_penalties[row];
+            if freq == 0.0 && pres == 0.0 {
+                continue;
+            }
+            history.sort_unstable();
+            for group in history.chunk_by(|a, b| a == b) {
+                let token = group[0] as usize;
+                if token < vocab {
+                    indices.push(u32::try_from(row * vocab + token).map_err(Error::wrap)?);
+                    frequency.push(-(group.len() as f32 * freq));
+                    presence.push(-pres);
                 }
-                logits
-            })
-            .collect();
+            }
+        }
+        if indices.is_empty() {
+            return Ok(logits);
+        }
+        let n = indices.len();
+        let dev = logits.device();
+        let ids = Tensor::from_vec(indices, n, dev)?;
+        let mut adjusted = logits.flatten_all()?;
+        // Keep the original two F32 subtraction steps, including rounding.
+        for delta in [frequency, presence] {
+            if delta.iter().any(|&x| x != 0.0) {
+                adjusted = adjusted.scatter_add(&ids, &Tensor::from_vec(delta, n, dev)?, 0)?;
+            }
+        }
+        adjusted.reshape((batch, vocab))
+    }
+}
 
-        let logits = vec_ret.into_iter().flatten().collect();
-        Tensor::from_vec(logits, (batch, logits_len), device)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    fn check_penalties(dev: &Device) -> Result<()> {
+        let sampler = LogitsProcessor::from_sampling(42, Sampling::ArgMax);
+        let logits = Tensor::ones((3, 5), DType::F32, dev)?;
+        let result = sampler.apply_batch_repeat_penalty(
+            &logits,
+            vec![1., -0.5, 0.],
+            vec![0., 1., 0.],
+            vec![vec![3], vec![0, 2, 0, 8], vec![1]],
+        )?;
+        assert_eq!(
+            result.to_vec2::<f32>()?,
+            [[1., 1., 1., 0., 1.], [1., 1., 0.5, 1., 1.], [1.; 5]]
+        );
+        assert_eq!(logits.to_vec2::<f32>()?, [[1.; 5]; 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_penalties_handle_singletons_duplicates_and_mixed_rows() -> Result<()> {
+        check_penalties(&Device::Cpu)
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_penalties() -> Result<()> {
+        check_penalties(&Device::new_metal(0)?)
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_topk_matches_full_sort_including_ties_and_tail() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        for (vocab, k) in [
+            (4096, 1),
+            (4097, 32),
+            (16384, 128),
+            (151936, 20),
+            (32001, 64),
+        ] {
+            let values = (0..3 * vocab)
+                .map(|i| match i / vocab {
+                    0 => (i * 12347 % 100003) as f32,
+                    1 => (i % 17) as f32,
+                    _ if i % vocab == vocab - 1 => 1.,
+                    _ => f32::NEG_INFINITY,
+                })
+                .collect();
+            let logits = Tensor::from_vec(values, (3, vocab), &dev)?;
+            let expected = logits
+                .arg_sort_last_dim(false)?
+                .narrow(1, 0, k)?
+                .contiguous()?;
+            let (scores, indices) = LogitsProcessor::metal_topk(&logits, k)?;
+            assert_eq!(
+                indices.to_vec2::<u32>()?,
+                expected.to_vec2::<u32>()?,
+                "vocab={vocab}"
+            );
+            assert_eq!(
+                scores.to_vec2::<f32>()?,
+                logits.gather(&expected, 1)?.to_vec2::<f32>()?
+            );
+        }
+        Ok(())
+    }
+    #[cfg(feature = "metal")]
+    #[test]
+    fn partial_nucleus_matches_full_stable_sort() {
+        for len in [10, 256, 257, 32_001] {
+            let mut prs: Vec<_> = (0..len).map(|i| (i % 17) as f32).collect();
+            let total: f32 = prs.iter().sum();
+            prs.iter_mut().for_each(|p| *p /= total);
+            for p in [0.001, 0.25, 0.95, 0.9999] {
+                let mut order: Vec<_> = (0..len).collect();
+                order.sort_by(|&a, &b| prs[b].total_cmp(&prs[a]));
+                let mut expected = prs.clone();
+                let mut sum = 0.;
+                for i in order {
+                    if sum >= p {
+                        expected[i] = 0.;
+                    } else {
+                        sum += prs[i];
+                    }
+                }
+                let mut actual = prs.clone();
+                LogitsProcessor::retain_nucleus(&mut actual, p);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[cfg(feature = "metal")]
+    fn strategies() -> Vec<Sampling> {
+        vec![
+            Sampling::TopKThenTopP {
+                k: 20,
+                p: 0.95,
+                temperature: 0.7,
+            },
+            Sampling::ArgMax,
+            Sampling::TopK {
+                k: 32,
+                temperature: 0.3,
+            },
+            Sampling::TopKThenTopP {
+                k: 12,
+                p: 0.6,
+                temperature: 1.2,
+            },
+        ]
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn mixed_sampling_matches_individual_rows_with_seeded_draws() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let mut strategies = strategies();
+        strategies.push(Sampling::TopP {
+            p: 0.75,
+            temperature: 0.8,
+        });
+        strategies.push(Sampling::All { temperature: 1.1 });
+        let batch = strategies.len();
+        let mut state = 42u32;
+        let serial = LogitsProcessor::from_sampling(13, Sampling::ArgMax);
+        let mixed = LogitsProcessor::from_sampling(13, Sampling::ArgMax);
+        for _ in 0..10 {
+            let data = (0..batch * 8193)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (state as i32) as f32 / 1.0e8
+                })
+                .collect();
+            let logits = Tensor::from_vec(data, (batch, 8193), &dev)?;
+            let mut expected = Vec::new();
+            for (row, s) in strategies.iter().enumerate() {
+                expected.extend(serial.sample_with_strategy(&logits.narrow(0, row, 1)?, s)?);
+            }
+            assert_eq!(mixed.sample_metal_batch(&logits, &strategies)?, expected);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "Metal sampling timing probe"]
+    fn benchmark_sampling() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let vocab = 151936;
+        let sampler = LogitsProcessor::from_sampling(42, Sampling::ArgMax);
+        for batch in [1, 4, 16] {
+            let logits = Tensor::randn(0f32, 3., (batch, vocab), &dev)?;
+            let mixed: Vec<_> = strategies().into_iter().cycle().take(batch).collect();
+            let shared = vec![mixed[0].clone(); batch];
+            for name in ["full-sort", "shared", "mixed", "per-row"] {
+                let mut times = Vec::new();
+                for _ in 0..15 {
+                    let start = std::time::Instant::now();
+                    match name {
+                        "full-sort" => {
+                            let scaled = (&logits / 0.7f32 as f64)?;
+                            let ids = scaled
+                                .arg_sort_last_dim(false)?
+                                .narrow(1, 0, 20)?
+                                .contiguous()?;
+                            let probs = candle_nn::ops::softmax_last_dim(&scaled.gather(&ids, 1)?)?;
+                            let _ = ids.to_vec2::<u32>()?;
+                            for mut row in probs.to_vec2::<f32>()? {
+                                LogitsProcessor::filter_top_p(&mut row, Some(0.95));
+                                sampler.sample_multinomial(&row)?;
+                            }
+                        }
+                        "per-row" => {
+                            for (row, strategy) in mixed.iter().enumerate() {
+                                sampler
+                                    .sample_with_strategy(&logits.narrow(0, row, 1)?, strategy)?;
+                            }
+                        }
+                        _ => {
+                            sampler.sample_metal_batch(
+                                &logits,
+                                if name == "mixed" { &mixed } else { &shared },
+                            )?;
+                        }
+                    }
+                    times.push(start.elapsed());
+                }
+                times.sort();
+                eprintln!("batch {batch} {name} {:?}", times[7]);
+            }
+        }
+        Ok(())
     }
 }
