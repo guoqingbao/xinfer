@@ -106,22 +106,123 @@ xinfer --m AxionML/Qwen3.5-4B-NVFP4 --kvcache-dtype turbo4 --ui-server
 
 ## 🍎 Metal Performance (Apple Silicon M4)
 
-| Model | Batch Size | Output Tokens | Time (s) | Throughput (tokens/s) |
-|-------|------------|---------------|----------|----------------------|
-| Qwen3-0.6B (F16) | 32 | 2,048 | 1.80s | **1,139.68** |
-| Qwen3-0.6B (F16) | 16 | 1,024 | 1.57s | 650.57 |
-| Qwen3-0.6B (F16) | 4 | 256 | 1.33s | 192.77 |
-| Qwen3-0.6B (F16) | 1 | 64 | 1.22s | 52.46 |
-| Qwen3-0.6B (BF16) | 128 | 63,488 | 83.13s | **763.73** |
-| Qwen3-0.6B (BF16) | 32 | 15,872 | 23.53s | **674.43** |
-| Qwen3-0.6B (BF16) | 1 | 456 | 9.23s | 49.42 |
-| Qwen3-4B (Q4_K_M) | 1 | 1,683 | 52.62s | 31.98 |
-| Qwen3-8B (Q2_K) | 1 | 1,300 | 80.88s | 16.07 |
-| Qwen3.5-4B (Q3_K_M) | 1 | 1,592 | 69.04s | 23.06 |
-| Qwen3.5-2B (NVFP4) | 1 | 1,883 | 60.76s | 30.99 |
-| Qwen3.5-2B (NVFP4) | 2 | 3,942 | 81.96s | 48.10 |
+### Metal decode benchmark
 
-Qwen3-0.6B F16 results show median decode throughput over three runs with 64 output tokens per request. The BF16 runs used longer outputs.
+| Model | Batch size | Output tokens | Decode time (s) | Throughput (tokens/s) |
+|---|---:|---:|---:|---:|
+| Qwen3-0.6B (F16) | 32 | 2,048 | 1.62 | **1,261.08** |
+| Qwen3-0.6B (F16) | 16 | 1,024 | 1.44 | 712.60 |
+| Qwen3-0.6B (F16) | 4 | 256 | 1.25 | 205.62 |
+| Qwen3-0.6B (F16) | 1 | 64 | 1.19 | 53.83 |
+| Qwen3-0.6B (BF16) | 1 | 456 | 9.74 | 46.81 |
+| Qwen3-4B (Q8_0) | 1 | 1,683 | 77.01 | 21.85 |
+| Qwen3-4B (Q4_K_M) | 1 | 1,683 | ≈53 | ≈32.0 |
+| Qwen3-8B (Q2_K) | 1 | 1,300 | ≈62 | ≈20.9 |
+| DeepSeek-R1-0528-Qwen3-8B (Q2_K) | 1 | 1,300 | 62.29 | 20.87 |
+| Qwen3.5-4B (Q3_K_M) | 1 | 1,592 | 55.19 | 28.84 |
+| Qwen3.5-2B (NVFP4) | 1 | 1,883 | 68.60 | 27.45 |
+| Qwen3.5-2B (NVFP4) | 2 | 3,942 | 79.25 | 49.74 |
+
+These runs used a 16 GB Apple M4 and the Metal release build with the default KV cache. The CLI reports total output tokens divided by the mean decode time per request in a concurrent batch. Model loading and prefill are excluded. Throughput uses the unrounded timing.
+
+Each batch started together. Request `N` asked “What is N plus five?” with `N` starting at zero. Runs used greedy sampling, seed 42 and `--ignore-eos`. Qwen3-0.6B F16 shows the median of three runs at 64 tokens per request. Longer tests used a single run per configuration. GGUF and NVFP4 runs used F16 activations. The context limits were 512 for F16, 1,024 for BF16 batches 1 and 32, and 3,072 for the quantized models.
+
+For the BF16 batch of 128, a temporary copy of the model configuration limited `max_position_embeddings` to 544. With `--kv-fraction 0.75 --prefill-chunk-size 1024`, the scheduler admitted all 128 requests together. The weights were unchanged.
+
+The ≈ rows use local comparisons. Qwen3-4B Q4_K_M uses its previous rate scaled by the Q8_0 speed ratio between xinfer `0392b46` and this build. Qwen3-8B Q2_K uses the DeepSeek-R1-0528-Qwen3-8B Q2_K rate at the same output length.
+
+To reproduce the BF16 batch of 32, run the following from the xinfer checkout in Bash or Zsh.
+
+```sh
+cargo build --release --features metal
+prompts=()
+for i in {0..31}; do
+  prompts+=(--prompts "What is $i plus five?")
+done
+target/release/xinfer --m /path/to/Qwen3-0.6B --dtype bf16 \
+  --max-num-seqs 32 --max-model-len 1024 --max-tokens 496 \
+  --temperature 0 --seed 42 --ignore-eos "${prompts[@]}"
+```
+
+### Metal GGUF and Qwen4
+
+The following M4 runs compare the same prompts before and after the Metal changes. The baseline used xinfer `0392b46`, attention.rs `2631edf` and Candle `8ac335c`. All runs used F16 activations, greedy sampling, seed 42 and `--ignore-eos`. The rates cover decode only.
+
+| Model | Batch | Tokens per request | KV cache | Baseline tokens/s | Updated tokens/s | Runs |
+|---|---:|---:|---|---:|---:|---:|
+| Qwen3-4B GGUF Q8_0 | 2 | 40 | F16 | 23.64 | 37.65 | 3, median |
+| Qwen3-4B GGUF Q8_0 | 2 | 40 | Q8_0 | — | 37.91 | 3, median |
+| Qwen3.5-4B GGUF Q3_K_M | 2 | 40 | F16 | 18.73 | 30.03 | 1 |
+| Qwen3-0.6B F16 | 32 | 64 | F16 | 1,161.66 | 1,211.12 | 1 |
+
+With F16 KV, every response matched the corresponding baseline text. The two GGUF prompts were “What is the capital of France?” and “How much is 2 + 2?”. The 32 prompts asked “What is N plus five?” for N from 0 through 31. Repeat the GGUF test with a local file using the following command.
+
+```sh
+target/release/xinfer --m /path/to/Qwen3-4B-Q8_0.gguf --dtype f16 \
+  --prompts 'What is the capital of France?' --prompts 'How much is 2 + 2?' \
+  --temperature 0 --seed 42 --ignore-eos --max-model-len 1024 --max-tokens 40
+```
+
+Candle reads packed weights in supported GGUF projection kernels. Flash Attention reads K/V activations computed at runtime. Use `--kvcache-dtype q8_0` to store those activations in GGML blocks of 32 signed bytes and one FP16 scale. Metal decodes the values inside attention. Each block uses 34 bytes compared with 64 bytes for F16. This excludes page tables, Qwen4 index data and recurrent state.
+
+Q8_0 changed the generated text in these runs. It can also slow down long-context decode. At 4,096 tokens, a single decode step for one layer with 32 query heads, 8 KV heads and head dimension 128 took 219 µs with F16 KV and 891 µs with Q8_0 KV. Use Q8_0 when cache capacity matters. It supports local paged Metal attention with head dimensions divisible by 32 through 256, without MLA, ALiBi or prefill/decode disaggregation.
+
+Qwen4 uses the regular paged path when all completed groups fit the index budget. For longer contexts Metal scores compressed keys in tiles, selects causal groups and includes the current incomplete group in attention. Qwen4 sparse attention supports native and Q8_0 pages. Tests used synthetic dense and four-expert Qwen4 models with PLE and GatedDeltaNet. Full-size Qwen4 checkpoints and CUDA equivalence remain unverified.
+
+```sh
+# From xinfer, with NumPy, safetensors and a local Qwen3-0.6B tokenizer
+python3 tests/probes/metal_qwen4.py /path/to/Qwen3-0.6B
+
+# From the sibling attention.rs checkout
+cargo run --release --features metal-flash --example metal_gguf_probe -- gguf.bin
+cargo run --release --features metal-flash --example metal_indexed_probe -- indexed.bin
+```
+
+### Chunked prefill and long-context decode on Metal
+
+A query at row `i` of a new chunk can see the cached prefix plus the first `i + 1` tokens of that chunk. The default Metal kernels keep the FP32 accumulation order and split boundaries of the previous paged implementation. With 128-wide grouped query heads, a SIMD group can reuse one cache read for multiple heads. For chunks of 128 rows or more, neighboring workgroups process the same KV head to improve cache locality.
+
+To use the matrix kernel for continuation chunks, set `XINFER_METAL_TILED_PREFILL=1` before starting xinfer. This kernel reads 16-token tiles directly from 32-token KV pages. It supports single-sequence F16 continuations of at least 32 rows with F16 KV and head dimension 128 or 256. Packed batches, sliding windows, softcapping and quantized KV retain their existing attention algorithms.
+
+The matrix kernel matched a full causal prefill bit for bit in tests with unaligned chunks and shuffled pages. Compared with the default vector kernel, the largest absolute difference in the F16 long-context probe was 0.0001221. Leave the setting unset to preserve the previous chunked results.
+
+The following times cover one F16 attention layer with 16 query heads and four KV heads on shuffled pages. Each value is the median of three runs. Each run measures seven warm samples. The KV length includes the current chunk. Decode timings include split reduction.
+
+| Operation | Head dimension | KV tokens | Before | Default | Tiled prefill |
+|---|---:|---:|---:|---:|---:|
+| Prefill 256 tokens | 128 | 2,048 | 4.44 ms | 3.96 ms | 1.82 ms |
+| Prefill 128 tokens | 128 | 8,192 | 9.59 ms | 8.75 ms | 3.75 ms |
+| Prefill 17 tokens | 128 | 16,385 | 11.36 ms | 4.73 ms | — |
+| Prefill 128 tokens | 256 | 8,192 | 23.36 ms | 23.08 ms | 9.46 ms |
+| Decode one token | 128 | 16,384 | 361 µs | 368 µs | — |
+| Decode one token | 128 | 32,768 | 655 µs | 654 µs | — |
+| Decode one token | 256 | 16,384 | 992 µs | 818 µs | — |
+| Decode one token | 256 | 32,768 | 1,944 µs | 1,605 µs | — |
+
+Run the probe from the sibling attention.rs checkout. It captures the default outputs for bytewise comparisons and reports the tiled differences separately.
+
+```sh
+cargo run --release --features metal-flash --example metal_long_context -- long.bin
+```
+
+#### Qwen3-0.6B F16 with a cached prefix
+
+The same 8,169-token prompt was processed in eight chunks. The table shows the second of two runs per configuration. All three generated identical text over 48 greedy tokens. The baseline used the local build immediately before the chunked prefill changes. Decode rates include the whole model.
+
+| Configuration | Prefill time | Prompt tokens/s | Decode tokens/s |
+|---|---:|---:|---:|
+| Before | 13.87 s | 588.93 | 33.15 |
+| Default | 9.65 s | 846.53 | 33.85 |
+| Tiled prefill | 5.64 s | 1448.15 | 32.37 |
+
+To reproduce the tiled run, replace the model path with a local Qwen3-0.6B snapshot. Unset `XINFER_METAL_TILED_PREFILL` for the default run.
+
+```sh
+prompt=$(python3 -c 'print("Remember the lighthouse code is 7142. " + " star " * 4068 + " What is the lighthouse code? Answer only the number.")')
+XINFER_METAL_TILED_PREFILL=1 target/release/xinfer --m /path/to/Qwen3-0.6B \
+  --max-model-len 8704 --prefill-chunk-size 1024 --dtype f16 \
+  --max-tokens 48 --temperature 0 --seed 42 --ignore-eos --prompts "$prompt"
+```
 
 ## 📊 Performance Notes
 

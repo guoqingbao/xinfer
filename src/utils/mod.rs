@@ -1426,6 +1426,15 @@ pub fn qwen3_hybrid_layer_types(config: &Config) -> Option<Vec<String>> {
     if !is_qwen3_hybrid_arch(config) {
         return None;
     }
+    // Use the same layer list and default interval as the Qwen4 decoder.
+    if config
+        .architectures
+        .as_ref()?
+        .first()
+        .is_some_and(|s| is_qwen4_arch_name(s))
+    {
+        return Some(resolve_qwen4_layer_types(config));
+    }
     Some(resolve_qwen3_hybrid_config(config).layer_types)
 }
 

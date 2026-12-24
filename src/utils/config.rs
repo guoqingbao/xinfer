@@ -18,6 +18,7 @@ pub enum KvCacheDtype {
     Turbo4,
     Turbo3,
     Nvfp4,
+    Q8_0,
 }
 
 impl KvCacheDtype {
@@ -40,6 +41,7 @@ impl KvCacheDtype {
             "turbo8" | "k8v4" => Some(Self::Turbo8),
             "turbo4" | "4bit" => Some(Self::Turbo4),
             "turbo3" | "k3v4" => Some(Self::Turbo3),
+            "q8_0" | "q8-0" => Some(Self::Q8_0),
             "nvfp4" | "ds_nvfp4" | "fp4" => Some(Self::Nvfp4),
             _ => None,
         }
@@ -60,6 +62,7 @@ impl std::fmt::Display for KvCacheDtype {
             Self::Turbo8 => write!(f, "turbo8"),
             Self::Turbo4 => write!(f, "turbo4"),
             Self::Turbo3 => write!(f, "turbo3"),
+            Self::Q8_0 => write!(f, "q8_0"),
             Self::Nvfp4 => write!(f, "nvfp4"),
         }
     }
