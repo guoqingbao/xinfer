@@ -185,7 +185,15 @@ chmod 755 "$DEST_DIR/completion.py"
 
 echo "Building Python extension with maturin..."
 
-FEATURES_MATURIN=$(echo "$FEATURES" | tr ', ' '\n' | grep -Ev '^(flashattn|flashinfer|)$' | paste -sd, -)
+# Filter exact feature names without relying on GNU grep's empty alternatives.
+FEATURES_MATURIN=""
+IFS=', ' read -r -a features <<< "$FEATURES"
+for feature in "${features[@]}"; do
+  case "$feature" in
+    ""|flashattn|flashinfer) continue ;;
+  esac
+  FEATURES_MATURIN+="${FEATURES_MATURIN:+,}$feature"
+done
 
 echo "Python extension features: $FEATURES_MATURIN"
 
