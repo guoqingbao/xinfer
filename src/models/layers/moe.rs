@@ -1787,7 +1787,7 @@ impl FusedMoeGGUF {
                 self.dtype,
             )?
         };
-        let mut ys = ys.reshape((num_tokens, (), hidden_dim))?.sum(D::Minus2)?;
+        let mut ys = moe::sum_experts(&ys.reshape((num_tokens, (), hidden_dim))?)?;
         if self.world_size > 1 {
             // AllReduce in the current dtype (F32 from moe_gemm_gguf) to preserve
             // precision for low-bit quantized weights (IQ2_XS, Q2_K) where partial
@@ -2258,7 +2258,7 @@ impl FusedMoeISQ {
                 self.dtype,
             )?
         };
-        let mut ys = ys.reshape((num_tokens, (), hidden_dim))?.sum(D::Minus2)?;
+        let mut ys = moe::sum_experts(&ys.reshape((num_tokens, (), hidden_dim))?)?;
         if self.world_size > 1 {
             ys = self.all_reduce.apply(&ys)?;
         }
@@ -2626,7 +2626,7 @@ impl FusedMoeFp8 {
 
         let down_inputs = gated_activation(&gate_up, self.w_size_n, &self.act)?;
 
-        let mut ys = moe_gemm_fp8(
+        let ys = moe_gemm_fp8(
             &down_inputs,
             down_w,
             down_s,
@@ -2638,8 +2638,8 @@ impl FusedMoeFp8 {
             self.block_size[1],
             is_prefill,
         )?
-        .reshape((num_tokens, (), hidden_dim))?
-        .sum(D::Minus2)?;
+        .reshape((num_tokens, (), hidden_dim))?;
+        let mut ys = moe::sum_experts(&ys)?;
 
         if self.world_size > 1 {
             ys = self.all_reduce.apply(&ys)?;
