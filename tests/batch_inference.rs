@@ -239,3 +239,33 @@ async fn mixed_requests_complete_once_across_chunks_and_idle_wakeups() -> Result
     .expect("idle engine kept alive by background task");
     Ok(())
 }
+
+#[test]
+fn qwen4_sparse_layers_budget_index_and_q8_pages() -> Result<()> {
+    use candle_core::DType;
+    use xinfer::utils::{config::KvCacheDtype, kvcache_allocator::KVCacheAllocator};
+    let mut cfg = common::build_econfig();
+    cfg.block_size = 32;
+    let mut model: Config = serde_json::from_value(serde_json::json!({
+        "architectures":["Qwen4ExpForCausalLM"],"num_attention_heads":4,
+        "num_key_value_heads":2,"max_position_embeddings":1024,"head_dim":128,
+        "hidden_size":512,"num_hidden_layers":2,"rms_norm_eps":1e-6,
+        "hidden_act":"silu","eos_token_id":42
+    }))
+    .unwrap();
+    model.extra_config_json = Some(
+        serde_json::json!({
+            "layer_types":["linear_attention","qwen_sparse_attention"],
+            "indexer_compress_ratio":4,"indexer_head_dim":64
+        })
+        .to_string(),
+    );
+    let index = 64 * (8 * 2 + 4);
+    let kv = 32 * 2 * 128 * 2;
+    let allocator = KVCacheAllocator::new(&cfg, &model, DType::BF16);
+    assert_eq!(allocator.per_block_bytes(), kv * 2 + index);
+    cfg.kvcache_dtype = KvCacheDtype::from_str_opt("q8_0").unwrap();
+    let allocator = KVCacheAllocator::new(&cfg, &model, DType::BF16);
+    assert_eq!(allocator.per_block_bytes(), kv / 32 * 34 + index);
+    Ok(())
+}

@@ -191,7 +191,7 @@ async fn main() -> Result<()> {
         use xinfer::utils::config::KvCacheDtype;
         KvCacheDtype::from_str_opt(dtype_str).unwrap_or_else(|| {
             panic!(
-                "Invalid --kvcache-dtype value: {}. Use auto/fp8/turbo8/turbo4/turbo3.",
+                "Invalid --kvcache-dtype value: {}. Use auto/fp8/turbo8/turbo4/turbo3/nvfp4/q8_0.",
                 dtype_str
             )
         });

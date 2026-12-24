@@ -128,9 +128,9 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "attention-rs"
 version = "0.7.1"
-source = "git+https://github.com/guoqingbao/attention.rs.git?rev=2631edf#2631edf150e705b09f64f85432e7b9db057198be"
+source = "git+https://github.com/guoqingbao/attention.rs.git?rev=eddc50f#eddc50f39921d28b6a117e73f21a7802636131aa"
 dependencies = [
- "candle-core",
+ "candle-core 0.8.3 (git+https://github.com/guoqingbao/candle.git?rev=ef28830)",
  "candle-nn",
  "flashattn-rs",
  "half",
@@ -403,7 +403,30 @@ version = "0.8.3"
 source = "git+https://github.com/guoqingbao/candle.git?rev=8ac335c#8ac335c7718e81ba5d6d9ddf478de74e112d842c"
 dependencies = [
  "byteorder",
- "candle-kernels",
+ "candle-kernels 0.8.3 (git+https://github.com/guoqingbao/candle.git?rev=8ac335c)",
+ "cudarc",
+ "gemm 0.17.1",
+ "half",
+ "memmap2",
+ "num-traits",
+ "num_cpus",
+ "rand 0.9.5",
+ "rand_distr",
+ "rayon",
+ "safetensors 0.8.0",
+ "thiserror 1.0.69",
+ "ug",
+ "yoke 0.8.3",
+ "zip",
+]
+
+[[package]]
+name = "candle-core"
+version = "0.8.3"
+source = "git+https://github.com/guoqingbao/candle.git?rev=ef28830#ef288300702d1d363258db123277bbce07019472"
+dependencies = [
+ "byteorder",
+ "candle-kernels 0.8.3 (git+https://github.com/guoqingbao/candle.git?rev=ef28830)",
  "candle-metal-kernels",
  "cudarc",
  "gemm 0.17.1",
@@ -432,9 +455,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "candle-kernels"
+version = "0.8.3"
+source = "git+https://github.com/guoqingbao/candle.git?rev=ef28830#ef288300702d1d363258db123277bbce07019472"
+dependencies = [
+ "cudaforge",
+]
+
+[[package]]
 name = "candle-metal-kernels"
 version = "0.8.3"
-source = "git+https://github.com/guoqingbao/candle.git?rev=8ac335c#8ac335c7718e81ba5d6d9ddf478de74e112d842c"
+source = "git+https://github.com/guoqingbao/candle.git?rev=ef28830#ef288300702d1d363258db123277bbce07019472"
 dependencies = [
  "metal 0.27.0",
  "once_cell",
@@ -445,9 +476,9 @@ dependencies = [
 [[package]]
 name = "candle-nn"
 version = "0.8.3"
-source = "git+https://github.com/guoqingbao/candle.git?rev=8ac335c#8ac335c7718e81ba5d6d9ddf478de74e112d842c"
+source = "git+https://github.com/guoqingbao/candle.git?rev=ef28830#ef288300702d1d363258db123277bbce07019472"
 dependencies = [
- "candle-core",
+ "candle-core 0.8.3 (git+https://github.com/guoqingbao/candle.git?rev=ef28830)",
  "candle-metal-kernels",
  "half",
  "metal 0.27.0",
@@ -1306,7 +1337,7 @@ version = "0.1.1"
 source = "git+https://github.com/guoqingbao/flashattn.rs.git?rev=c214fff#c214fff03a0b2058ba88eb01e326eb0bff2c090b"
 dependencies = [
  "anyhow",
- "candle-core",
+ "candle-core 0.8.3 (git+https://github.com/guoqingbao/candle.git?rev=8ac335c)",
  "cudaforge",
  "half",
  "once_cell",
@@ -2479,7 +2510,7 @@ dependencies = [
 [[package]]
 name = "kernels"
 version = "0.7.1"
-source = "git+https://github.com/guoqingbao/attention.rs.git?rev=2631edf#2631edf150e705b09f64f85432e7b9db057198be"
+source = "git+https://github.com/guoqingbao/attention.rs.git?rev=eddc50f#eddc50f39921d28b6a117e73f21a7802636131aa"
 dependencies = [
  "anyhow",
  "cudaforge",
@@ -2772,10 +2803,10 @@ dependencies = [
 [[package]]
 name = "metal-kernels"
 version = "0.2.6"
-source = "git+https://github.com/guoqingbao/attention.rs.git?rev=2631edf#2631edf150e705b09f64f85432e7b9db057198be"
+source = "git+https://github.com/guoqingbao/attention.rs.git?rev=eddc50f#eddc50f39921d28b6a117e73f21a7802636131aa"
 dependencies = [
  "anyhow",
- "candle-core",
+ "candle-core 0.8.3 (git+https://github.com/guoqingbao/candle.git?rev=ef28830)",
  "metal 0.27.0",
  "once_cell",
  "thiserror 1.0.69",
@@ -6057,7 +6088,7 @@ dependencies = [
  "base64 0.22.1",
  "bincode",
  "bytemuck",
- "candle-core",
+ "candle-core 0.8.3 (git+https://github.com/guoqingbao/candle.git?rev=ef28830)",
  "candle-nn",
  "clap",
  "colored",

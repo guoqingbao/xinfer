@@ -474,6 +474,59 @@ impl Qwen4QSAAttention {
         let (key_cache, value_cache) = cache.ok_or_else(|| {
             candle_core::Error::Msg("Qwen4 QSA requires paged K/V cache tensors".into())
         })?;
+        #[cfg(feature = "metal")]
+        if xs.device().is_metal() {
+            let cu =
+                if input_metadata.is_prefill {
+                    Some(input_metadata.cu_seqlens_q.as_ref().ok_or_else(|| {
+                        candle_core::Error::Msg("QSA missing packed offsets".into())
+                    })?)
+                } else {
+                    None
+                };
+            let table = input_metadata
+                .block_tables
+                .as_ref()
+                .ok_or_else(|| candle_core::Error::Msg("QSA missing page table".into()))?;
+            let max_context = input_metadata
+                .context_lens_host
+                .as_ref()
+                .and_then(|lens| lens.iter().copied().max())
+                .ok_or_else(|| candle_core::Error::Msg("QSA missing context lengths".into()))?
+                as usize;
+            let (q, groups) =
+                self.prepare_index_qk(xs, positions, cu, seq_slots, rotary_emb, key_cache)?;
+            let side = self.side_cache(key_cache, groups.dtype())?;
+            return match attention_rs::qwen4::qsa_paged_groups_metal(
+                &q,
+                &groups,
+                &side,
+                positions,
+                cu,
+                table,
+                self.compress_ratio,
+                self.indexer_budget,
+                max_context,
+            )? {
+                Some(selected) => self.attention.forward_qsa_sparse(
+                    xs,
+                    rotary_emb.clone(),
+                    positions,
+                    cache,
+                    input_metadata,
+                    &selected,
+                    self.compress_ratio,
+                ),
+                None => self.attention.forward(
+                    xs,
+                    &Some(rotary_emb.clone()),
+                    None,
+                    positions,
+                    cache,
+                    input_metadata,
+                ),
+            };
+        }
         let selected_groups = self.prepare_selected_groups(
             xs,
             positions,

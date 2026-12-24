@@ -186,6 +186,7 @@ pub struct KVCacheAllocator {
     num_hidden_layers: usize,
     /// Number of layers that need KV cache (excludes GDN/Mamba layers)
     num_kv_layers: usize,
+    qsa_bytes_per_block: usize,
     num_kv_heads: usize,
     head_dim: usize,
     num_shards: usize,
@@ -353,13 +354,37 @@ impl KVCacheAllocator {
         let num_kv_layers = if let Some(block_types) = qwen3_hybrid_layer_types(config) {
             block_types
                 .iter()
-                .filter(|t| t.as_str() == "full_attention")
+                .filter(|t| matches!(t.as_str(), "full_attention" | "qwen_sparse_attention"))
                 .count()
         } else if let Some(layout) = gemma4_kv_cache_layout(config) {
             // Gemma4 E2B/E4B: KV-shared layers reuse an earlier layer's cache.
             gemma4_num_kv_caches(&layout)
         } else {
             config.num_hidden_layers
+        };
+
+        // QSA retains a compressed index and one FP32 pending sum per
+        // page per sparse layer. The index follows the rotary table dtype.
+        let qsa_bytes_per_block = if config
+            .architectures
+            .as_ref()
+            .and_then(|v| v.first())
+            .is_some_and(|arch| crate::utils::is_qwen4_arch_name(arch))
+        {
+            crate::utils::resolve_qwen4_config(config).map_or(0, |qsa| {
+                let index_size =
+                    if econfig.weight_file.is_some() || config.higher_precision_required() {
+                        DType::F32.size_in_bytes()
+                    } else {
+                        dtype.size_in_bytes()
+                    };
+                let groups = econfig.block_size / qsa.indexer_compress_ratio.max(1);
+                num_kv_layers
+                    * qsa.indexer_head_dim
+                    * (groups * index_size + DType::F32.size_in_bytes())
+            })
+        } else {
+            0
         };
 
         let (hybrid_mamba_slot_bytes, hybrid_num_gdn_layers) = if let Some(block_types) =
@@ -560,6 +585,7 @@ impl KVCacheAllocator {
         Self {
             num_hidden_layers: config.num_hidden_layers,
             num_kv_layers,
+            qsa_bytes_per_block,
             num_kv_heads: config.num_key_value_heads,
             head_dim,
             num_shards,
@@ -1040,7 +1066,14 @@ impl KVCacheAllocator {
             KvCacheDtype::Turbo4 | KvCacheDtype::Turbo3
         );
 
-        let base = if tq_full {
+        let base = if self.kvcache_dtype == KvCacheDtype::Q8_0 {
+            (0..self.num_kv_layers)
+                .map(|idx| {
+                    let (page, heads, d) = self.layer_flash_key_value_block_shape(idx);
+                    page * heads * d.div_ceil(32) * 34 * 2
+                })
+                .sum()
+        } else if tq_full {
             // turbo4/turbo3: standard K/V cache is NOT allocated per-block
             0
         } else if self.kv_backend.is_deepseek_v4() {
@@ -1115,7 +1148,7 @@ impl KVCacheAllocator {
             _ => 0,
         };
 
-        base + tq_extra
+        base + tq_extra + self.qsa_bytes_per_block
     }
 
     /// Calculate required memory for given parameters
@@ -1519,7 +1552,19 @@ impl KVCacheAllocator {
             }
         }
 
-        let cache_dtype = if self.kvcache_dtype.is_fp8_keys() {
+        let q8 = self.kvcache_dtype == crate::utils::config::KvCacheDtype::Q8_0;
+        if q8
+            && (!device.is_metal()
+                || !self.kv_backend.is_flash()
+                || pd_config.is_some()
+                || (0..self.num_kv_layers).any(|idx| {
+                    let (_, _, d) = self.layer_flash_key_value_block_shape(idx);
+                    !(32..=256).contains(&d) || d % 32 != 0
+                }))
+        {
+            candle_core::bail!("Q8_0 KV requires local Metal flash attention with head dimensions divisible by 32 up to 256");
+        }
+        let cache_dtype = if self.kvcache_dtype.is_fp8_keys() || q8 {
             DType::U8
         } else {
             dtype
@@ -1642,6 +1687,11 @@ impl KVCacheAllocator {
             let mut cpu_cache = Vec::new();
             for layer_idx in 0..self.num_kv_layers {
                 let (_, kv_heads, hd) = self.layer_flash_key_value_block_shape(layer_idx);
+                let hd = if self.kvcache_dtype == crate::utils::config::KvCacheDtype::Q8_0 {
+                    hd / 32 * 34
+                } else {
+                    hd
+                };
                 let key_blocks = Tensor::empty(
                     (std_gpu_blocks, self.block_size, kv_heads, hd),
                     cache_dtype,
@@ -1658,6 +1708,11 @@ impl KVCacheAllocator {
             }
             for layer_idx in 0..self.num_kv_layers {
                 let (_, kv_heads, hd) = self.layer_flash_key_value_block_shape(layer_idx);
+                let hd = if self.kvcache_dtype == crate::utils::config::KvCacheDtype::Q8_0 {
+                    hd / 32 * 34
+                } else {
+                    hd
+                };
                 let key_blocks = Tensor::zeros(
                     (std_cpu_blocks, self.block_size, kv_heads, hd),
                     cache_dtype,

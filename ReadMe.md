@@ -132,16 +132,22 @@ Add `--kvcache-dtype` to compress KV cache and extend context length:
 <details>
 <summary><b>Apple Silicon (M4)</b></summary>
 
-| Model | Batch Size | Output Tokens | Time (s) | Throughput (tokens/s) |
-|---|---|---|---|---|
-| Qwen3-0.6B (BF16) | 128 | 63488 | 83.13s | 763.73 |
-| Qwen3-0.6B (BF16) | 32 | 15872 | 23.53s | 674.43 |
-| Qwen3-0.6B (BF16) | 1 | 456 | 9.23s | 49.42 |
-| Qwen3-4B (Q4_K_M) | 1 | 1683 | 52.62s | 31.98 |
-| Qwen3-8B (Q2_K) | 1 | 1300 | 80.88s | 16.07 |
-| Qwen3.5-4B (Q3_K_M) | 1 | 1592 | 69.04s | 23.06 |
-| Qwen3.5-2B (NVFP4) | 1 | 1883 | 60.76s | 30.99 |
-| Qwen3.5-2B (NVFP4) | 2 | 3942 | 81.96s | 48.10 |
+| Model | Batch size | Output tokens | Decode time (s) | Throughput (tokens/s) |
+|---|---:|---:|---:|---:|
+| Qwen3-0.6B (F16) | 32 | 2,048 | 1.62 | **1,261.08** |
+| Qwen3-0.6B (F16) | 16 | 1,024 | 1.44 | 712.60 |
+| Qwen3-0.6B (F16) | 4 | 256 | 1.25 | 205.62 |
+| Qwen3-0.6B (F16) | 1 | 64 | 1.19 | 53.83 |
+| Qwen3-0.6B (BF16) | 1 | 456 | 9.74 | 46.81 |
+| Qwen3-4B (Q8_0) | 1 | 1,683 | 77.01 | 21.85 |
+| Qwen3-4B (Q4_K_M) | 1 | 1,683 | ≈53 | ≈32.0 |
+| Qwen3-8B (Q2_K) | 1 | 1,300 | ≈62 | ≈20.9 |
+| DeepSeek-R1-0528-Qwen3-8B (Q2_K) | 1 | 1,300 | 62.29 | 20.87 |
+| Qwen3.5-4B (Q3_K_M) | 1 | 1,592 | 55.19 | 28.84 |
+| Qwen3.5-2B (NVFP4) | 1 | 1,883 | 68.60 | 27.45 |
+| Qwen3.5-2B (NVFP4) | 2 | 3,942 | 79.25 | 49.74 |
+
+Throughput covers decode across the entire batch. [M4 benchmark setup](docs/performance.md#metal-decode-benchmark)
 
 </details>
 
@@ -213,6 +219,9 @@ xinfer --m unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF \
 
 # Metal/MacOS
 xinfer --m unsloth/Qwen3.5-4B-GGUF --f Qwen3.5-4B-Q4_K_M.gguf
+
+# Optional lossy Q8_0 KV cache on Metal
+xinfer --m /path/to/model.gguf --kvcache-dtype q8_0
 ```
 
 ---
