@@ -227,26 +227,17 @@ impl Qwen4QSAAttention {
             self.compress_ratio,
         )?;
 
-        let requested_topk = self.indexer_budget / self.compress_ratio;
-        let mut selected_by_sequence = Vec::with_capacity(token_count);
-        for row in 0..token_count {
-            selected_by_sequence.push(attention_rs::qwen4::qsa_select_decode_paged(
-                &q_normed.narrow(0, row, 1)?,
-                &side_cache,
-                block_tables,
-                &positions.narrow(0, row, 1)?,
-                row,
-                self.compress_ratio,
-                requested_topk,
-            )?);
-        }
-        // The selector returns the same fixed budget width for every row, so
-        // this also has a stable shape for captured decode graphs.
-        if selected_by_sequence.len() == 1 {
-            Ok(selected_by_sequence.pop().unwrap())
-        } else {
-            Tensor::cat(&selected_by_sequence.iter().collect::<Vec<_>>(), 0)
-        }
+        // Score all sequences in one launch and keep a fixed selection width
+        // for graph replay. Each row uses its own device position and page table.
+        attention_rs::qwen4::qsa_select_decode_paged(
+            &q_normed,
+            &side_cache,
+            block_tables,
+            positions,
+            0,
+            self.compress_ratio,
+            self.indexer_budget / self.compress_ratio,
+        )
     }
 
     fn select_sequence_groups(

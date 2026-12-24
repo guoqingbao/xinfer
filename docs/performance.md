@@ -6,6 +6,75 @@ This document contains detailed performance benchmarks for xInfer across differe
 
 > Tested on **V100-32G**, **A100-40G**, **Hopper-80G** and **RTX 5090**
 
+### Qwen4 FP8 batch throughput on H800 PCIe
+
+One H800 PCIe on device 1, CUDA 13.0, BF16 activations, CUDA graphs enabled.
+The baseline used xInfer `6907886` and attention.rs `8f9456b`. Both binaries
+used `cargo build --release --features cuda,nccl`. The optimized build uses
+the sibling attention.rs checkout through a Cargo patch.
+
+A separate CLI run submitted 32 different prompts together, totaling 5928
+input tokens, with 96 greedy output tokens each. All 32 response texts
+matched the baseline. The engine reported **570.77 → 1042.21 tokens/s**
+for decode (+82.6%) and **7185.45 → 7749.02 tokens/s** for prefill (+7.8%).
+One prompt exceeded the 2048-token QSA budget.
+
+The streaming results are medians of three warm runs against the local chat
+endpoint. Each request generated 96 tokens. The sampled runs used temperature
+0.8, top-k 20 and top-p 0.95. The CUDA sampler now reads all sorted ranks,
+so sampled continuations can change with the same seed.
+
+| Concurrent requests | Strategy | Decode estimate before → after (tokens/s) | End-to-end output before → after (tokens/s) |
+|---:|---|---:|---:|
+| 1 | Greedy | 87.3 → 90.4 | 77.7 → 88.1 |
+| 1 | Sampled | 85.1 → 91.2 | 76.6 → 88.7 |
+| 8 | Greedy | 421.7 → 542.7 | 327.7 → 502.1 |
+| 8 | Sampled | 413.6 → 540.9 | 321.7 → 499.9 |
+| 32 | Greedy | 594.2 → 1082.2 | 441.1 → 998.1 |
+| 32 | Sampled | 549.2 → 1059.2 | 415.2 → 978.7 |
+
+The decode estimate divides 95 tokens per request by the interval from the
+last first text chunk to the end of the batch. Staggered admission can affect
+this estimate. End-to-end throughput includes HTTP, scheduling and prefill.
+For 32 sampled requests, time until every request had produced text fell from
+1861 ms to 269 ms.
+
+With two output tokens per request, prompt tokens divided by time until all
+requests had produced text rose from 4336 to 5456 tokens/s for one 2028-token
+prompt and from 4234 to 6946 tokens/s for eight 508-token prompts. These
+include request processing. Median runner time for the single 2028-token
+prefill fell from 385 to 368 ms.
+
+To reproduce the streaming measurements, start the server and run
+[bench/bench_batch.py](../bench/bench_batch.py) in a second shell with Python
+and `requests` installed.
+
+```bash
+target/release/xinfer --m /data/Qwen4-35B-A3B-FP8 --server 127.0.0.1:9906 \
+    --d 1 --max-num-seqs 32 --max-model-len 4096 --disable-prefix-cache
+```
+
+```bash
+no_proxy=127.0.0.1 python3 bench/bench_batch.py --runs 3
+```
+
+To reproduce the fixed CLI batch, pass all 32 prompts in one invocation.
+
+```bash
+prompts=$(python3 - <<'PYTHON'
+print("|".join(
+    f"Topic {i}: "
+    + "The quick brown fox jumps over the lazy dog. " * (210 if i == 0 else 5 + i % 10)
+    + "Write a long and detailed essay about the history of computers and mathematics."
+    for i in range(32)
+))
+PYTHON
+)
+target/release/xinfer --m /data/Qwen4-35B-A3B-FP8 --d 1 --max-model-len 4096 \
+    --max-num-seqs 32 --disable-prefix-cache --ignore-eos --prompts "$prompts" \
+    --temperature 0 --max-tokens 96
+```
+
 ### Single Request Decoding Speed
 
 | Model | Format | Size | Hardware | Decoding Speed |

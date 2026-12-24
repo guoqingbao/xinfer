@@ -96,7 +96,7 @@ pub struct LLMEngine {
     default_chat_template: String,
     template: ChatTemplate,
     prompt_replay_candidates: Vec<Vec<u32>>,
-    stream_decoders: HashMap<usize, super::DecodeStreamType>,
+    stream_decoders: HashMap<usize, super::StreamDecoder>,
     stream_senders: HashMap<usize, Sender<StreamItem>>,
     request_types: HashMap<usize, RequestType>,
     decode_start_times: HashMap<usize, usize>,
@@ -823,15 +823,7 @@ impl LLMEngine {
         }
 
         if *request_type == RequestType::Stream {
-            let tokenizer = self.tokenizer.clone();
-            let leaked: &'static _ = Box::leak(Box::new(tokenizer));
-            let decoder = leaked.decode_stream(false);
-            let wrapped = super::StreamWithTokenizer {
-                _tokenizer: unsafe { Box::from_raw(leaked as *const _ as *mut _) },
-                stream: decoder,
-            };
-            let boxed_decoder: Box<dyn super::DecodeStreamTrait + Send + Sync> = Box::new(wrapped);
-            self.stream_decoders.insert(seq_id, boxed_decoder);
+            self.stream_decoders.insert(seq_id, Default::default());
         }
         self.active_requests.insert(seq_id);
         self.work_ready.notify_one();
@@ -1459,7 +1451,7 @@ impl LLMEngine {
                             for tok in replay.into_iter().chain(appended.iter().copied()) {
                                 if *request_type == RequestType::Stream {
                                     if let Some(decoder) = self.stream_decoders.get_mut(&seq_id) {
-                                        if let Some(text) = decoder.step(tok)? {
+                                        if let Some(text) = decoder.step(&self.tokenizer, tok)? {
                                             let _ = sender.try_send(StreamItem::Token(text, tok));
                                         }
                                     }
@@ -1535,7 +1527,9 @@ impl LLMEngine {
                             if *request_type == RequestType::Stream {
                                 if let Some(decoder) = self.stream_decoders.get_mut(&seq_id) {
                                     for token_id in token_ids {
-                                        if let Some(tok) = decoder.step(token_id)? {
+                                        if let Some(tok) =
+                                            decoder.step(&self.tokenizer, token_id)?
+                                        {
                                             let result =
                                                 sender.try_send(StreamItem::Token(tok, token_id));
                                             if result.is_err() {

@@ -4,20 +4,20 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Existing release tag to rebuild, for example v0.14.8"
+        description: "Existing release tag to rebuild, for example v0.14.9"
         required: true
-        default: "v0.14.8"
+        default: "v0.14.9"
   push:
     tags:
       - "v*.*.*"
 
 permissions:
-  contents: write
-  id-token: write
-  packages: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  RAYON_NUM_THREADS: "2"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -30,18 +30,21 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Validate package versions
         id: version
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-          npm_asset="$(node -p "require('./npm/package.json').assetVersion || require('./npm/package.json').version")"
-          if [ "$cargo_version" != "$npm_asset" ]; then
-            echo "Cargo.toml version ($cargo_version) must match npm/package.json assetVersion ($npm_asset)" >&2
+          npm_version="$(node -p "require('./npm/package.json').version")"
+          npm_asset="$(node -p "require('./npm/package.json').assetVersion")"
+          if [ "$cargo_version" != "$npm_version" ] || [ "$cargo_version" != "$npm_asset" ]; then
+            echo "Cargo version ($cargo_version), npm version ($npm_version) and assetVersion ($npm_asset) must match" >&2
             exit 1
           fi
           expected_tag="v${cargo_version}"
-          release_tag="${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}"
+          release_tag="$RELEASE_TAG"
           if [ "$release_tag" != "$expected_tag" ]; then
             echo "Tag $release_tag must match package version $expected_tag" >&2
             exit 1
@@ -49,350 +52,117 @@ jobs:
           echo "version=${cargo_version}" >> "$GITHUB_OUTPUT"
           echo "tag=${release_tag}" >> "$GITHUB_OUTPUT"
 
-  # ---------------------------------------------------------------------------
-  # CUDA x64 container builds:
-  # - SM70/75/80/89 use CUDA 12.6 for broad driver compatibility.
-  # - Build in Ubuntu 20.04 so these artifacts run on Ubuntu 20.04-era hosts.
-  # - GitHub-hosted runners need low build parallelism for flashinfer/cutlass.
-  # ---------------------------------------------------------------------------
-  cuda-x64:
-    name: cuda-${{ matrix.sm_name }}
-    runs-on: ubuntu-latest
+  # Each SM and package runs on a fresh standard runner. Pull the image
+  # after reclaiming disk space so large CUDA layers fit on the host.
+  cuda-binary:
+    name: cuda-sm${{ matrix.sm }}-binary
     needs: validate
-    strategy:
+    runs-on: ${{ matrix.sm == '121' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy: &cuda_targets
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 4
       matrix:
         include:
           - sm: "70"
-            sm_name: sm70
-            cuda_version: "12.6.3"
-            features: "cuda,nccl"
-            python_features: "cuda,nccl,python"
+            image: &cuda12 nvidia/cuda:12.6.3-cudnn-devel-ubuntu20.04
           - sm: "75"
-            sm_name: sm75
-            cuda_version: "12.6.3"
-            features: "cuda,nccl"
-            python_features: "cuda,nccl,python"
+            image: *cuda12
           - sm: "80"
-            sm_name: sm80
-            cuda_version: "12.6.3"
-            features: "cuda,nccl,flashinfer,cutlass"
-            python_features: "cuda,nccl,flashinfer,cutlass,python"
+            image: *cuda12
           - sm: "89"
-            sm_name: sm89
-            cuda_version: "12.6.3"
-            features: "cuda,nccl,flashinfer,cutlass"
-            python_features: "cuda,nccl,flashinfer,cutlass,python"
-    container:
-      image: docker.io/nvidia/cuda:${{ matrix.cuda_version }}-cudnn-devel-ubuntu20.04
-    env:
-      CUDA_COMPUTE_CAP: ${{ matrix.sm }}
-      DEBIAN_FRONTEND: noninteractive
-      CARGO_BUILD_JOBS: "2"
-      CUDAFORGE_THREADS: "2"
-      RAYON_NUM_THREADS: "2"
-    steps:
-      - uses: actions/checkout@v4
-
-      # Ubuntu 20.04 ships git 2.25.1, whose sparse-checkout chokes during
-      # cudaforge's `git clone --filter/--sparse` of the flashinfer repo:
-      #   fatal: cannot change to '<remote-url>': No such file or directory
-      #   error: failed to initialize sparse-checkout
-      # Only sm80/sm89 hit this (they enable the `flashinfer` feature, which
-      # triggers cudaforge to clone flashinfer; sm70/sm75 use `cuda,nccl` only
-      # and never invoke the clone). Pull a modern git from the git-core PPA.
-      - name: Install system dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends --allow-change-held-packages \
-            software-properties-common ca-certificates curl gnupg
-          add-apt-repository -y ppa:git-core/ppa
-          apt-get update
-          apt-get install -y --no-install-recommends --allow-change-held-packages \
-            libnccl-dev libnccl2 \
-            curl git ca-certificates \
-            clang libclang-dev \
-            python3-pip patchelf dpkg-dev \
-            perl make
-          rm -rf /var/lib/apt/lists/*
-          git --version
-
-      - name: Install Rust
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      - name: Install maturin and cargo-deb
-        run: |
-          . "$HOME/.cargo/env"
-          pip3 install --no-cache-dir maturin patchelf cffi
-          cargo install cargo-deb
-
-      - name: Build xinfer binary
-        run: |
-          . "$HOME/.cargo/env"
-          cargo build --release --bin xinfer --features "${{ matrix.features }}"
-
-      - name: Build Python wheel
-        run: |
-          . "$HOME/.cargo/env"
-          ./build.sh --release --features "${{ matrix.python_features }}"
-
-      - name: Bundle runtime libraries with binary
-        run: bash .github/scripts/bundle-binary-libs.sh target/release/xinfer target/release/lib
-
-      - name: Package deb
-        run: |
-          . "$HOME/.cargo/env"
-          cargo deb --no-build --output "dist/xinfer-linux-x64-${{ matrix.sm_name }}.deb"
-
-      - name: Package tar.gz
-        run: |
-          mkdir -p dist/xinfer
-          cp target/release/xinfer dist/xinfer/xinfer
-          cp -a target/release/lib dist/xinfer/lib
-          tar -C dist/xinfer -czf "dist/xinfer-${{ needs.validate.outputs.version }}-linux-x64-${{ matrix.sm_name }}.tar.gz" xinfer lib
-          rm -rf dist/xinfer
-
-      - name: Collect and tag wheel with SM variant
-        run: |
-          mkdir -p dist/wheels
-          for whl in target/wheels/*.whl; do
-            base="$(basename "$whl")"
-            tagged="$(echo "$base" | sed "s/-cp/-${{ matrix.sm }}-cp/")"
-            cp "$whl" "dist/wheels/$tagged"
-          done
-          ls -la dist/wheels/
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: xinfer-cuda-${{ matrix.sm_name }}
-          path: |
-            dist/*.tar.gz
-            dist/*.deb
-            dist/wheels/*.whl
-
-  # ---------------------------------------------------------------------------
-  # CUDA 13 x64 builds: SM90+ on self-hosted runner (CUDA 13.0 already installed)
-  # Builds run sequentially (max-parallel: 1) switching CUDA_COMPUTE_CAP.
-  # ---------------------------------------------------------------------------
-  cuda:
-    name: cuda-${{ matrix.sm_name }}
-    runs-on: self-hosted
-    needs: validate
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
+            image: *cuda12
           - sm: "90"
-            sm_name: sm90
-            features: "cuda,nccl,flashinfer,cutlass"
-            python_features: "cuda,nccl,flashinfer,cutlass,python"
+            image: &cuda13 nvidia/cuda:13.0.0-cudnn-devel-ubuntu22.04
           - sm: "100"
-            sm_name: sm100
-            features: "cuda,nccl,flashinfer,cutlass"
-            python_features: "cuda,nccl,flashinfer,cutlass,python"
+            image: *cuda13
           - sm: "120"
-            sm_name: sm120
-            features: "cuda,nccl,flashinfer,cutlass"
-            python_features: "cuda,nccl,flashinfer,cutlass,python"
-    env:
-      CUDA_COMPUTE_CAP: ${{ matrix.sm }}
-      RAYON_NUM_THREADS: "128"
+            image: *cuda13
+          - sm: "121"
+            image: nvidia/cuda:13.0.0-cudnn-devel-ubuntu24.04
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Clean previous build artifacts
-        run: cargo clean 2>/dev/null || true
-
-      - name: Ensure perl available for vendored OpenSSL build
-        run: |
-          if ! command -v perl >/dev/null 2>&1; then
-            if command -v apt-get >/dev/null 2>&1; then
-              sudo apt-get update && sudo apt-get install -y perl make
-            else
-              echo "ERROR: perl is required to build vendored OpenSSL." >&2
-              exit 1
-            fi
-          fi
-          command -v make >/dev/null 2>&1 || { echo "ERROR: make is required to build vendored OpenSSL." >&2; exit 1; }
-
-      - name: Build xinfer binary
-        run: cargo build --release --bin xinfer --features "${{ matrix.features }}"
-
-      - name: Build Python wheel
-        run: ./build.sh --release --features "${{ matrix.python_features }}"
-
-      - name: Bundle runtime libraries with binary
-        run: bash .github/scripts/bundle-binary-libs.sh target/release/xinfer target/release/lib
-
-      - name: Package deb
-        run: cargo deb --no-build --output "dist/xinfer-linux-x64-${{ matrix.sm_name }}.deb"
-
-      - name: Package tar.gz
-        run: |
-          mkdir -p dist/xinfer
-          cp target/release/xinfer dist/xinfer/xinfer
-          cp -a target/release/lib dist/xinfer/lib
-          tar -C dist/xinfer -czf "dist/xinfer-${{ needs.validate.outputs.version }}-linux-x64-${{ matrix.sm_name }}.tar.gz" xinfer lib
-          rm -rf dist/xinfer
-
-      - name: Collect and tag wheel with SM variant
-        run: |
-          mkdir -p dist/wheels
-          for whl in target/wheels/*.whl; do
-            base="$(basename "$whl")"
-            tagged="$(echo "$base" | sed "s/-cp/-${{ matrix.sm }}-cp/")"
-            cp "$whl" "dist/wheels/$tagged"
-          done
-          ls -la dist/wheels/
-
-      - uses: actions/upload-artifact@v4
+      - &checkout
+        uses: actions/checkout@v6
         with:
-          name: xinfer-cuda-${{ matrix.sm_name }}
-          path: |
-            dist/*.tar.gz
-            dist/*.deb
-            dist/wheels/*.whl
+          persist-credentials: false
+      - &cuda_build
+        name: Build in CUDA container
+        env:
+          IMAGE: ${{ matrix.image }}
+          CUDA_COMPUTE_CAP: ${{ matrix.sm }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          CUDAFORGE_THREADS: "1"
+          CMAKE_BUILD_PARALLEL_LEVEL: "2"
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          df -h /
+          docker run --rm -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
+            -e CUDA_COMPUTE_CAP -e VERSION -e CARGO_BUILD_JOBS -e RAYON_NUM_THREADS \
+            -e CUDAFORGE_THREADS -e CMAKE_BUILD_PARALLEL_LEVEL \
+            "$IMAGE" bash .github/scripts/package-cuda.sh "$GITHUB_JOB"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xinfer-build-cuda-sm${{ matrix.sm }}-binary
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
 
-  # ---------------------------------------------------------------------------
-  # CUDA ARM build: SM121 (DGX Spark / GB10) — native aarch64 GitHub runner
-  # Uses GitHub's ARM64 runner with CUDA 13 container.
-  # Limited parallelism (2 threads) to fit runner resources.
-  # ---------------------------------------------------------------------------
-  cuda-sm121:
-    name: cuda-sm121
-    runs-on: ubuntu-24.04-arm
-    needs: validate
-    container:
-      image: docker.io/nvidia/cuda:13.0.0-cudnn-devel-ubuntu24.04
-    env:
-      CUDA_COMPUTE_CAP: "121"
-      DEBIAN_FRONTEND: noninteractive
-      CUDAFORGE_THREADS: "2"
-      RAYON_NUM_THREADS: "2"
+  cuda-wheel:
+    name: cuda-sm${{ matrix.sm }}-wheel
+    needs: [validate, cuda-binary]
+    runs-on: ${{ matrix.sm == '121' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy: *cuda_targets
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install system dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends --allow-change-held-packages \
-            libnccl-dev libnccl2 \
-            curl git ca-certificates \
-            clang libclang-dev \
-            python3-pip patchelf dpkg-dev \
-            perl make
-          rm -rf /var/lib/apt/lists/*
-
-      - name: Install Rust
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      - name: Install maturin and cargo-deb
-        run: |
-          . "$HOME/.cargo/env"
-          pip3 install --no-cache-dir --break-system-packages maturin patchelf cffi
-          cargo install cargo-deb
-
-      - name: Build xinfer binary
-        run: |
-          . "$HOME/.cargo/env"
-          cargo build --release --bin xinfer --features "cuda,nccl,flashinfer,cutlass"
-
-      - name: Build Python wheel
-        run: |
-          . "$HOME/.cargo/env"
-          ./build.sh --release --features "cuda,nccl,flashinfer,cutlass,python"
-
-      - name: Bundle runtime libraries with binary
-        run: bash .github/scripts/bundle-binary-libs.sh target/release/xinfer target/release/lib
-
-      - name: Package deb
-        run: |
-          . "$HOME/.cargo/env"
-          cargo deb --no-build --output "dist/xinfer-linux-arm64-sm121.deb"
-
-      - name: Package tar.gz
-        run: |
-          mkdir -p dist/xinfer
-          cp target/release/xinfer dist/xinfer/xinfer
-          cp -a target/release/lib dist/xinfer/lib
-          tar -C dist/xinfer -czf "dist/xinfer-${{ needs.validate.outputs.version }}-linux-arm64-sm121.tar.gz" xinfer lib
-          rm -rf dist/xinfer
-
-      - name: Collect and tag wheel with SM variant
-        run: |
-          mkdir -p dist/wheels
-          for whl in target/wheels/*.whl; do
-            base="$(basename "$whl")"
-            tagged="$(echo "$base" | sed "s/-cp/-121-cp/")"
-            cp "$whl" "dist/wheels/$tagged"
-          done
-          ls -la dist/wheels/
-
-      - uses: actions/upload-artifact@v4
+      - *checkout
+      - uses: actions/download-artifact@v8
         with:
-          name: xinfer-cuda-sm121
-          path: |
-            dist/*.tar.gz
-            dist/*.deb
-            dist/wheels/*.whl
+          name: xinfer-build-cuda-sm${{ matrix.sm }}-binary
+          path: prebuilt
+      - *cuda_build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xinfer-build-cuda-sm${{ matrix.sm }}-wheel
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
 
-  # ---------------------------------------------------------------------------
-  # Metal build (macOS) — GitHub-hosted runner
-  # ---------------------------------------------------------------------------
   metal:
-    name: metal-${{ matrix.npm_target }}
+    name: metal-darwin-arm64-${{ matrix.package }}
     runs-on: macos-latest
     needs: validate
     env:
-      # Metal BF16 kernels require macOS 14+ / Metal 3.1. Lower deployment
-      # targets compile successfully but omit __HAVE_BFLOAT__ kernel variants.
+      # BF16 kernels require macOS 14+ / Metal 3.1.
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - rust_target: aarch64-apple-darwin
-            npm_target: darwin-arm64
+        package: [binary, wheel]
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
-
-      - name: Install maturin
-        run: pip3 install --break-system-packages maturin cffi
-
-      - name: Build xinfer binary
-        run: cargo build --release --target ${{ matrix.rust_target }} --bin xinfer --features "metal"
-
-      - name: Build Python wheel
-        run: ./build.sh --release --features "metal,python"
-
-      - name: Package tar.gz
+          targets: aarch64-apple-darwin
+      - name: Build and package binary
+        if: matrix.package == 'binary'
         run: |
-          mkdir -p "dist/xinfer"
-          cp "target/${{ matrix.rust_target }}/release/xinfer" "dist/xinfer/xinfer"
-          tar -C dist/xinfer -czf "dist/xinfer-${{ needs.validate.outputs.version }}-${{ matrix.npm_target }}-metal.tar.gz" xinfer
-          rm -rf dist/xinfer
-
-      - name: Collect wheel
+          cargo build --release --target aarch64-apple-darwin --bin xinfer --features metal
+          mkdir -p dist
+          tar -czf "dist/xinfer-${{ needs.validate.outputs.version }}-darwin-arm64-metal.tar.gz" \
+            -C target/aarch64-apple-darwin/release xinfer
+      - name: Build and collect Python wheel
+        if: matrix.package == 'wheel'
         run: |
+          python3 -m venv "$RUNNER_TEMP/wheel-env"
+          source "$RUNNER_TEMP/wheel-env/bin/activate"
+          python -m pip install maturin cffi
+          ./build.sh --release --features metal,python
           mkdir -p dist/wheels
           cp target/wheels/*.whl dist/wheels/
-          ls -la dist/wheels/
-
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: xinfer-${{ matrix.npm_target }}-metal
-          path: |
-            dist/*.tar.gz
-            dist/wheels/*.whl
+          name: xinfer-build-darwin-arm64-metal-${{ matrix.package }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
 
   # ---------------------------------------------------------------------------
   # Checksums + GitHub Release
@@ -400,24 +170,33 @@ jobs:
   checksums:
     name: checksums
     runs-on: ubuntu-latest
-    needs: [validate, cuda-x64, cuda, cuda-sm121, metal]
+    needs: [validate, cuda-binary, cuda-wheel, metal]
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - *checkout
+      - uses: actions/download-artifact@v8
         with:
+          pattern: xinfer-build-*
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
+      - name: Verify all packages and generate SHA256SUMS
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
           cd dist
+          bash "$GITHUB_WORKSPACE/.github/scripts/verify-release.sh"
           find . -type f \( -name "*.tar.gz" -o -name "*.deb" -o -name "*.whl" \) \
             -exec sha256sum {} + > SHA256SUMS
           cat SHA256SUMS
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: xinfer-release-artifacts
-          path: dist/*
+          name: xinfer-checksums
+          path: dist/SHA256SUMS
+          overwrite: true
+          if-no-files-found: error
 
       - name: Upload artifacts to release
         uses: softprops/action-gh-release@v2
@@ -426,6 +205,7 @@ jobs:
           name: xInfer v${{ needs.validate.outputs.version }}
           generate_release_notes: true
           overwrite_files: true
+          fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
             dist/*.deb
@@ -459,14 +239,14 @@ jobs:
       group: pages
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           sparse-checkout: paged
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
+          name: xinfer-checksums
           path: dist
-          merge-multiple: true
 
       - name: Build PEP 503 index
         env:
@@ -490,10 +270,10 @@ jobs:
               > "site/${dir}/index.html"
           }
 
-          for whl in dist/wheels/*.whl; do
-            [ -f "$whl" ] || continue
-            orig_name="$(basename "$whl")"
-            sha="$(sha256sum "$whl" | cut -d' ' -f1)"
+          # The index only needs filenames and hashes, not gigabytes of wheel data.
+          while read -r sha whl; do
+            [[ "$whl" == ./wheels/*.whl ]] || continue
+            orig_name="${whl##*/}"
 
             # Detect variant tag from filename: SM number or "metal"
             tag="$(echo "$orig_name" | sed -n 's/.*-\([0-9]\{2,3\}\)-cp.*/\1/p')"
@@ -509,7 +289,7 @@ jobs:
               # pip parses wheel tags from the URL filename; use PEP 427 name on release
               generate_index "metal" "$std_name" "$std_name" "$sha"
             fi
-          done
+          done < dist/SHA256SUMS
 
           cp -r paged/* site/
           sed -i "s|XINFER_VER = '[^']*'|XINFER_VER = '${VERSION}'|" site/assets/js/main.js
@@ -805,14 +585,17 @@ jobs:
     name: publish-npm
     runs-on: ubuntu-latest
     needs: [validate, checksums]
+    permissions:
+      contents: read
+      id-token: write
     environment: xInfer
     env:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
       - name: Check npm package version
         id: npm_version
@@ -834,17 +617,8 @@ jobs:
       - name: Skip when npm version already exists
         if: env.NODE_AUTH_TOKEN != '' && steps.npm_version.outputs.exists == 'true'
         run: echo "npm latest is ${{ steps.npm_version.outputs.latest }}; version ${{ needs.validate.outputs.version }} already exists."
-      - name: Sync npm package version with release tag
-        if: env.NODE_AUTH_TOKEN != '' && steps.npm_version.outputs.exists != 'true'
-        run: |
-          VERSION="${{ needs.validate.outputs.version }}"
-          cd npm
-          node -e "
-            const pkg = require('./package.json');
-            pkg.version = '${VERSION}';
-            pkg.assetVersion = '${VERSION}';
-            require('fs').writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
-          "
       - name: Publish npm package
         if: env.NODE_AUTH_TOKEN != '' && steps.npm_version.outputs.exists != 'true'
-        run: npm stage publish ./npm --access public --provenance
+        run: |
+          npm install -g npm@12
+          npm stage publish ./npm --access public --provenance

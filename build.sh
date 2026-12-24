@@ -143,12 +143,21 @@ mkdir -p "$DEST_DIR"
 if [[ "$IS_METAL" == true ]]; then
   echo "Metal feature detected. Skipping xinfer binary copy for python package."
 else
-  FEATURES_BIN=$(echo "$FEATURES" | sed -E 's/\bpython\b//g' | xargs)
-  echo "Building xinfer binary..."
-  cargo build $RELEASE --bin xinfer --features "$FEATURES_BIN"
+  # CI builds the CLI on a separate runner with the same CUDA target.
+  if [[ -n "${XINFER_PREBUILT_BIN:-}" ]]; then
+    XINFER_BINARY="$XINFER_PREBUILT_BIN"
+    if [[ ! -s "$XINFER_BINARY" ]]; then
+      echo "Missing prebuilt xinfer binary: $XINFER_BINARY" >&2
+      exit 1
+    fi
+  else
+    FEATURES_BIN=$(echo "$FEATURES" | sed -E 's/\bpython\b//g' | xargs)
+    echo "Building xinfer binary..."
+    cargo build $RELEASE --bin xinfer --features "$FEATURES_BIN"
+    XINFER_BINARY="target/$PROFILE/$XINFER_BIN"
+  fi
 
   echo "Copying xinfer binary into $DEST_DIR/ ..."
-  XINFER_BINARY="target/$PROFILE/$XINFER_BIN"
   cp "$XINFER_BINARY" "$DEST_DIR/xinfer"
   chmod 755 "$DEST_DIR/xinfer"
   if command -v patchelf >/dev/null 2>&1; then
@@ -176,8 +185,7 @@ chmod 755 "$DEST_DIR/completion.py"
 
 echo "Building Python extension with maturin..."
 
-FEATURES_MATURIN=$(echo "$FEATURES" | sed -E 's/\bflashattn\b//g' | xargs)
-FEATURES_MATURIN=$(echo "$FEATURES_MATURIN" | sed -E 's/\bflashinfer\b//g' | xargs)
+FEATURES_MATURIN=$(echo "$FEATURES" | tr ', ' '\n' | grep -Ev '^(flashattn|flashinfer|)$' | paste -sd, -)
 
 echo "Python extension features: $FEATURES_MATURIN"
 
