@@ -51,6 +51,9 @@ jobs:
           fi
           echo "version=${cargo_version}" >> "$GITHUB_OUTPUT"
           echo "tag=${release_tag}" >> "$GITHUB_OUTPUT"
+      # Cargo rejects an ambiguous package name if multiple versions resolve.
+      - name: Check lockfile and shared tokenizer before starting the build matrix
+        run: cargo tree --locked -i tokenizers
 
   # Each SM and package runs on a fresh standard runner. Pull the image
   # after reclaiming disk space so large CUDA layers fit on the host.
