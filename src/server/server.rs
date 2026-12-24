@@ -411,15 +411,7 @@ pub async fn chat_completion(
         params.thinking = Some(effort.is_enabled());
         params.reasoning_effort = Some(effort);
     }
-    let (
-        img_cfg,
-        model_type,
-        tool_config,
-        engine_config,
-        guidance_tokens,
-        tokenizer,
-        chat_template,
-    ) = {
+    let (img_cfg, model_type, tool_config, engine_config, guidance_tokens) = {
         let e = data.engine.read();
         (
             e.img_cfg.clone(),
@@ -427,8 +419,6 @@ pub async fn chat_completion(
             e.tool_config.clone(),
             e.econfig.clone(),
             e.guidance_tokens.clone(),
-            e.tokenizer.clone(),
-            e.get_chat_template(),
         )
     };
 
@@ -452,6 +442,10 @@ pub async fn chat_completion(
             grammar_request.max_tokens = Some(max_tokens);
         }
 
+        let (tokenizer, chat_template) = {
+            let engine = data.engine.read();
+            (engine.tokenizer.clone(), engine.get_chat_template())
+        };
         let dispatcher = GrammarRequestDispatcher::new(
             &grammar_request,
             &guidance_tokens,

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Run from the merged artifact directory before publishing any release asset.
+set -euo pipefail
+: "${VERSION:?}"
+shopt -s nullglob
+
+require_package() {
+  local target=$1
+  shift
+  if [[ $# != 1 || ! -s "${1:-}" ]]; then
+    echo "Expected one nonempty $target package for $VERSION, found: $*" >&2
+    exit 1
+  fi
+}
+
+for sm in 70 75 80 89 90 100 120 121; do
+  arch=x64
+  deb_arch=amd64
+  platform=x86_64
+  if [[ "$sm" == 121 ]]; then
+    arch=arm64
+    deb_arch=arm64
+    platform=aarch64
+  fi
+  target="linux-$arch-sm$sm"
+  require_package "$target tar" "xinfer-$VERSION-$target.tar.gz"
+  require_package "$target deb" "xinfer-$target.deb"
+  # Debian filenames don't carry a version. Check the actual control fields.
+  deb_version=$(dpkg-deb -f "xinfer-$target.deb" Version)
+  if [[ "${deb_version%%-*}" != "$VERSION" || $(dpkg-deb -f "xinfer-$target.deb" Architecture) != "$deb_arch" ]]; then
+    echo "Expected xinfer-$target.deb for $VERSION ($deb_arch)" >&2
+    exit 1
+  fi
+  wheel=(wheels/"xinfer-$VERSION-$sm"-cp*linux*_"$platform".whl)
+  require_package "$target wheel" "${wheel[@]}"
+  unzip -Z1 "${wheel[0]}" xinfer/xinfer >/dev/null
+done
+require_package "Metal tar" "xinfer-$VERSION-darwin-arm64-metal.tar.gz"
+require_package "Metal wheel" wheels/"xinfer-$VERSION"-cp*macosx*_arm64.whl
+
+packages=(*.tar.gz *.deb wheels/*.whl)
+if (( ${#packages[@]} != 26 )); then
+  echo "Unexpected release files: ${packages[*]}" >&2
+  exit 1
+fi
