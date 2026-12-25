@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Existing release tag to rebuild, for example v0.14.9"
+        description: "Existing release tag to rebuild, for example v0.14.10"
         required: true
-        default: "v0.14.9"
+        default: "v0.14.10"
   push:
     tags:
       - "v*.*.*"
