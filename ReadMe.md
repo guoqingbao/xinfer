@@ -124,10 +124,13 @@ Add `--kvcache-dtype` to compress KV cache and extend context length:
 | **Qwen3.5/3.6/3.8 27B** | FP8 | **27B (Dense)** | **52.37** tokens/s (**Qwen3.8, Hopper**) |
 | **Qwen3.6-35B-A3B** (**Multimodal**) | FP8 | **35B (MoE)** | **151.84** tokens/s (**Hopper**) |
 | **Qwen4-35B-A3B-FP8** | FP8 MoE + FP8 PLE (host RAM) | **35B (3B active)** | **119.74** tokens/s (**Hopper**) |
+| **Muse-Glimmer-1.5-30B** | GGUF UD-IQ3_XXS | **30B (Dense)** | **61.80** tokens/s (**Hopper**) |
 | **GLM4.7 Flash** | NVFP4 | **30B (MoE)** | **103.00** tokens/s (**Hopper, Software FP4**) |
 | **Gemma4-31B** | ISQ (BF16→Q4K) | **31B (Dense)** | **41.60** tokens/s (**Hopper**) |
 | **Gemma4-26B-A4B** | NVFP4 | **26B (MoE)** | **137.23** tokens/s (**RTX 5090**), **88.50** tokens/s (**Hopper, Software FP4**) |
 | **MiniMax-M2.5** | NVFP4 | **229B (MoE)** | **64.50** tokens/s (**Hopper, Software FP4, TP=2**) |
+
+With an FP16 KV cache, Muse Glimmer processed a 1,024-token prompt at **3,864.15 tokens/s** and decoded at **61.80 tokens/s**. At 2,560 input tokens, prefill reached **4,413.79 tokens/s** and decode reached **61.84 tokens/s**. Each rate is the median of three single-request runs after warmup, with 512 generated tokens per run.
 
 <details>
 <summary><b>Apple Silicon (M4)</b></summary>
@@ -164,6 +167,7 @@ Throughput covers decode across the entire batch. [M4 benchmark setup](docs/perf
 * ✅ Qwen3.5/3.6/3.8 Dense/MoE (27B, 35B, 122B, 397B, Multimodal model)
 * ✅ Qwen3.8-Next
 * ✅ Qwen4 (Dense/MoE, 27B, 35B, QSA attention, and PLE)
+* ✅ [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (text and images, Safetensors and [GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)). GGUF image input requires the matching `mmproj` file.
 * ✅ Mistral v1, v2
 * ✅ Mistral-3-VL Reasoning (3B, 8B, 14B, Multimodal model)
 * ✅ GLM4 (0414)
@@ -325,6 +329,9 @@ xinfer --m unsloth/Qwen3.5-27B-GGUF --f Qwen3.5-27B-Q4_K_M.gguf
 
 # Local GGUF file (direct path)
 xinfer --d 0,1 --m /path/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf
+
+# Muse Glimmer text inference on one CUDA GPU
+xinfer --m /path/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf --dtype f16 --max-model-len 4096
 
 # Local GGUF folder
 xinfer --d 0,1,2,3 --m /path/to/Qwen3.5-122B-A10B-GGUF/Q3_K_M
