@@ -23,6 +23,14 @@ pub struct CudaGraph {
     stream: sys::CUstream,
 }
 
+impl Drop for CudaGraph {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = lib().cuGraphExecDestroy(self.cu_graph_exec);
+            let _ = lib().cuGraphDestroy(self.cu_graph);
+        }
+    }
+}
 impl CudaGraph {
     pub fn begin_capture(stream: sys::CUstream, mode: sys::CUstreamCaptureMode) -> Result<()> {
         unsafe {
@@ -51,6 +59,7 @@ impl CudaGraph {
                 .cuGraphInstantiateWithFlags(graph_exec.as_mut_ptr(), cu_graph, flags)
                 .result()
                 .map_err(|e| {
+                    let _ = lib().cuGraphDestroy(cu_graph);
                     candle_core::Error::Msg(format!("cuGraphInstantiateWithFlags failed: {e:?}"))
                 })?;
             graph_exec.assume_init()
