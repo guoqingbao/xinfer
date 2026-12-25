@@ -230,7 +230,8 @@ impl HyV4FlashForConditionalGeneration {
         let cache = &caches[0];
         let size = block_size(cache)?;
         let blocks = cache.0.dim(0)?;
-        if size == 0 || seq.block_table().len() * size < len || blocks * size > i32::MAX as usize {
+        let pages = crate::core::decode::active_pages(seq, size)?;
+        if blocks * size > i32::MAX as usize {
             candle_core::bail!("Invalid Hy4 decode cache")
         }
         // The sparse selector must only run after the real top-k threshold.
@@ -242,7 +243,7 @@ impl HyV4FlashForConditionalGeneration {
         };
         let mut slots =
             Vec::with_capacity(capacity + capacity.min(t.sliding_window) + capacity / g + g + 3);
-        for &block in seq.block_table().iter().take(len.div_ceil(size)) {
+        for &block in pages {
             if block as usize >= blocks {
                 candle_core::bail!("Invalid Hy4 block index")
             }
