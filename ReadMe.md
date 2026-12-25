@@ -124,7 +124,7 @@ Add `--kvcache-dtype` to compress KV cache and extend context length:
 | **Qwen3.5/3.6/3.8 27B** | FP8 | **27B (Dense)** | **52.37** tokens/s (**Qwen3.8, Hopper**) |
 | **Qwen3.6-35B-A3B** (**Multimodal**) | FP8 | **35B (MoE)** | **151.84** tokens/s (**Hopper**) |
 | **Qwen4-35B-A3B-FP8** | FP8 MoE + FP8 PLE (host RAM) | **35B (3B active)** | **119.74** tokens/s (**Hopper**) |
-| **Muse-Glimmer-1.5-30B** | GGUF UD-IQ3_XXS | **30B (Dense)** | **73.38** tokens/s (**Hopper**, repacked IQ3_S, FP8 prefill) |
+| **Muse-Glimmer-1.5-30B** | GGUF UD-IQ3_XXS | **30B (Dense)** | **73.38** tokens/s (**Hopper**) |
 | **GLM4.7 Flash** | NVFP4 | **30B (MoE)** | **103.00** tokens/s (**Hopper, Software FP4**) |
 | **Gemma4-31B** | ISQ (BF16→Q4K) | **31B (Dense)** | **41.60** tokens/s (**Hopper**) |
 | **Gemma4-26B-A4B** | NVFP4 | **26B (MoE)** | **137.23** tokens/s (**RTX 5090**), **88.50** tokens/s (**Hopper, Software FP4**) |
