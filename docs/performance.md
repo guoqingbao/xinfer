@@ -6,9 +6,65 @@ This document contains detailed performance benchmarks for xInfer across differe
 
 > Tested on **V100-32G**, **A100-40G**, **Hopper-80G** and **RTX 5090**
 
-### Qwen4 FP8 batch throughput on H800 PCIe
+### Qwen4 single-request performance
 
-One H800 PCIe on device 1, CUDA 13.0, BF16 activations, CUDA graphs enabled.
+One 80 GB PCIe GPU with compute capability 9.0 ran both formats separately
+using CUDA 13.0, BF16 activations, CUDA graphs and default precision. The
+baseline used xInfer `e996a59` and attention.rs `eddc50f`. The updated build
+used xInfer `a0f0897` and attention.rs `eaee31a`. Each value is the median
+of three requests after one warmup per prompt length, with prefix caching
+disabled and 96 greedy output tokens. Prefill and decode rates are from the server logs.
+
+| Qwen4-35B-A3B | Input tokens | Prefill before (tok/s) | Prefill after (tok/s) | Decode before (tok/s) | Decode after (tok/s) |
+|---|---:|---:|---:|---:|---:|
+| UD-Q4_K_XL | 74 | 902 | 1,254 | 90.14 | 122.92 |
+| UD-Q4_K_XL | 1024 | 2,977 | 5,361 | 89.05 | 120.75 |
+| FP8 | 74 | 1,682 | 1,682 | 91.08 | 122.45 |
+| FP8 | 1024 | 7,111 | 9,062 | 89.64 | 121.06 |
+
+Both versions returned the expected numbers for 24 multiplication prompts
+and eight passcode retrieval prompts per format. The retrieval prompts
+covered 2,009 to 3,039 tokens. The check ignored surrounding whitespace,
+Markdown emphasis and thousands separators. Formatting differed between
+builds. These checks do not measure general model accuracy.
+
+To reproduce, set `MODEL` to the first UD-Q4_K_XL GGUF shard or the FP8
+checkpoint directory and start the server.
+
+```bash
+cargo build --release --locked --features cuda,nccl,flashinfer,cutlass
+target/release/xinfer --m "$MODEL" --d 0 --max-model-len 4096 \
+  --disable-prefix-cache --server 127.0.0.1:9906
+```
+
+Run `python3 bench/bench_batch.py --single --runs 3` in another terminal.
+The client includes streaming overhead. Its decode rate counts tokens
+after the first visible token. Use the per-sequence `Prompt` and `Decoded`
+lines in the server log to compare with the table.
+
+### DeepSeek V4 Flash memory and measurement
+
+On two 80 GB devices the full checkpoint leaves little room for KV pages. Start with
+one sequence, a 1,024-token prefill chunk and a fraction of the remaining
+memory. Check the reported GPU block count and token capacity before
+increasing the request length or concurrency.
+
+```bash
+MODEL=/data/DeepSeek-V4-Flash
+PROMPT="Write a detailed history of computer programming, beginning with Ada Lovelace."
+target/release/xinfer --m "$MODEL" --d 0,1 --max-num-seqs 1 \
+  --kv-fraction 0.55 --prefill-chunk-size 1024 --disable-prefix-cache \
+  --temperature 0 --max-tokens 64 --prompts "$PROMPT"
+```
+
+For a repeatable comparison, keep the checkpoint, prompt, device count,
+precision and output length fixed. Report the prompt and decode token
+counts with their separate rates. Reduced-layer profiles are useful for
+identifying slow kernels and cannot establish full-model throughput.
+
+### Qwen4 FP8 batch throughput
+
+One 80 GB PCIe GPU with compute capability 9.0 on device 1, CUDA 13.0, BF16 activations, CUDA graphs enabled.
 The baseline used xInfer `6907886` and attention.rs `8f9456b`. Both binaries
 used `cargo build --release --features cuda,nccl`. The optimized build uses
 the sibling attention.rs checkout through a Cargo patch.
@@ -227,7 +283,7 @@ XINFER_METAL_TILED_PREFILL=1 target/release/xinfer --m /path/to/Qwen3-0.6B \
 ## 📊 Performance Notes
 
 - **HW NVFP4**: Hardware-accelerated FP4 on Blackwell: SM100 (B100/B200), SM120 (RTX 5090/RTX PRO 6000), and SM121 (DGX Spark)
-- **HW FP8**: Hardware-accelerated FP8 on Hopper (SM90, H800/H200)
+- **HW FP8**: Hardware-accelerated FP8 on Hopper (SM90)
 - **SW FP4/NVFP4**: Software-emulated FP4 on Hopper (SM90) and V100 (SM70)
 - V100 + NVFP4 + TurboQuant is a first-ever combination — no other engine has achieved this
 
