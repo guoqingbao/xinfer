@@ -297,7 +297,7 @@ impl LLMEngine {
                 if econfig.disable_cuda_graph {
                     log_info!("CUDA graph capture disabled by --disable-cuda-graph");
                 } else if crate::utils::is_no_cuda_graph_supprt(arch.clone()) {
-                    log_info!("{arch} does not supprt CUDA graph");
+                    log_info!("Skipping generic CUDA graph capture for {arch}");
                 } else if crate::utils::env::moe_offload_profile() {
                     crate::log_info!(
                         "CUDA graph disabled: XINFER_MOE_OFFLOAD_PROFILE syncs every MoE call"
@@ -757,7 +757,6 @@ impl LLMEngine {
             image_idx,
         );
 
-        let prompt_required_blocks = self.scheduler.block_manager.required_blocks(&seq);
         // The last sampled token is returned without a further forward.
         // Reuse the prompt's tail page before reserving more decode pages.
         let extra_pages = |tokens: usize| {
@@ -768,37 +767,20 @@ impl LLMEngine {
         let requested_decode_blocks = extra_pages(max_tokens);
         let minimum_decode_budget_tokens = max_tokens.min(REQUEST_ADMISSION_DECODE_BUDGET_TOKENS);
         let minimum_decode_blocks = extra_pages(minimum_decode_budget_tokens);
-        let mut target_required_blocks =
-            prompt_required_blocks.saturating_add(requested_decode_blocks);
-        let mut minimum_required_blocks =
-            prompt_required_blocks.saturating_add(minimum_decode_blocks);
-        let mut available_blocks = self.scheduler.block_manager.get_num_free_blocks();
-
-        while target_required_blocks > available_blocks {
-            let prev_target = target_required_blocks;
-            let target_required_tokens = target_required_blocks * self.econfig.block_size;
-            let evicted = self
-                .scheduler
-                .evict_prefix_cache_until_free(target_required_blocks);
-            if evicted > 0 {
-                crate::log_warn!(
-                    "Evicted {} prefix cache block(s) to reserve {} KV tokens for request admission (prompt + {} requested decode tokens).",
-                    evicted,
-                    target_required_tokens,
-                    max_tokens
-                );
-            }
-            if evicted == 0 && !self.try_release_cache(target_required_tokens) {
-                break;
-            }
-            let prompt_required_blocks = self.scheduler.block_manager.required_blocks(&seq);
-            target_required_blocks = prompt_required_blocks.saturating_add(requested_decode_blocks);
-            minimum_required_blocks = prompt_required_blocks.saturating_add(minimum_decode_blocks);
-            available_blocks = self.scheduler.block_manager.get_num_free_blocks();
-
-            if evicted > 0 && target_required_blocks >= prev_target {
-                break;
-            }
+        let (prompt_required_blocks, evicted) = self
+            .scheduler
+            .block_manager
+            .make_room_for_prompt(&seq, requested_decode_blocks);
+        let target_required_blocks = prompt_required_blocks.saturating_add(requested_decode_blocks);
+        let minimum_required_blocks = prompt_required_blocks.saturating_add(minimum_decode_blocks);
+        let available_blocks = self.scheduler.block_manager.get_num_free_blocks();
+        if evicted > 0 {
+            crate::log_warn!(
+                "Evicted {} prefix cache block(s) to reserve {} KV tokens for request admission (prompt + {} requested decode tokens).",
+                evicted,
+                target_required_blocks * self.econfig.block_size,
+                max_tokens
+            );
         }
 
         if minimum_required_blocks > available_blocks {

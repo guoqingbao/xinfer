@@ -151,6 +151,47 @@ fn resolve_param_properties<'a>(
     None
 }
 
+fn parse_hy_tool_calls(text: &str, tools: &[Tool]) -> Vec<ToolCall> {
+    fn parse_one(body: &str, tools: &[Tool]) -> Option<ToolCall> {
+        let mut fields = body.split("<arg_key:opensource>");
+        let name = fields.next()?.trim();
+        if name.is_empty() || name.contains('<') {
+            return None;
+        }
+        let properties = resolve_param_properties(name, tools);
+        let mut args = Map::new();
+        for part in fields {
+            let (key, value) = part.split_once("</arg_key:opensource>")?;
+            let raw = value
+                .trim()
+                .strip_prefix("<arg_value:opensource>")?
+                .strip_suffix("</arg_value:opensource>")?;
+            let types = properties
+                .and_then(|p| p.get(key))
+                .map(extract_schema_types)
+                .unwrap_or_default();
+            let value = if types.len() == 1 && types[0] == "string" {
+                Value::String(raw.into())
+            } else {
+                coerce_param_value(raw, &types)
+            };
+            args.insert(key.into(), value);
+        }
+        Some(crate::tools::new_tool_call(
+            crate::tools::generate_tool_call_id(),
+            name.to_owned(),
+            Value::Object(args).to_string(),
+        ))
+    }
+    text.split("<tool_call:opensource>")
+        .skip(1)
+        .filter_map(|part| {
+            let (body, _) = part.split_once("</tool_call:opensource>")?;
+            parse_one(body, tools)
+        })
+        .collect()
+}
+
 /// Manually parse MiniMax XML tool call format.
 /// Format: `<minimax:tool_call><invoke name="..."><parameter name="...">...</parameter></invoke></minimax:tool_call>`
 fn parse_minimax_xml_tool_calls(text: &str, tools: &[Tool]) -> Vec<ToolCall> {
@@ -360,6 +401,14 @@ impl ToolConfig {
                     end_is_special: false,
                 }
             }
+            ModelType::HyV4Flash => ToolConfig {
+                start_token_ids: start_ids,
+                end_token_ids: end_ids,
+                start_token_str: "<tool_calls:opensource>".into(),
+                end_token_str: "</tool_calls:opensource>".into(),
+                start_is_special: false,
+                end_is_special: false,
+            },
             ModelType::MuseGlimmer => ToolConfig {
                 start_token_ids: start_ids,
                 end_token_ids: end_ids,
@@ -673,6 +722,7 @@ pub struct StreamToolParser {
 /// Reasoning marker pairs: (start, end)
 const REASONING_MARKERS: &[(&str, &str)] = &[
     ("<think>", "</think>"),
+    ("<think:opensource>", "</think:opensource>"),
     ("<|think|>", "<|/think|>"),
     ("[THINK]", "[/THINK]"),
     ("<thought>", "</thought>"),
@@ -1442,6 +1492,11 @@ impl StreamToolParser {
         }
         let inner = self.buffer[inner_start..inner_end].trim();
 
+        if self.config.start_token_str == "<tool_calls:opensource>" {
+            return inner.ends_with("</tool_call:opensource>")
+                && inner.matches("<tool_call:opensource>").count()
+                    == parse_hy_tool_calls(inner, &self.tools).len();
+        }
         if self.config.start_token_str == "<atem:function_calls>" {
             return inner.contains("<atem:invoke ")
                 && inner.ends_with("</atem:invoke>")
@@ -1552,6 +1607,9 @@ impl StreamToolParser {
     }
 
     pub async fn parse_complete_with_fallback(&self, text: &str) -> Vec<ToolCall> {
+        if self.config.start_token_str == "<tool_calls:opensource>" {
+            return parse_hy_tool_calls(text, &self.tools);
+        }
         if self.config.start_token_str == "<atem:function_calls>" {
             // ATEM uses the same invoke/parameter attributes with an XML namespace.
             let xml = text.replace("<atem:", "<").replace("</atem:", "</");
@@ -1708,9 +1766,11 @@ impl StreamToolParser {
                     "qwen"
                 }
             }
-            ModelType::Gemma | ModelType::Gemma3 | ModelType::Gemma4 | ModelType::MuseGlimmer => {
-                "json"
-            }
+            ModelType::Gemma
+            | ModelType::Gemma3
+            | ModelType::Gemma4
+            | ModelType::HyV4Flash
+            | ModelType::MuseGlimmer => "json",
             ModelType::LLaMa4 => "pythonic",
             ModelType::Phi | ModelType::Phi4 => "qwen",
             ModelType::GLM4 | ModelType::GLM4MoE | ModelType::GLM4MoeLite | ModelType::GLM5 => {
@@ -2587,6 +2647,22 @@ mod tests {
         assert!(config.end_token_ids.contains(&200053));
         assert_eq!(config.start_token_str, "<minimax:tool_call>");
         assert_eq!(config.end_token_str, "</minimax:tool_call>");
+    }
+
+    #[test]
+    fn hy_v4_flash_parses_multiple_tool_calls() {
+        let calls=parse_hy_tool_calls(concat!(
+          "<tool_calls:opensource><tool_call:opensource>weather",
+          "<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource>",
+          "</tool_call:opensource><tool_call:opensource>time</tool_call:opensource></tool_calls:opensource>"
+        ),&[]);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].function.arguments.as_deref(),
+            Some(r#"{"city":"Paris"}"#)
+        );
+        assert_eq!(calls[1].function.name, "time");
+        assert!(parse_hy_tool_calls("<tool_call:opensource>time", &[]).is_empty());
     }
 
     #[tokio::test]

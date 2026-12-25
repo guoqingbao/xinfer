@@ -1,5 +1,6 @@
 use crate::models::gemma3::Gemma3ForConditionalGeneration;
 use crate::models::gemma4::Gemma4ForCausalLM;
+use crate::models::hy_v4_flash::HyV4FlashForConditionalGeneration;
 use crate::models::muse_glimmer::MuseGlimmerForConditionalGeneration;
 // src/core/runner.rs
 use crate::models::layers::distributed::Comm;
@@ -189,6 +190,7 @@ pub enum Model {
     GLM5(Arc<DeepSeekForCausalLM>),
     Mistral3VL(Arc<Mistral3ForConditionalGeneration>),
     Gemma3(Arc<Gemma3ForConditionalGeneration>),
+    HyV4Flash(Arc<HyV4FlashForConditionalGeneration>),
     MuseGlimmer(Arc<MuseGlimmerForConditionalGeneration>),
     Gemma4(Arc<Gemma4ForCausalLM>),
     Qwen3VL(Arc<Qwen3VLForConditionalGeneration>),
@@ -336,6 +338,15 @@ impl ModelRunner {
         sequence_ids: &[usize],
         is_prefill: bool,
     ) -> Result<Option<Tensor>> {
+        self.mamba_slots(sequence_ids, is_prefill)?
+            .map(|slots| {
+                let n = slots.len();
+                Tensor::from_vec(slots, n, &self.device)
+            })
+            .transpose()
+    }
+
+    fn mamba_slots(&self, sequence_ids: &[usize], is_prefill: bool) -> Result<Option<Vec<i64>>> {
         let slots = match &self.model {
             Model::Qwen3_5(model) => Some(if is_prefill {
                 model.ensure_mamba_slots_for_sequences(sequence_ids)?
@@ -361,13 +372,7 @@ impl ModelRunner {
             }
             _ => None,
         };
-        if let Some(slots) = slots {
-            let slots_i64 = slots.iter().map(|&s| s as i64).collect::<Vec<_>>();
-            let len = slots_i64.len();
-            Ok(Some(Tensor::from_vec(slots_i64, (len,), &self.device)?))
-        } else {
-            Ok(None)
-        }
+        Ok(slots.map(|slots| slots.into_iter().map(|slot| slot as i64).collect()))
     }
 
     fn effective_mamba_prefix_capacity(
@@ -471,6 +476,7 @@ impl ModelRunner {
                 GLM5 => DeepSeekForCausalLM,
                 Mistral3VL => Mistral3ForConditionalGeneration,
                 Gemma3 => Gemma3ForConditionalGeneration,
+                HyV4Flash => HyV4FlashForConditionalGeneration,
                 MuseGlimmer => MuseGlimmerForConditionalGeneration,
                 Gemma4 => Gemma4ForCausalLM,
                 Qwen3VL => Qwen3VLForConditionalGeneration,
@@ -499,6 +505,7 @@ impl ModelRunner {
                 GLM5 => EmbedInputs,
                 Mistral3VL => NoneArg,
                 Gemma3 => NoneArg,
+                HyV4Flash => NoneArg,
                 MuseGlimmer => NoneArg,
                 Gemma4 => EmbedInputs,
                 Qwen3VL => NoneArg,
@@ -528,6 +535,7 @@ impl ModelRunner {
                     GLM5 => EmbedInputs,
                     Mistral3VL => NoneArg,
                     Gemma3 => NoneArg,
+                    HyV4Flash => NoneArg,
                     MuseGlimmer => NoneArg,
                     Gemma4 => EmbedInputs,
                     Qwen3VL => NoneArg,
@@ -764,8 +772,8 @@ impl ModelRunner {
             || (config.kvcache_dtype.is_fp8_keys() && !attention_rs::has_flashinfer_fp8_e4m3())
             || has_heterogeneous_head_dim
             || !flashinfer_gqa_supported
-            // V4 never consumes FlashInfer attention; skip its MLA workspace.
-            || matches!(model_type, ModelType::DeepSeekV4);
+            // These models implement their own attention and cache layouts.
+            || matches!(model_type, ModelType::DeepSeekV4 | ModelType::HyV4Flash);
         #[cfg(feature = "flashinfer")]
         let flashinfer_kv_params = if skip_flashinfer_init {
             None
@@ -1094,10 +1102,39 @@ impl ModelRunner {
         }
     }
 
+    // Models with host-side lookups can stage the scheduler's decode row
+    // directly. Run this before constructing the generic GPU input tensors.
+    #[cfg(feature = "cuda")]
+    fn try_single_decode(&self, seqs: Seqs) -> Result<Option<Tensor>> {
+        let Model::HyV4Flash(model) = &self.model else {
+            return Ok(None);
+        };
+        let seq: &dyn ToDecodeInput = match &seqs {
+            Seqs::SeqRefs([seq]) => seq,
+            Seqs::DecodeVec(rows) if rows.len() == 1 => &rows[0],
+            _ => return Ok(None),
+        };
+        let _guard = set_linear_is_prefill(false);
+        let kv = self.get_kv_cache();
+        match kv.as_pairs() {
+            Some(caches) => model.decode_one(seq, caches),
+            None => Ok(None),
+        }
+    }
+
     #[allow(unused)]
     pub fn run(&self, seqs: Seqs, is_prefill: bool) -> Result<Vec<u32>> {
         #[cfg(feature = "nvtx")]
         nvtx::range_push!("{}", if is_prefill { "prefill" } else { "decoding" });
+        #[cfg(feature = "cuda")]
+        if !is_prefill && !self.config.disable_cuda_graph && self.dflash_drafter.is_none() {
+            if let Some(logits) = self.try_single_decode(seqs)? {
+                let out = self.sample(&logits, seqs, false)?;
+                #[cfg(feature = "nvtx")]
+                nvtx::range_pop!();
+                return Ok(out);
+            }
+        }
         let (input_ids, positions, mut input_metadata) = if is_prefill {
             match &seqs {
                 Seqs::SeqRefs(seqs) => self.prepare_prefill(seqs)?,
@@ -1109,8 +1146,8 @@ impl ModelRunner {
             }
         } else {
             match &seqs {
-                Seqs::SeqRefs(seqs) => self.prepare_decode(*seqs)?,
-                Seqs::DecodeVec(decode_seqs) => self.prepare_decode(decode_seqs.iter())?,
+                Seqs::SeqRefs(seqs) => self.decode_inputs(*seqs, true)?,
+                Seqs::DecodeVec(decode_seqs) => self.decode_inputs(decode_seqs.iter(), true)?,
             }
         };
 
@@ -1130,53 +1167,22 @@ impl ModelRunner {
                 self.decode_capturer.is_captured(input_batch)
             };
             if !is_prefill && can_replay {
-                let logits = match &self.model {
-                    Model::Qwen3_5(model) => {
-                        let _guard = model.lock_mamba_cache_for_graph();
-                        self.decode_capturer
-                            .replay(&input_ids, &positions, &input_metadata)?
-                    }
-                    Model::Qwen3_5MoE(model) => {
-                        let _guard = model.lock_mamba_cache_for_graph();
-                        self.decode_capturer
-                            .replay(&input_ids, &positions, &input_metadata)?
-                    }
-                    Model::Qwen4(model) => {
-                        let (tokens, host_positions, sequence_ids) = match &seqs {
-                            Seqs::SeqRefs(seqs) => (
-                                seqs.iter().map(|seq| seq.last_token).collect::<Vec<_>>(),
-                                seqs.iter()
-                                    .map(|seq| seq.len().saturating_sub(1) as i64)
-                                    .collect::<Vec<_>>(),
-                                seqs.iter().map(|seq| seq.id).collect::<Vec<_>>(),
-                            ),
-                            Seqs::DecodeVec(seqs) => (
-                                seqs.iter().map(|seq| seq.last_token).collect::<Vec<_>>(),
-                                seqs.iter()
-                                    .map(|seq| seq.len.saturating_sub(1) as i64)
-                                    .collect::<Vec<_>>(),
-                                seqs.iter().map(|seq| seq.id).collect::<Vec<_>>(),
-                            ),
-                        };
-                        model.prepare_graph_ple_inputs(&tokens, &host_positions, &sequence_ids)?;
-                        let _guard = model.lock_mamba_cache_for_graph();
-                        self.decode_capturer
-                            .replay(&input_ids, &positions, &input_metadata)?
-                    }
-                    Model::Qwen3VL(model) => {
-                        if let Some(_guard) = model.lock_mamba_cache_for_graph() {
-                            self.decode_capturer
-                                .replay(&input_ids, &positions, &input_metadata)?
-                        } else {
-                            self.decode_capturer
-                                .replay(&input_ids, &positions, &input_metadata)?
-                        }
-                    }
-                    _ => self
-                        .decode_capturer
-                        .replay(&input_ids, &positions, &input_metadata)?,
+                // Protect recurrent state until token readback completes the queued graph.
+                let _cache_guard = match &self.model {
+                    Model::Qwen3_5(model) => Some(model.lock_mamba_cache_for_graph()),
+                    Model::Qwen3_5MoE(model) => Some(model.lock_mamba_cache_for_graph()),
+                    Model::Qwen4(model) => Some(model.lock_mamba_cache_for_graph()),
+                    Model::Qwen3VL(model) => model.lock_mamba_cache_for_graph(),
+                    _ => None,
                 };
-                let output_ids = self.sample(&logits, seqs, is_prefill)?;
+                let logits = self.decode_capturer.replay_for_sampling(
+                    &input_ids,
+                    &positions,
+                    &input_metadata,
+                )?;
+                let output_ids = self.sample(&logits, seqs, false)?;
+                #[cfg(feature = "nvtx")]
+                nvtx::range_pop!();
                 return Ok(output_ids);
             }
         }
@@ -1300,6 +1306,7 @@ impl ModelRunner {
                     GLM5 => false,
                     Mistral3VL => images,
                     Gemma3 => images,
+                    HyV4Flash => images,
                     MuseGlimmer => images,
                     Gemma4 => false,
                     Qwen3VL => images,
@@ -1367,6 +1374,7 @@ impl ModelRunner {
                 Phi4 => false,
                 GLM4 => false,
                 Gemma3 => None,
+                HyV4Flash => None,
                 MuseGlimmer => None,
                 Gemma4 => false,
                 MiniMax => false,
@@ -1645,13 +1653,16 @@ impl ModelRunner {
         let sequence_ids_vec = seqs.iter().map(|s| s.id()).collect::<Vec<_>>();
         let mamba_slot_mapping = self.prepare_mamba_slot_mapping(&sequence_ids_vec, true)?;
         let sequence_ids = Some(sequence_ids_vec);
-        // Host block tables for V4 hybrid pages (CPU, prepared here — no D2H in forward).
-        let block_tables_host =
-            matches!(self.model, Model::DeepSeekV4(_) | Model::Qwen4(_)).then(|| {
-                seqs.iter()
-                    .map(|s| s.block_table().to_vec())
-                    .collect::<Vec<_>>()
-            });
+        // Keep host block tables for models that address pages directly.
+        let block_tables_host = matches!(
+            self.model,
+            Model::DeepSeekV4(_) | Model::Qwen4(_) | Model::HyV4Flash(_)
+        )
+        .then(|| {
+            seqs.iter()
+                .map(|s| s.block_table().to_vec())
+                .collect::<Vec<_>>()
+        });
 
         let input_metadata = InputMetadata {
             is_prefill: true,
@@ -1684,64 +1695,55 @@ impl ModelRunner {
         I: IntoIterator<Item = &'a S>,
         S: ToDecodeInput + 'a,
     {
-        let mut input_ids = Vec::new();
-        let mut positions = Vec::new();
-        let mut slot_mapping = Vec::new();
-        let mut context_lens = Vec::new();
+        self.decode_inputs(seqs, false)
+    }
 
-        let seq_refs: Vec<&'a S> = seqs.into_iter().collect(); // only references, no clone
-        let mut active_block_tables = Vec::with_capacity(seq_refs.len());
-
-        for seq in &seq_refs {
-            let seq_len = seq.len();
-            if seq_len == 0 {
-                candle_core::bail!("Cannot decode an empty sequence");
+    fn decode_inputs<'a, S: ToDecodeInput + 'a>(
+        &self,
+        seqs: impl IntoIterator<Item = &'a S>,
+        regular_decode: bool,
+    ) -> Result<(Tensor, Tensor, InputMetadata)> {
+        use super::decode::{upload, DecodeBatch};
+        let DecodeBatch {
+            tokens,
+            positions,
+            slots,
+            lengths,
+            tables: active_block_tables,
+            ids,
+        } = DecodeBatch::new(seqs, self.config.block_size)?;
+        let length = ids.len();
+        let max_context_len = lengths.iter().copied().max().unwrap() as usize;
+        let mamba_slots = self.mamba_slots(&ids, false)?;
+        #[cfg(feature = "cuda")]
+        let use_cuda_graph = if mamba_slots.is_some() {
+            self.decode_capturer.is_exact_captured(length)
+        } else {
+            self.decode_capturer.is_captured(length)
+        };
+        #[cfg(not(feature = "cuda"))]
+        let use_cuda_graph = false;
+        let packed = regular_decode && use_cuda_graph;
+        #[cfg(feature = "cuda")]
+        if packed {
+            if let Model::Qwen4(model) = &self.model {
+                model.prepare_graph_ple_inputs(&tokens, &positions, &ids)?;
             }
-            let active_num_blocks = seq_len.div_ceil(self.config.block_size);
-            let block_table = seq.block_table();
-            if active_num_blocks > block_table.len() {
-                candle_core::bail!(
-                    "Decode sequence {} needs {} KV blocks for {} tokens, but only {} are allocated",
-                    seq.id(),
-                    active_num_blocks,
-                    seq_len,
-                    block_table.len()
-                );
-            }
-            let active_block_table = &block_table[..active_num_blocks];
-            let last_block_tokens = (seq_len - 1) % self.config.block_size + 1;
-            let last_block = active_block_table[active_num_blocks - 1];
-
-            input_ids.push(seq.last_token());
-            positions.push((seq_len - 1) as i64);
-            context_lens.push(seq_len as u32);
-            let slot = last_block * self.config.block_size as u32 + last_block_tokens as u32 - 1;
-            slot_mapping.push(slot as i64);
-            active_block_tables.push(active_block_table);
         }
-
-        // Create tensors
-        let length = positions.len();
-        let input_ids = Tensor::from_vec(input_ids, (length,), &self.device)?;
-        let positions = Tensor::from_vec(positions, (length,), &self.device)?;
-        let s_len = slot_mapping.len();
-        let c_len = context_lens.len();
-        let max_context_len = context_lens
-            .iter()
-            .copied()
-            .max()
-            .ok_or_else(|| candle_core::Error::msg("Empty decode batch"))?
-            as usize;
-
-        let slot_mapping = Tensor::from_vec(slot_mapping, (s_len,), &self.device)?;
-        let context_lens_host = context_lens.clone();
-        let context_lens = Tensor::from_vec(context_lens, (c_len,), &self.device)?;
+        let (positions, slot_mapping, mamba_slot_mapping) = if let Some(mapping) = mamba_slots {
+            let [pos, slots, mapping] = upload([positions, slots, mapping], &self.device, packed)?;
+            (pos, slots, Some(mapping))
+        } else {
+            let [pos, slots] = upload([positions, slots], &self.device, packed)?;
+            (pos, slots, None)
+        };
+        let context_lens_host = lengths.clone();
         let max_active_blocks = active_block_tables
             .iter()
             .map(|bt| bt.len())
             .max()
             .unwrap_or(0);
-        let mut flat_block_tables = Vec::with_capacity(seq_refs.len() * max_active_blocks);
+        let mut flat_block_tables = Vec::with_capacity(length * max_active_blocks);
         for block_table in &active_block_tables {
             flat_block_tables.extend_from_slice(block_table);
             flat_block_tables.resize(
@@ -1749,56 +1751,23 @@ impl ModelRunner {
                 0,
             );
         }
-        let block_tables = Tensor::from_vec(
-            flat_block_tables,
-            (seq_refs.len(), max_active_blocks),
-            &self.device,
-        )?;
+        let [input_ids, context_lens, tables] =
+            upload([tokens, lengths, flat_block_tables], &self.device, packed)?;
+        let block_tables = tables.reshape((length, max_active_blocks))?;
 
         #[cfg(feature = "flashinfer")]
         let flashinfer_metadata = if self.flashinfer_kv_params.is_some() {
-            #[cfg(all(feature = "cuda", feature = "graph"))]
-            let use_cuda_graph = {
-                let require_exact_graph = match &self.model {
-                    Model::Qwen3_5(_) | Model::Qwen3_5MoE(_) | Model::Qwen4(_) => true,
-                    Model::Qwen3VL(model) => model.uses_hybrid_mamba_text_model(),
-                    _ => false,
-                };
-                if require_exact_graph {
-                    self.decode_capturer.is_exact_captured(seq_refs.len())
-                } else {
-                    self.decode_capturer.is_captured(seq_refs.len())
-                }
-            };
-            #[cfg(not(all(feature = "cuda", feature = "graph")))]
-            let use_cuda_graph = false;
-
             let mut indptr = vec![0u32];
             let mut indices = Vec::new();
             let mut last_len = Vec::new();
-            for (seq, bt) in seq_refs.iter().zip(active_block_tables.iter()) {
-                indices.extend(bt.iter().map(|&x| x as u32));
+            for (&len, bt) in context_lens_host.iter().zip(&active_block_tables) {
+                indices.extend_from_slice(bt);
                 indptr.push(indices.len() as u32);
-                let len = seq.len();
-                let last = if len == 0 {
-                    0
-                } else {
-                    (len - 1) % self.config.block_size + 1
-                };
-                last_len.push(last as u32);
+                last_len.push((len - 1) % self.config.block_size as u32 + 1);
             }
             let indptr_host = indptr.clone();
             let last_len_host = last_len.clone();
-            let mut kv_len_arr_host = Vec::with_capacity(last_len_host.len());
-            for i in 0..last_len_host.len() {
-                let num_pages = indptr_host[i + 1] - indptr_host[i];
-                if num_pages == 0 {
-                    kv_len_arr_host.push(0);
-                } else {
-                    let full = (num_pages - 1) * self.config.block_size as u32;
-                    kv_len_arr_host.push(full + last_len_host[i]);
-                }
-            }
+            let kv_len_arr_host = context_lens_host.clone();
             if let Some((pos, &bad_idx)) = indices
                 .iter()
                 .enumerate()
@@ -1811,14 +1780,8 @@ impl ModelRunner {
                     self.config.num_blocks
                 );
             }
-            let indptr_len = indptr.len();
-            let indices_len = indices.len();
-            let last_len_val = last_len.len();
-
-            let indptr = Tensor::from_vec(indptr, (indptr_len,), &self.device)?;
-            let indices = Tensor::from_vec(indices, (indices_len,), &self.device)?;
-            let last_len = Tensor::from_vec(last_len, (last_len_val,), &self.device)?;
-
+            let [indptr, indices, last_len] =
+                upload([indptr, indices, last_len], &self.device, packed)?;
             Some(FlashInferMetadata {
                 indptr,
                 indptr_host,
@@ -1841,14 +1804,7 @@ impl ModelRunner {
         #[cfg(not(feature = "flashinfer"))]
         let flashinfer_metadata = None;
 
-        let sequence_ids = Some(seq_refs.iter().map(|s| s.id()).collect::<Vec<_>>());
-        let mamba_slot_mapping = self.prepare_mamba_slot_mapping(
-            sequence_ids
-                .as_ref()
-                .expect("sequence_ids should exist for decode"),
-            false,
-        )?;
-
+        let sequence_ids = Some(ids);
         let input_metadata = InputMetadata {
             is_prefill: false,
             is_mla: self.is_mla_model(),
@@ -1856,8 +1812,12 @@ impl ModelRunner {
             mamba_slot_mapping,
             slot_mapping,
             block_tables: Some(block_tables),
-            block_tables_host: matches!(self.model, Model::DeepSeekV4(_) | Model::Qwen4(_))
-                .then(|| active_block_tables.iter().map(|bt| bt.to_vec()).collect()),
+            block_tables_host: (!packed
+                && matches!(
+                    self.model,
+                    Model::DeepSeekV4(_) | Model::Qwen4(_) | Model::HyV4Flash(_)
+                ))
+            .then(|| active_block_tables.iter().map(|bt| bt.to_vec()).collect()),
             context_lens_host: Some(context_lens_host),
             context_lens: Some(context_lens),
             cu_seqlens_q: None,
@@ -2023,6 +1983,7 @@ impl ModelRunner {
             Model::GLM5(model) => model.get_vocab_size(),
             Model::Mistral3VL(model) => model.get_vocab_size(),
             Model::Gemma3(model) => model.get_vocab_size(),
+            Model::HyV4Flash(model) => model.get_vocab_size(),
             Model::MuseGlimmer(model) => model.get_vocab_size(),
             Model::Gemma4(model) => model.get_vocab_size(),
             Model::Qwen3VL(model) => model.get_vocab_size(),

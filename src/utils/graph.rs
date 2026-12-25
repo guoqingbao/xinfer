@@ -23,6 +23,14 @@ pub struct CudaGraph {
     stream: sys::CUstream,
 }
 
+impl Drop for CudaGraph {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = lib().cuGraphExecDestroy(self.cu_graph_exec);
+            let _ = lib().cuGraphDestroy(self.cu_graph);
+        }
+    }
+}
 impl CudaGraph {
     pub fn begin_capture(stream: sys::CUstream, mode: sys::CUstreamCaptureMode) -> Result<()> {
         unsafe {
@@ -51,6 +59,7 @@ impl CudaGraph {
                 .cuGraphInstantiateWithFlags(graph_exec.as_mut_ptr(), cu_graph, flags)
                 .result()
                 .map_err(|e| {
+                    let _ = lib().cuGraphDestroy(cu_graph);
                     candle_core::Error::Msg(format!("cuGraphInstantiateWithFlags failed: {e:?}"))
                 })?;
             graph_exec.assume_init()
@@ -89,6 +98,9 @@ pub trait CudaGraphModule {
     fn start_capture(&mut self, bs: usize) -> Result<()>;
     fn end_capture(&mut self, save: bool) -> Result<()>;
     fn replay(&self, bs: usize) -> Result<()>;
+    fn enqueue(&self, bs: usize) -> Result<()> {
+        self.replay(bs)
+    }
     fn forward(
         &self,
         input_ids: &Tensor,
@@ -298,10 +310,14 @@ where
     }
 
     fn replay(&self, bs: usize) -> Result<()> {
+        self.enqueue(bs)?;
+        self.sync_stream()
+    }
+
+    fn enqueue(&self, bs: usize) -> Result<()> {
         if let Some(&next_bs) = self.captured_bs.iter().find(|&&x| x >= bs) {
             if let Some(graph) = self.captured_graphs.get(&next_bs) {
-                graph.replay()?;
-                self.sync_stream()
+                graph.replay()
             } else {
                 candle_core::bail!("No suitable graph is found for batch size {}!", next_bs)
             }
@@ -417,6 +433,15 @@ pub fn planned_graph_capture_batches(max_num_seqs: usize) -> Vec<usize> {
     // hybrid GDN/Mamba models, whose graph replay requires an exact batch size
     // because the state-slot mapping cannot be padded safely.
     (1..=max_num_seqs.clamp(1, 32)).collect()
+}
+
+#[cfg(feature = "flashinfer")]
+fn padded_rows(values: &[u32], len: usize, fill: u32) -> std::borrow::Cow<'_, [u32]> {
+    let mut result = std::borrow::Cow::Borrowed(values);
+    if values.len() < len {
+        result.to_mut().resize(len, fill);
+    }
+    result
 }
 
 #[cfg(feature = "flashinfer")]
@@ -686,29 +711,35 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
         Ok(())
     }
 
+    // Recurrent states cannot safely share a slot with a padded sequence.
+    fn captured_batch(&self, batch: usize, exact: bool) -> Option<usize> {
+        let outputs = &self.graph_vars.as_ref()?.outputs;
+        let (&size, _) = outputs.range(batch..).next()?;
+        (!exact || size == batch).then_some(size)
+    }
+
     pub fn is_captured(&self, batch: usize) -> bool {
-        self.graph_vars.is_some()
-            && self
-                .graph_vars
-                .as_ref()
-                .unwrap()
-                .outputs
-                .keys()
-                .find(|&&x| x >= batch)
-                .is_some()
+        self.captured_batch(batch, false).is_some()
     }
 
     pub fn is_exact_captured(&self, batch: usize) -> bool {
-        self.graph_vars.is_some()
-            && self
-                .graph_vars
-                .as_ref()
-                .unwrap()
-                .outputs
-                .contains_key(&batch)
+        self.captured_batch(batch, true).is_some()
     }
 
     pub fn replay(
+        &self,
+        input_ids: &Tensor,
+        positions: &Tensor,
+        input_metadata: &InputMetadata,
+    ) -> Result<Tensor> {
+        let out = self.replay_for_sampling(input_ids, positions, input_metadata)?;
+        out.device().synchronize()?;
+        Ok(out)
+    }
+
+    /// The sampler consumes logits on the capture stream and synchronizes
+    /// on token readback. Other callers use the synchronous replay method.
+    pub(crate) fn replay_for_sampling(
         &self,
         input_ids: &Tensor,
         positions: &Tensor,
@@ -724,74 +755,56 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
         let input_batch = input_ids.dim(0)?;
         let require_exact_batch = input_metadata.mamba_slot_mapping.is_some();
         if let Some(graph_vars) = &self.graph_vars {
-            let selected_batch = if require_exact_batch {
-                graph_vars
-                    .outputs
-                    .keys()
-                    .find(|&&x| x == input_batch)
-                    .copied()
-            } else {
-                graph_vars
-                    .outputs
-                    .keys()
-                    .find(|&&x| x >= input_batch)
-                    .copied()
-            };
-            if let Some(batch) = selected_batch {
-                graph_vars.input_ids.zero_()?;
-                graph_vars.input_ids.copy_(&input_ids, 0)?;
-                graph_vars.positions.zero_()?;
-                graph_vars.positions.copy_(&positions, 0)?;
-
-                if let Some(ms_mapping) = input_metadata.mamba_slot_mapping.as_ref() {
-                    graph_vars.mamba_slot_mapping.zero_()?;
-                    graph_vars.mamba_slot_mapping.copy_(&ms_mapping, 0)?;
+            if let Some(batch) = self.captured_batch(input_batch, require_exact_batch) {
+                // Only padded batch rows need clearing. The kernels read
+                // block pages up to each sequence's active context length.
+                let padded = input_batch != batch;
+                let stage = |dst: &Tensor, src: &Tensor| -> Result<()> {
+                    if padded {
+                        dst.zero_()?;
+                    }
+                    dst.slice_set(src, 0, 0)
+                };
+                stage(&graph_vars.input_ids, input_ids)?;
+                stage(&graph_vars.positions, positions)?;
+                if let Some(mapping) = &input_metadata.mamba_slot_mapping {
+                    stage(&graph_vars.mamba_slot_mapping, mapping)?;
                 } else {
                     graph_vars.mamba_slot_mapping.zero_()?;
                 }
-
-                let s_mapping = input_metadata.slot_mapping.as_ref();
-                graph_vars.slot_mapping.zero_()?;
-                graph_vars.slot_mapping.copy_(&s_mapping, 0)?;
-
-                let c_lens = input_metadata.context_lens.as_ref().unwrap();
-                graph_vars.context_lens.zero_()?;
-                graph_vars.context_lens.copy_(&c_lens, 0)?;
-
-                let b_tables = input_metadata.block_tables.as_ref().unwrap();
-                let padded_table = b_tables
-                    .pad_with_zeros(1, 0, max_num_blocks - b_tables.dim(1)?)?
-                    .contiguous()?;
-
-                graph_vars.block_tables.zero_()?;
-                graph_vars.block_tables.copy_(&padded_table, 0)?;
+                stage(&graph_vars.slot_mapping, &input_metadata.slot_mapping)?;
+                stage(
+                    &graph_vars.context_lens,
+                    input_metadata.context_lens.as_ref().unwrap(),
+                )?;
+                let tables = input_metadata.block_tables.as_ref().unwrap();
+                if padded || tables.dim(1)? < max_num_blocks {
+                    graph_vars.block_tables.zero_()?;
+                }
+                graph_vars
+                    .block_tables
+                    .narrow(0, 0, input_batch)?
+                    .slice_set(tables, 1, 0)?;
 
                 #[cfg(feature = "flashinfer")]
                 if let Some(fm) = &input_metadata.flashinfer_metadata {
-                    let mut indptr_host = fm.indptr_host.clone();
-                    if input_batch == batch {
-                        graph_vars.flashinfer_indptr.zero_()?;
-                        graph_vars.flashinfer_indptr.copy_(&fm.indptr, 0)?;
+                    // Empty rows repeat the end pointer and have zero KV length.
+                    let indptr_host = padded_rows(
+                        &fm.indptr_host,
+                        batch + 1,
+                        *fm.indptr_host.last().unwrap_or(&0),
+                    );
+                    if padded {
+                        let indptr =
+                            Tensor::from_slice(&indptr_host, batch + 1, input_ids.device())?;
+                        graph_vars.flashinfer_indptr.slice_set(&indptr, 0, 0)?;
                     } else {
-                        // Pad indptr to the captured batch size so graph replay sees valid lengths.
-                        let last = *indptr_host.last().unwrap_or(&0);
-                        for _ in (input_batch + 1)..=batch {
-                            indptr_host.push(last);
-                        }
-
-                        let indptr_padded = Tensor::from_vec(
-                            indptr_host.clone(),
-                            (batch + 1,),
-                            graph_vars.input_ids.device(),
-                        )?;
-                        graph_vars.flashinfer_indptr.copy_(&indptr_padded, 0)?;
+                        stage(&graph_vars.flashinfer_indptr, &fm.indptr)?;
                     }
 
-                    graph_vars.flashinfer_last_len.zero_()?;
-                    graph_vars.flashinfer_last_len.copy_(&fm.last_len, 0)?;
-
-                    graph_vars.flashinfer_indices.zero_()?;
-                    graph_vars.flashinfer_indices.copy_(&fm.indices, 0)?;
+                    stage(&graph_vars.flashinfer_last_len, &fm.last_len)?;
+                    // indptr bounds all reads, including padded rows.
+                    graph_vars.flashinfer_indices.slice_set(&fm.indices, 0, 0)?;
 
                     if let Some(params) = self.flashinfer_kv_params {
                         let dev = self
@@ -808,8 +821,8 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
                             dev,
                             &params,
                             &indptr_host,
-                            last_len_host,
-                            kv_len_arr_host,
+                            &padded_rows(last_len_host, batch, 0),
+                            &padded_rows(kv_len_arr_host, batch, 0),
                             batch,
                             self.is_mla,
                             fm.use_cuda_graph,
@@ -817,10 +830,7 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
                     }
                 }
 
-                let result = self.model.replay(batch);
-                if result.is_err() {
-                    eprintln!("Error when replaying graph {:?}", result);
-                }
+                self.model.enqueue(batch)?;
 
                 graph_vars.outputs[&batch]
                     .narrow(0, 0, input_batch)?
@@ -1167,3 +1177,15 @@ pub type CudaGraphFn = Box<
         + Send
         + Sync,
 >;
+
+#[cfg(all(test, feature = "flashinfer"))]
+#[test]
+fn graph_padding_keeps_empty_rows_out_of_page_indices() {
+    let indices = [0, 3, 5];
+    assert_eq!(&*padded_rows(&indices, 5, 5), &[0, 3, 5, 5, 5]);
+    assert_eq!(&*padded_rows(&[9, 7], 4, 0), &[9, 7, 0, 0]);
+    assert!(matches!(
+        padded_rows(&indices, 3, 0),
+        std::borrow::Cow::Borrowed(_)
+    ));
+}

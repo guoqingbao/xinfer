@@ -134,6 +134,7 @@ impl BlockManager {
             candle_core::bail!("Insufficient free KV blocks for prompt");
         }
         seq.num_cached_tokens = 0;
+        seq.prefix_hit_tokens = 0;
         seq.mamba_prefix_hash = None;
         for _ in 0..seq.num_blocks() {
             let block_id = self
@@ -216,6 +217,26 @@ impl BlockManager {
             seq.num_blocks().saturating_sub(matched_blocks)
         } else {
             seq.num_blocks()
+        }
+    }
+
+    /// Return the remaining prompt cost and number of evictions for admission.
+    pub(crate) fn make_room_for_prompt(
+        &mut self,
+        seq: &Sequence,
+        decode_blocks: usize,
+    ) -> (usize, usize) {
+        let mut evicted = 0;
+        loop {
+            // Evicting a matched leaf can increase this request's cost. Each
+            // retry removes at least one cache entry, even for an oversized prompt.
+            let prompt_blocks = self.required_blocks(seq);
+            let target = prompt_blocks.saturating_add(decode_blocks);
+            let removed = self.evict_prefix_cache_until_free(target);
+            if removed == 0 {
+                return (prompt_blocks, evicted);
+            }
+            evicted += removed;
         }
     }
 
@@ -502,6 +523,7 @@ impl BlockManager {
         }
 
         seq.num_cached_tokens = cached_tokens;
+        seq.prefix_hit_tokens = cached_tokens;
 
         let mut new_blocks = Vec::new();
         for _ in seq.block_table.len()..seq.num_blocks() {
@@ -1374,6 +1396,54 @@ mod tests {
         assert!(pool.may_append(&mut seq).is_err());
         pool.deallocate(&seq);
         assert_eq!(pool.get_num_free_blocks(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn admission_retries_after_evicting_a_matched_leaf() -> Result<()> {
+        let mut pool = pool(4);
+        for token in [1, 2] {
+            let mut seq = Sequence::new(vec![token; 8], 4, Default::default(), &None, -1);
+            pool.allocate(&mut seq)?;
+            pool.cache_computed_prefix(&seq, 8);
+            pool.deallocate(&seq);
+        }
+        assert_eq!(pool.get_num_free_blocks(), 0);
+        let mut prompt = vec![1; 8];
+        prompt.push(3);
+        let mut seq = Sequence::new(prompt, 4, Default::default(), &None, -1);
+        assert_eq!(pool.required_blocks(&seq), 1);
+        // Two free blocks initially suffice for the suffix and one decode
+        // page, but the second eviction also shortens our matching prefix.
+        assert_eq!(pool.make_room_for_prompt(&seq, 1), (2, 3));
+        pool.allocate(&mut seq)?;
+        assert_eq!(pool.get_num_free_blocks(), 1);
+        assert_eq!(pool.make_room_for_prompt(&seq, 5), (3, 1));
+        assert_eq!(pool.get_num_free_blocks(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_usage_excludes_new_prefill_chunks_and_resets_on_fallback() -> Result<()> {
+        let mut pool = pool(6);
+        let mut seq = Sequence::new(vec![1; 13], 4, Default::default(), &None, -1);
+        pool.allocate(&mut seq)?;
+        seq.num_cached_tokens += seq.prefill_chunk_tokens(8);
+        assert_eq!(seq.prefix_hit_tokens, 0);
+        pool.cache_computed_prefix(&seq, 8);
+        pool.deallocate(&seq);
+        seq.clear_block_table();
+
+        pool.allocate(&mut seq)?;
+        assert_eq!(seq.num_cached_tokens, 8);
+        seq.num_cached_tokens += seq.prefill_chunk_tokens(4);
+        assert_eq!(seq.num_cached_tokens, 12);
+        assert_eq!(seq.prefix_hit_tokens, 8);
+        pool.deallocate(&seq);
+        seq.clear_block_table();
+
+        pool.allocate_without_prefix(&mut seq)?;
+        assert_eq!(seq.prefix_hit_tokens, 0);
         Ok(())
     }
 

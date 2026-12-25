@@ -673,7 +673,7 @@ impl Transfer {
                 first_token,
                 transfer_handle,
                 sending_time,
-                num_cached_tokens: seq.num_cached_tokens,
+                num_cached_tokens: seq.prefix_hit_tokens,
             });
             sf.communicator.send(&msg)
         }

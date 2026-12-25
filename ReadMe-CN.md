@@ -164,6 +164,7 @@ XINFER_MOE_OFFLOAD=0.2 xinfer \
 * ✅ Qwen3.5/3.6/3.8 Dense/MoE 系列（27B、35B、122B、397B、多模态）
 * ✅ Qwen3.8-Next 系列
 * ✅ Qwen4（Dense/MoE系列、27B、35B, QSA 注意力和 PLE）
+* ✅ **腾讯混元 Hy4.1 Flash**（文本和图像，支持 BF16 Safetensors、稀疏 MLA 和 Engram 嵌入表内存映射）
 * ✅ Muse-Glimmer-1.5-30B（文本和图像，支持 Safetensors 和 GGUF）
 * ✅ Mistral v1、v2
 * ✅ Mistral-3-VL Reasoning（3B、8B、14B、多模态）
@@ -248,6 +249,10 @@ XINFER_QWEN4_PLE_STORAGE=mmap xinfer --m /data/Qwen4-35B-A3B-FP8 --ui-server
 
 # 未量化 Safetensors（多卡）
 xinfer --d 0,1 --m Qwen/Qwen3-30B-A3B-Instruct-2507 --kvcache-dtype fp8
+
+# 腾讯混元 Hy4.1 Flash（BF16，支持文本和图像），请按实际配置调整 GPU 列表。
+# 保留默认 KV 缓存类型，不使用 --isq。引擎通过内存映射从权重文件读取 Engram 嵌入表。
+xinfer --d 0,1,2,3,4,5,6,7 --m /path/Hy4.1-flash --ui-server
 
 # ISQ 即时量化
 xinfer --m Qwen/Qwen3.6-35B-A3B --isq q4k
