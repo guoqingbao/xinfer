@@ -646,6 +646,26 @@ impl MLP {
         self
     }
 
+    /// Apply a sigmoid output gate to a shared expert.
+    pub(crate) fn forward_gated(
+        &self,
+        xs: &Tensor,
+        router: &super::linear::LinearX,
+    ) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if self.swiglu_limit <= 0. && matches!(self.activation, Activation::Silu) {
+            if let GateUpProjection::Separate { gate_proj, up_proj } = &self.gate_up_proj {
+                if let Some(out) = self
+                    .down_proj
+                    .try_gated_swiglu(xs, gate_proj, up_proj, router)?
+                {
+                    return Ok(out);
+                }
+            }
+        }
+        candle_nn::ops::sigmoid(&router.forward(xs)?)?.broadcast_mul(&self.forward(xs)?)
+    }
+
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         // Fused SiLU-and-mul on the packed gate/up projection.  The packed
         // path previously narrowed the output into two contiguous tensors and

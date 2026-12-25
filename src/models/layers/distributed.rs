@@ -544,6 +544,31 @@ impl CustomOp1 for AllReduce {
 }
 
 impl TensorParallelRowLinear {
+    /// A fused local projection may only replace the standard calls when
+    /// there is no bias or collective left to apply before the output gate.
+    #[cfg(feature = "cuda")]
+    pub(super) fn try_gated_swiglu(
+        &self,
+        x: &Tensor,
+        gate: &TensorParallelColumnLinear,
+        up: &TensorParallelColumnLinear,
+        router: &Linear,
+    ) -> Result<Option<Tensor>> {
+        #[cfg(feature = "nccl")]
+        if self.all_reduce.is_some() {
+            return Ok(None);
+        }
+        let [Linear::Linear(g), Linear::Linear(u), Linear::Linear(d), Linear::Linear(r)] =
+            [&gate.linear, &up.linear, &self.linear, router]
+        else {
+            return Ok(None);
+        };
+        if self.bias.is_some() || [g, u, d, r].iter().any(|l| l.bias().is_some()) {
+            return Ok(None);
+        }
+        attention_rs::qwen4::try_shared_decode(x, g.weight(), u.weight(), d.weight(), r.weight())
+    }
+
     /// Run the local row-parallel shard without the collective. DeepSeek V4
     /// performs its output reduction in FP32 immediately before HC post.
     pub fn forward_local(&self, x: &Tensor) -> Result<Tensor> {
