@@ -322,6 +322,8 @@ fn resolve_packed_gate_up_layout(cfg: &Config) -> Result<PackedGateUpLayout> {
             | "Qwen4MoeForConditionalGeneration"
             | "Gemma4ForConditionalGeneration"
             | "Gemma4ForCausalLM"
+            | "HYV4FlashForCausalLM"
+            | "HYV4FlashForConditionalGeneration"
     ) {
         return Ok(PackedGateUpLayout::InterPacked);
     }
@@ -361,6 +363,8 @@ fn resolve_packed_down_layout(cfg: &Config) -> PackedDownLayout {
             | "Qwen4MoeForConditionalGeneration"
             | "Gemma4ForConditionalGeneration"
             | "Gemma4ForCausalLM"
+            | "HYV4FlashForCausalLM"
+            | "HYV4FlashForConditionalGeneration"
     ) {
         PackedDownLayout::HiddenInter
     } else {
@@ -371,6 +375,7 @@ fn resolve_packed_down_layout(cfg: &Config) -> PackedDownLayout {
 #[allow(dead_code)]
 pub struct FusedMoe {
     gate: Linear,
+    swiglu_limit: Option<f64>,
     gate_up_w: Tensor,
     down_w: Tensor,
     w_size_n: usize,
@@ -556,6 +561,37 @@ This usually means packed down_proj / gate_up_proj layout was interpreted incorr
         comm: Rc<Comm>,
         dtype: DType,
     ) -> Result<Self> {
+        Self::load(cfg, gate_vb, experts_vb, bias_vb, comm, dtype, None)
+    }
+
+    pub(crate) fn new_latent(
+        cfg: &Config,
+        vb: VarBuilderX,
+        comm: Rc<Comm>,
+        dtype: DType,
+        latent: usize,
+        limit: f64,
+    ) -> Result<Self> {
+        Self::load(
+            cfg,
+            vb.pp("gate"),
+            vb.pp("experts"),
+            &vb,
+            comm,
+            dtype,
+            Some((latent, limit)),
+        )
+    }
+
+    fn load(
+        cfg: &Config,
+        gate_vb: VarBuilderX,
+        experts_vb: VarBuilderX,
+        bias_vb: &VarBuilderX,
+        comm: Rc<Comm>,
+        dtype: DType,
+        latent: Option<(usize, f64)>,
+    ) -> Result<Self> {
         let moe_cfg = cfg.moe_cfg.as_ref().expect("MoE config is not available!");
         let num_experts = moe_cfg.num_experts.unwrap();
 
@@ -563,7 +599,7 @@ This usually means packed down_proj / gate_up_proj layout was interpreted incorr
             cfg.quantization_config.is_none(),
             "Invalid quantization format!"
         );
-        let gate_dtype = if cfg.higher_precision_required() {
+        let gate_dtype = if latent.is_some() || cfg.higher_precision_required() {
             DType::F32
         } else {
             dtype
@@ -578,6 +614,12 @@ This usually means packed down_proj / gate_up_proj layout was interpreted incorr
             gate_dtype,
         )?;
 
+        // The router sees the full hidden state even when experts run in a lower dimension.
+        let expert_cfg = latent.map(|(width, _)| Config {
+            hidden_size: width,
+            ..cfg.clone()
+        });
+        let cfg = expert_cfg.as_ref().unwrap_or(cfg);
         // XINFER_MOE_OFFLOAD: load the experts into host RAM, then into the offload banks.
         #[cfg(feature = "cuda")]
         let offload_dev = offload_device(&experts_vb, comm.world_size())?;
@@ -600,6 +642,7 @@ This usually means packed down_proj / gate_up_proj layout was interpreted incorr
 
         Ok(Self {
             gate,
+            swiglu_limit: latent.map(|(_, limit)| limit),
             gate_up_w,
             down_w,
             w_size_n,
@@ -618,6 +661,15 @@ This usually means packed down_proj / gate_up_proj layout was interpreted incorr
     }
 
     pub fn forward(&self, xs: &Tensor, is_prefill: bool) -> Result<Tensor> {
+        self.forward_latent(xs, xs, is_prefill)
+    }
+
+    pub(crate) fn forward_latent(
+        &self,
+        xs: &Tensor,
+        expert_input: &Tensor,
+        is_prefill: bool,
+    ) -> Result<Tensor> {
         let gate_input = if xs.dtype() != self.gate_dtype {
             std::borrow::Cow::Owned(xs.to_dtype(self.gate_dtype)?)
         } else {
@@ -626,7 +678,7 @@ This usually means packed down_proj / gate_up_proj layout was interpreted incorr
         let router_logits = self.gate.forward(&gate_input)?.to_dtype(DType::F32)?;
         let (topk_weights, topk_ids) = self.routing.route(&router_logits, is_prefill)?;
 
-        self.forward_with_routing(xs, topk_weights, topk_ids, is_prefill)
+        self.forward_with_routing(expert_input, topk_weights, topk_ids, is_prefill)
     }
 
     pub fn forward_with_routing(
@@ -660,7 +712,25 @@ This usually means packed down_proj / gate_up_proj layout was interpreted incorr
             is_prefill,
         )?;
 
-        let down_inputs = gated_activation(&gate_up, self.w_size_n, &self.act)?;
+        let down_inputs = if let Some(limit) = self.swiglu_limit {
+            if gate_up.device().is_cuda() && gate_up.dtype() == DType::BF16 {
+                attention_rs::moe_w2::moe_w2_swiglu_clamp_bf16(
+                    &gate_up,
+                    self.w_size_n,
+                    limit as f32,
+                )?
+            } else {
+                let gate = gate_up
+                    .narrow(D::Minus1, 0, self.w_size_n)?
+                    .minimum(limit)?;
+                let up = gate_up
+                    .narrow(D::Minus1, self.w_size_n, self.w_size_n)?
+                    .clamp(-limit, limit)?;
+                (gate.silu()? * up)?
+            }
+        } else {
+            gated_activation(&gate_up, self.w_size_n, &self.act)?
+        };
 
         let mut ys = moe::moe_gemm(
             &down_inputs,
