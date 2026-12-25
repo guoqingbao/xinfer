@@ -402,10 +402,18 @@ impl LayerSparseKvCache {
         token_kv: &Tensor,
         positions: &Tensor,
     ) -> Result<()> {
+        // Continued prefill has consecutive absolute positions. Earlier
+        // rows wrap onto the same slots and would race the newest window
+        // if all rows were scattered by independent CUDA blocks.
+        let len = token_kv.dim(0)?;
+        let keep = len.min(self.sliding_window);
+        if keep == 0 {
+            return Ok(());
+        }
         attention_rs::deepseek_v4::write_window_rows_from_pos(
             &self.kv,
-            token_kv,
-            positions,
+            &token_kv.narrow(0, len - keep, keep)?,
+            &positions.narrow(0, len - keep, keep)?,
             self.sliding_window,
             self.head_dim,
         )
@@ -453,6 +461,31 @@ fn full_head_rope_matches_rotating_only_the_tail() -> Result<()> {
         for actual in [&full, &device_pos] {
             let diff = (actual.to_dtype(DType::F32)? - expected.to_dtype(DType::F32)?)?;
             assert_eq!(diff.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn continued_prefill_keeps_newest_ring_rows() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let mut cache = LayerSparseKvCache::new(5, 0, 32, 16, &dev)?;
+    // The final short append must preserve the earlier, still-live rows.
+    for (start, end) in [(7, 25), (25, 27)] {
+        let positions = Tensor::arange(start as i64, end as i64, &dev)?;
+        let keys = positions
+            .to_dtype(DType::F32)?
+            .to_dtype(DType::BF16)?
+            .unsqueeze(1)?
+            .repeat((1, 16))?;
+        cache.write_window_rows_from_pos(&keys, &positions)?;
+        let got = cache
+            .gather_chrono_window(end, 5)?
+            .to_dtype(DType::F32)?
+            .to_vec2::<f32>()?;
+        for (row, position) in got.iter().zip(end - 5..end) {
+            assert_eq!(row, &vec![position as f32; 16]);
         }
     }
     Ok(())
