@@ -14,6 +14,7 @@ use super::{
     Usage, UsageQuery, UsageResponse,
 };
 use crate::core::engine::{LLMEngine, StreamItem};
+use crate::core::lora::global_registry;
 use crate::server::parser::{BufferedFinalizeResult, StreamResult, StreamToolParser};
 use crate::tools::helpers::{
     build_invalid_tool_call_feedback, build_tool_schema_map, filter_tool_calls, log_tool_calls,
@@ -26,6 +27,7 @@ use crate::utils::guidance_grammar::{
     GrammarRequestDispatcher,
 };
 use axum::extract::{Json, Query, State};
+use axum::http::StatusCode;
 use axum::response::{sse::KeepAlive, Sse};
 use base64::Engine;
 use std::collections::HashSet;
@@ -400,6 +402,31 @@ pub async fn chat_completion(
     params.session_id = request.session_id.clone();
     params.thinking = request.thinking.clone();
     params.stop_sequences = request.stop.clone();
+    // LoRA adapter selection from the request `model` field (the `base:adapter`
+    // composite, the same form the `/v1/models` listing exposes). A bare base id
+    // (no `:`) means no adapter. The right side may be a `+`-separated list of
+    // adapters (the additive stack).
+    if let Some(model) = request.model.as_deref() {
+        let exposed_id = super::resolve_engine_model_id(&data.econfig)
+            .unwrap_or_else(|| "default".to_string());
+        match super::resolve_lora_selection(model, &exposed_id, &data.econfig.lora) {
+            Ok(sel) => {
+                if sel.lora_tenant.is_some() || !sel.lora_tenants.is_empty() {
+                    params.lora_tenant = sel.lora_tenant;
+                    params.lora_tenants = sel.lora_tenants;
+                    crate::log_info!(
+                        "[LoRA] model={model} tenant={:?} stack={:?} session={}",
+                        params.lora_tenant,
+                        params.lora_tenants,
+                        request.session_id.as_deref().unwrap_or("-"),
+                    );
+                }
+            }
+            Err(msg) => {
+                return ChatResponder::ValidationError(msg);
+            }
+        }
+    }
     // `reasoning_effort` is the control sent by the built-in UI and by
     // OpenAI-compatible clients.  Preserve an explicit `none`: dropping it
     // would make the engine fall back to its reasoning-enabled default.
@@ -1565,6 +1592,110 @@ pub async fn get_usage(
         total_swap_memory: stats.total_swap_memory,
         session_status: stats.session_status,
     })
+}
+
+/// Request body for the `/v1/lora/load` endpoint (hot adapter load). The `name`
+/// is the tenant key; the `source` is a Hugging Face id or local directory
+/// (resolved by the common model loader).
+#[derive(serde::Deserialize)]
+pub struct LoraLoadRequest {
+    pub name: String,
+    pub source: String,
+}
+
+/// Request body for the `/v1/lora/unload` endpoint (hot adapter unload). The
+/// `name` is the tenant key.
+#[derive(serde::Deserialize)]
+pub struct LoraUnloadRequest {
+    pub name: String,
+}
+
+/// `GET /v1/lora`: list the loaded LoRA adapters (tenant names + resident byte
+/// count) so an operator can see what is loaded and its memory usage.
+pub async fn list_lora_adapters(
+    State(state): State<Arc<ServerData>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let registry = global_registry();
+    let data = match registry {
+        Some(reg) => {
+            let reg = reg.lock().unwrap_or_else(|e| e.into_inner());
+            serde_json::json!({
+                "object": "list",
+                "data": reg.tenant_names().iter().map(|t| serde_json::json!({
+                    "name": t,
+                    "resident_bytes": reg.tenant_bytes(t),
+                })).collect::<Vec<_>>(),
+                "total_tenants": reg.tenant_count(),
+                "resident_bytes": reg.resident_bytes(),
+                "max_tenants": reg.max_tenants(),
+                "max_bytes": reg.max_bytes(),
+            })
+        }
+        None => serde_json::json!({
+            "object": "list",
+            "data": [],
+            "total_tenants": 0,
+            "note": "no LoRA registry (--lora not configured)"
+        }),
+    };
+    let _ = state; // the registry is process-wide; the state is unused here
+    Ok(Json(data))
+}
+
+/// `POST /v1/lora/load`: load a new adapter at runtime (no restart). The
+/// adapter is registered into the global registry (on-demand load).
+pub async fn load_lora_adapter(
+    State(_state): State<Arc<ServerData>>,
+    Json(request): Json<LoraLoadRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(registry) = global_registry() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "no LoRA registry (--lora not configured)"})),
+        ));
+    };
+    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+    // Register the source (the on-demand load input) + load the adapter. The
+    // device/dtype are the registry's stored values (set at startup via
+    // `with_device`, the model's compute device + dtype).
+    reg.add_source(&request.name, &request.source);
+    match reg.ensure_loaded(&request.name) {
+        Ok(()) => Ok(Json(serde_json::json!({
+            "status": "loaded",
+            "name": request.name,
+            "source": request.source,
+        }))),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("failed to load LoRA adapter: {e}") })),
+        )),
+    }
+}
+
+/// `POST /v1/lora/unload`: unload an adapter at runtime (no restart). The
+/// adapter's weights are freed (the GPU memory released).
+pub async fn unload_lora_adapter(
+    State(_state): State<Arc<ServerData>>,
+    Json(request): Json<LoraUnloadRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(registry) = global_registry() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "no LoRA registry (--lora not configured)"})),
+        ));
+    };
+    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if reg.unregister(&request.name) {
+        Ok(Json(serde_json::json!({
+            "status": "unloaded",
+            "name": request.name,
+        })))
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": format!("LoRA adapter '{}' not found", request.name)})),
+        ))
+    }
 }
 
 #[utoipa::path(
