@@ -35,6 +35,12 @@ async fn main() -> Result<()> {
         .init();
     let mut args = Args::parse();
     args.normalize_model_args()?;
+    if args.agent {
+        args.ui_server = true;
+        if args.server.is_empty() {
+            args.server = "127.0.0.1".into();
+        }
+    }
 
     if args.model_id.is_none() && args.weight_path.is_none() && args.weight_file.is_none() {
         candle_core::bail!("Must provide --m <model> or --f <gguf_file>.");
@@ -263,7 +269,25 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let workspace = if args.agent {
+        Some(
+            xinfer::agent::prepare(
+                server_addr.as_ref().unwrap(),
+                args.agent_root,
+                args.agent_data,
+            )
+            .await
+            .map_err(candle_core::Error::wrap)?,
+        )
+    } else {
+        None
+    };
     let engine = LLMEngine::new(&econfig, dtype)?;
+    if let Some(workspace) = workspace {
+        workspace
+            .start(engine.clone())
+            .map_err(candle_core::Error::wrap)?;
+    }
     if let Some(addr) = server_addr {
         run_server(engine.clone(), econfig.clone(), addr, args.ui_server).await?;
         return Ok(());

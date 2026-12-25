@@ -841,6 +841,18 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub ui_server: bool, //Start the web chat
 
+    /// Start the private agent workspace and statistics UI (API port + 2) and chat (API port + 1)
+    #[arg(long, conflicts_with_all = ["pd_server", "interactive", "batch"])]
+    pub agent: bool,
+
+    /// Trusted workspace directory for the local executor (defaults to the current directory)
+    #[arg(long, requires = "agent")]
+    pub agent_root: Option<std::path::PathBuf>,
+
+    /// Private directory for agent history and metrics (outside the workspace)
+    #[arg(long, requires = "agent")]
+    pub agent_data: Option<std::path::PathBuf>,
+
     /// MCP server command to spawn for tool discovery and calls
     #[arg(long, default_value = None)]
     pub mcp_command: Option<String>,
@@ -1551,6 +1563,7 @@ pub async fn run_server(
         None
     };
 
+    let telemetry = engine.read().telemetry.clone();
     let server_data = ServerData {
         engine,
         econfig,
@@ -1604,6 +1617,15 @@ pub async fn run_server(
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024)) // 100MB body size limit
         .layer(cors)
         .with_state(Arc::new(server_data));
+
+    let app = if let Some(telemetry) = telemetry {
+        app.layer(axum::middleware::from_fn_with_state(
+            telemetry,
+            crate::agent::metrics::observe_api,
+        ))
+    } else {
+        app
+    };
 
     // ── PD server ───────────────────────────────────────────────────────
     if is_pd_server {

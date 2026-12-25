@@ -234,6 +234,8 @@ xinfer --m unsloth/Qwen3.5-4B-GGUF --f Qwen3.5-4B-Q4_K_M.gguf
 
 > **提示：** 默认启动 OpenAI 兼容 API 服务（`http://localhost:8000`）。添加 `--ui-server` 可同时启动内置 ChatGPT 风格 Web UI（`http://localhost:8001`）。
 
+使用 [`--agent`](docs/agent.md) 启动私有编程工作区，支持 Git 审查、远程执行器与推理统计。用 `--agent-root` 指定可信项目。终端会打印 8002 端口的私密链接。本地命令使用当前系统账户权限。
+
 ```bash
 # FP8 模型（sm90+ 需启用 cutlass）+ Web UI
 xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server

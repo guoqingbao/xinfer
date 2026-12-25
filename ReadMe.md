@@ -238,6 +238,8 @@ xinfer --m /path/to/model.gguf --kvcache-dtype q8_0
 
 > **Tip:** By default, xInfer starts an OpenAI-compatible API server at `http://localhost:8000`. Add `--ui-server` to also launch the built-in ChatGPT-style Web UI at `http://localhost:8001`.
 
+Use [`--agent`](docs/agent.md) for a private coding workspace, Git review, paired executors and inference statistics. Select a trusted project with `--agent-root`. The terminal prints the private link for port 8002. Local commands run with your OS privileges.
+
 ```bash
 # FP8 model (sm90+ with cutlass) + web UI
 xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server

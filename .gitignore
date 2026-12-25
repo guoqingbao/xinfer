@@ -22,3 +22,4 @@ __pycache__/
 # MoE offload benchmark results (bench/bench_moe_offload.py output)
 /bench/*.md
 /bench/*.json
+/web/agent/node_modules/

@@ -12,6 +12,16 @@ categories = ["algorithms", "hardware-support", "science"]
 license = "MIT"
 
 [dependencies]
+cap-std = "3.4"
+chrono = "0.4"
+rusqlite = { version = "0.37", features = ["bundled"] }
+similar = "2.7"
+rcgen = "0.14"
+axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tokio-util = "0.7"
+libc = "0.2"
+subtle = "2"
 candle-core = { git = "https://github.com/guoqingbao/candle.git", version = "0.8.3", rev = "ef28830" }
 candle-nn = { git = "https://github.com/guoqingbao/candle.git", version = "0.8.3", rev = "ef28830" }
 serde = { version = "1.0.190", features = ["serde_derive"] }
@@ -27,7 +37,7 @@ llguidance = { version = "1.7", default-features = false, features = ["lark", "r
 toktrie_hf_tokenizers = "=1.8.0"
 toktrie = "1.4"
 half = { version = "2.5.0", features = ["num-traits", "use-intrinsics", "rand_distr"] }
-tokio = { version = "1.38.0", features = ["sync"] }
+tokio = { version = "1.38.0", features = ["sync", "process", "io-util", "time", "net", "macros"] }
 tracing = "0.1.40"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 either = { version = "1.13.0", features = ["serde"] }
@@ -66,7 +76,7 @@ tower-http = { version = "0.6.6", features = ["cors"] }
 rustchatui = "0.3.2"
 sysinfo = "0.38.3"
 image = { version = "0.25.6", default-features = false, features = ['bmp', 'gif', 'jpeg', 'png', 'tiff', 'webp'] }
-reqwest = { version = "0.12.24", features = ["blocking", "json", "rustls-tls"]}
+reqwest = { version = "0.12.24", features = ["blocking", "json", "rustls-tls", "stream"]}
 bytemuck = "1.24.0"
 regex = "1.12.2"
 local-ip-address = "0.6.5"

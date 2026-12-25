@@ -1,5 +1,6 @@
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
+pub mod agent;
 pub mod api;
 pub mod core;
 pub mod mcp;

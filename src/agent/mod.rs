@@ -1,0 +1,490 @@
+//! Private operator UI. No agent routes are installed on the public API router.
+use crate::{
+    core::engine::LLMEngine,
+    server::{resolve_engine_model_id, ServerAddr},
+};
+use anyhow::{Context, Result};
+use axum::{
+    extract::{Path as Param, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio_util::sync::CancellationToken;
+
+macro_rules! ensure {
+    ($check:expr, $($arg:tt)+) => {
+        if !$check {return Err(anyhow::anyhow!($($arg)+).into())}
+    }
+}
+mod executor;
+pub(crate) mod metrics;
+mod remote;
+mod store;
+#[cfg(test)]
+mod tests;
+mod turn;
+use executor::{Call, Mode, Outcome};
+use store::{Session, Store};
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+fn uuid() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+fn token() -> String {
+    format!("{}{}", uuid(), uuid())
+}
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|s| bool::from(s.as_bytes().ct_eq(token.as_bytes())))
+}
+struct Fault(anyhow::Error);
+impl<E: Into<anyhow::Error>> From<E> for Fault {
+    fn from(e: E) -> Self {
+        Self(e.into())
+    }
+}
+impl IntoResponse for Fault {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":format!("{:#}",self.0)})),
+        )
+            .into_response()
+    }
+}
+type Reply = Result<Json<Value>, Fault>;
+type App = Arc<Workspace>;
+struct Job {
+    steer: tokio::sync::mpsc::Sender<String>,
+    status: String,
+    partial: String,
+    stop: CancellationToken,
+    approval: Option<(String, oneshot::Sender<bool>)>,
+}
+struct Workspace {
+    db: Arc<Store>,
+    engine: Arc<RwLock<LLMEngine>>,
+    model: String,
+    weights: u64,
+    limit: usize,
+    tokenizer: tokenizers::Tokenizer,
+    root: PathBuf,
+    api: String,
+    chat: String,
+    secret: String,
+    client: reqwest::Client,
+    hardware: Arc<RwLock<Value>>,
+    rec: metrics::Recorder,
+    jobs: Mutex<HashMap<String, Job>>,
+    sharing: AsyncMutex<Option<remote::Sharing>>,
+    gate: Arc<AsyncMutex<()>>,
+}
+pub struct Prepared {
+    listener: tokio::net::TcpListener,
+    api: SocketAddr,
+    root: PathBuf,
+    db: Arc<Store>,
+}
+
+pub async fn prepare(
+    addr: &ServerAddr,
+    root: Option<PathBuf>,
+    data: Option<PathBuf>,
+) -> Result<Prepared> {
+    let ServerAddr::Tcp(mut api) = addr.clone() else {
+        anyhow::bail!("--agent requires TCP")
+    };
+    ensure!(
+        api.port() > 0 && api.port() <= 65533,
+        "--agent requires an API port between 1 and 65533"
+    );
+    if api.ip().is_unspecified() {
+        api.set_ip(if api.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", api.port() + 2))
+        .await
+        .context("Cannot bind agent port")?;
+    let root = root.unwrap_or(std::env::current_dir()?).canonicalize()?;
+    ensure!(
+        root.is_dir() && root.parent().is_some(),
+        "Choose a workspace directory"
+    );
+    let data = data.unwrap_or(
+        dirs::data_local_dir()
+            .context("No user data directory")?
+            .join("xinfer")
+            .join(format!("agent-{}", api.port())),
+    );
+    std::fs::create_dir_all(&data)?;
+    let data = data.canonicalize()?;
+    ensure!(
+        !data.starts_with(&root),
+        "Use --agent-data outside the executor workspace"
+    );
+    let private = data.join("private");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !private.exists() {
+            std::fs::DirBuilder::new().mode(0o700).create(&private)?;
+        }
+        ensure!(
+            private.symlink_metadata()?.is_dir()
+                && private.metadata()?.permissions().mode() & 0o077 == 0,
+            "Agent private directory must be owner-only"
+        );
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&private)?;
+    let db = Arc::new(Store::open(&private.join("workspace.sqlite"))?);
+    {
+        let conn = db.0.lock();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY, root TEXT)",
+        )?;
+        let key = root.to_str().context("Expected a UTF-8 workspace path")?;
+        conn.execute("INSERT OR IGNORE INTO workspace VALUES(1,?)", [key])?;
+        let saved: String =
+            conn.query_row("SELECT root FROM workspace WHERE id=1", [], |r| r.get(0))?;
+        ensure!(
+            key == saved,
+            "This history belongs to a different workspace. Choose another --agent-data path."
+        );
+    }
+    Ok(Prepared {
+        listener,
+        api,
+        root,
+        db,
+    })
+}
+
+impl Prepared {
+    pub fn start(self, engine: Arc<RwLock<LLMEngine>>) -> Result<()> {
+        let (model, weights) = {
+            let e = engine.read();
+            (
+                resolve_engine_model_id(&e.econfig).unwrap_or_else(|| e.get_model_info().1),
+                e.weight_bytes,
+            )
+        };
+        let rec = metrics::Recorder::start(self.db.clone(), model.clone());
+        engine.write().telemetry = Some(rec.clone());
+        let hardware = Arc::new(RwLock::new(json!({})));
+        tokio::spawn(metrics::monitor(hardware.clone()));
+        let app = Arc::new(Workspace {
+            limit: engine.read().econfig.max_model_len.unwrap_or(32768),
+            tokenizer: engine.read().tokenizer.clone(),
+            root: self.root,
+            db: self.db,
+            engine: engine.clone(),
+            model,
+            weights,
+            rec,
+            hardware,
+            secret: token(),
+            api: format!("http://{}/v1/chat/completions", self.api),
+            chat: format!("http://127.0.0.1:{}", self.api.port() + 1),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(600))
+                .build()?,
+            jobs: Mutex::new(HashMap::new()),
+            sharing: AsyncMutex::new(None),
+            gate: Default::default(),
+        });
+        println!(
+            "Agent workspace (private URL, keep secret): http://{}/#token={}",
+            self.listener.local_addr()?,
+            app.secret
+        );
+        println!(
+            "Chat UI uses the existing rustchatui listener on 0.0.0.0:{}",
+            self.api.port() + 1
+        );
+        app.rec
+            .log("system", format!("Workspace started · {}", app.model));
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(self.listener, routes(app)).await {
+                tracing::error!("Agent server: {e}");
+            }
+        });
+        Ok(())
+    }
+}
+
+fn routes(app: App) -> Router {
+    let private = Router::new()
+        .route("/state", get(state))
+        .route("/sessions", post(create))
+        .route("/sessions/{id}", get(events).delete(remove).patch(update))
+        .route("/sessions/{id}/run", post(turn::run))
+        .route("/sessions/{id}/steer", post(turn::steer))
+        .route("/sessions/{id}/stop", post(stop))
+        .route("/sessions/{id}/approve", post(approve))
+        .route("/sessions/{id}/git", post(git))
+        .route("/executors", post(remote::pair))
+        .route("/executors/{id}", delete(remote::remove))
+        .route("/share", post(remote::expose))
+        .route("/stats", get(metrics::stats))
+        .route("/logs", get(metrics::logs))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), auth));
+    Router::new().nest("/api",private)
+        .route("/",get(||async{Html(include_str!("../../web/agent/index.html"))}))
+        .route("/app.js",get(||async{([(header::CONTENT_TYPE,"text/javascript")],include_str!("../../web/agent/dist/app.js"))}))
+        .route("/app.css",get(||async{([(header::CONTENT_TYPE,"text/css")],include_str!("../../web/agent/dist/app.css"))}))
+        .layer(axum::extract::DefaultBodyLimit::max(128*1024))
+        .layer(axum::middleware::map_response(|mut res:Response|async move{
+            let h=res.headers_mut();
+            h.insert(header::CACHE_CONTROL,"no-store".parse().unwrap());
+            h.insert(header::CONTENT_SECURITY_POLICY,"default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; style-src 'self' 'unsafe-inline'; form-action 'self'".parse().unwrap());
+            h.insert(header::REFERRER_POLICY,"no-referrer".parse().unwrap());
+            h.insert(header::X_CONTENT_TYPE_OPTIONS,"nosniff".parse().unwrap());
+            res
+        })).with_state(app)
+}
+async fn auth(
+    State(app): State<App>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !authorized(req.headers(), &app.secret) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
+}
+
+async fn state(State(app): State<App>) -> Reply {
+    let executors: Vec<_> = app.db.executors()?.iter().map(|e| e.public()).collect();
+    let sessions = app.db.list()?;
+    let share = app
+        .sharing
+        .lock()
+        .await
+        .as_ref()
+        .map(|s| json!({"addr":s.addr,"write":s.write}));
+    let jobs: HashMap<_, _> = app
+        .jobs
+        .lock()
+        .iter()
+        .map(|(k, j)| (k.clone(), j.status.clone()))
+        .collect();
+    Ok(Json(
+        json!({"sessions":sessions,"executors":executors,"sharing":share,"jobs":jobs,
+        "presets":turn::presets(),"limit":app.limit,"chat":app.chat,"model":app.model,"root":app.root}),
+    ))
+}
+#[derive(Deserialize)]
+struct Create {
+    system: Option<String>,
+    cwd: String,
+    executor: String,
+    mode: Mode,
+    #[serde(default)]
+    thinking: bool,
+}
+async fn create(State(app): State<App>, Json(c): Json<Create>) -> Reply {
+    let cwd = if c.executor == "local" {
+        executor::directory(&app.root, &c.cwd)?
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        let remote = app.remote(&c.executor)?;
+        ensure!(
+            remote.write || c.mode == Mode::Read,
+            "Choose read-only mode"
+        );
+        remote
+            .execute(
+                c.cwd.clone(),
+                Call {
+                    name: "list_files".into(),
+                    args: json!({}),
+                },
+            )
+            .await?;
+        c.cwd
+    };
+    let s = Session {
+        system: c.system.unwrap_or_else(|| turn::CODER.into()),
+        id: uuid(),
+        title: "".into(),
+        cwd,
+        executor: c.executor,
+        mode: c.mode,
+        thinking: c.thinking,
+        updated: now(),
+    };
+    app.db.save(&s)?;
+    Ok(Json(json!(s)))
+}
+#[derive(Deserialize)]
+struct After {
+    #[serde(default)]
+    after: i64,
+}
+async fn events(State(app): State<App>, Param(id): Param<String>, Query(q): Query<After>) -> Reply {
+    let events = app.db.events(&id, q.after)?;
+    let jobs = app.jobs.lock();
+    Ok(Json(
+        json!({"events":events,"partial":jobs.get(&id).map(|j|&j.partial),"status":jobs.get(&id).map(|j|&j.status),
+        "approval":jobs.get(&id).and_then(|j|j.approval.as_ref().map(|p|&p.0))}),
+    ))
+}
+#[derive(Deserialize)]
+struct Update {
+    system: Option<String>,
+    mode: Option<Mode>,
+    title: Option<String>,
+    thinking: Option<bool>,
+}
+async fn update(
+    State(app): State<App>,
+    Param(id): Param<String>,
+    Json(opts): Json<Update>,
+) -> Reply {
+    let jobs = app.jobs.lock();
+    ensure!(!jobs.contains_key(&id), "Session running");
+    let mut s = app.db.get(&id)?;
+    if let Some(t) = opts.system {
+        s.system = t;
+    }
+    if let Some(m) = opts.mode {
+        if s.executor != "local" && m != Mode::Read {
+            ensure!(app.remote(&s.executor)?.write, "Executor is read-only");
+        }
+        s.mode = m;
+    }
+    if let Some(t) = opts.thinking {
+        s.thinking = t;
+    }
+    if let Some(title) = opts.title {
+        s.title = title.chars().take(120).collect();
+    }
+    app.db.save(&s)?;
+    Ok(Json(json!(s)))
+}
+async fn remove(State(app): State<App>, Param(id): Param<String>) -> Reply {
+    let jobs = app.jobs.lock();
+    ensure!(!jobs.contains_key(&id), "Stop the session first");
+    app.db
+        .0
+        .lock()
+        .execute("DELETE FROM sessions WHERE id=?", [id])?;
+    Ok(Json(json!({})))
+}
+async fn stop(State(app): State<App>, Param(id): Param<String>) -> Reply {
+    if let Some(job) = app.jobs.lock().get(&id) {
+        job.stop.cancel();
+    }
+    Ok(Json(json!({})))
+}
+#[derive(Deserialize)]
+struct Decision {
+    approval: String,
+    allow: bool,
+}
+async fn approve(
+    State(app): State<App>,
+    Param(id): Param<String>,
+    Json(d): Json<Decision>,
+) -> Reply {
+    let mut jobs = app.jobs.lock();
+    let job = jobs.get_mut(&id).context("No active session")?;
+    ensure!(
+        job.approval.as_ref().is_some_and(|p| p.0 == d.approval),
+        "Stale approval"
+    );
+    let (_, tx) = job.approval.take().unwrap();
+    app.db.event(&id, "decision", json!({"allow":d.allow}))?;
+    let _ = tx.send(d.allow);
+    Ok(Json(json!({})))
+}
+impl Workspace {
+    fn remote(&self, id: &str) -> Result<remote::Remote> {
+        self.db
+            .executors()?
+            .into_iter()
+            .find(|e| e.id == id)
+            .context("Executor unavailable. Pair the executor again.")
+    }
+    async fn invoke(&self, s: &Session, call: Call) -> Result<Outcome> {
+        ensure!(!call.writes() || s.mode != Mode::Read, "Read-only session");
+        if s.executor == "local" {
+            let _guard = self.gate.lock().await;
+            executor::execute(&self.root, &s.cwd, call, s.mode != Mode::Read, true).await
+        } else {
+            self.remote(&s.executor)?.execute(s.cwd.clone(), call).await
+        }
+    }
+}
+// Reserve a session during an explicit operator mutation. Release on client
+// disconnect as well as success so a queued turn cannot race a branch switch.
+struct GitReservation(App, String);
+impl Drop for GitReservation {
+    fn drop(&mut self) {
+        self.0.jobs.lock().remove(&self.1);
+    }
+}
+async fn git(State(app): State<App>, Param(id): Param<String>, Json(args): Json<Value>) -> Reply {
+    let call = Call {
+        name: "git".into(),
+        args,
+    };
+    let _reservation = if call.writes() {
+        ensure!(call.args["confirmed"] == true, "Confirm this Git operation");
+        let mut jobs = app.jobs.lock();
+        ensure!(
+            !jobs.contains_key(&id),
+            "Wait for the current turn to finish"
+        );
+        jobs.insert(
+            id.clone(),
+            Job {
+                steer: tokio::sync::mpsc::channel(1).0,
+                status: "git".into(),
+                partial: String::new(),
+                stop: CancellationToken::new(),
+                approval: None,
+            },
+        );
+        Some(GitReservation(app.clone(), id.clone()))
+    } else {
+        None
+    };
+    let s = app.db.get(&id)?;
+    let result = app.invoke(&s, call.clone()).await?;
+    if call.writes() {
+        app.db.event(
+            &id,
+            "git",
+            json!({"action":call.args,"output":result.output}),
+        )?;
+        app.rec.log("git", format!("{} · {}", s.id, call.action()?));
+    }
+    Ok(Json(json!(result)))
+}
