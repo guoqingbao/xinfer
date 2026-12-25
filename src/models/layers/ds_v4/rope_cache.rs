@@ -434,3 +434,26 @@ impl LayerSparseKvCache {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn full_head_rope_matches_rotating_only_the_tail() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let rope = V4RopeTables::precompute(&dev, 16, 8, 10000., 0, 1., 32., 1.)?;
+    let positions = Tensor::new(&[3i64, 4, 5], &dev)?;
+    for inverse in [false, true] {
+        let full = Tensor::rand(-2f32, 2., (3, 5, 32), &dev)?.to_dtype(DType::BF16)?;
+        let prefix = full.narrow(2, 0, 24)?.contiguous()?;
+        let tail = full.narrow(2, 24, 8)?.contiguous()?;
+        rope.apply_inplace(&tail, 3, inverse)?;
+        let expected = Tensor::cat(&[&prefix, &tail], 2)?;
+        let device_pos = full.copy()?;
+        rope.apply_inplace(&full, 3, inverse)?;
+        rope.apply_from_positions(&device_pos, &positions, 0, inverse)?;
+        for actual in [&full, &device_pos] {
+            let diff = (actual.to_dtype(DType::F32)? - expected.to_dtype(DType::F32)?)?;
+            assert_eq!(diff.abs()?.max_all()?.to_scalar::<f32>()?, 0.);
+        }
+    }
+    Ok(())
+}
