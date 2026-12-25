@@ -452,16 +452,12 @@ impl DeepSeekV4DecoderLayer {
             IndexerWeights::load(
                 &attn_vb,
                 "",
-                config.hidden_size,
+                config,
                 v4_cfg.index_head_dim,
                 v4_cfg.index_n_heads,
                 v4_cfg.index_topk,
                 mla_cfg.q_lora_rank,
-                mla_cfg.qk_rope_head_dim,
-                comm.world_size(),
                 comm.clone(),
-                layer_idx,
-                v4_cfg.compress_rope_theta,
             )?
         } else {
             None
