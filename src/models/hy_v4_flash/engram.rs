@@ -74,6 +74,8 @@ struct Branch {
     scale: Tensor,
 }
 pub(super) struct Engram {
+    layer: usize,
+    epsilon: Tensor,
     file: Arc<MmapedSafetensors>,
     name: String,
     lookup: Vec<u32>,
@@ -159,6 +161,8 @@ impl Engram {
             });
         }
         Ok(Self {
+            layer,
+            epsilon: Tensor::new(1e-6f32, norms[0].device())?,
             file,
             name,
             lookup,
@@ -171,17 +175,16 @@ impl Engram {
             gamma: RmsNorm::new(weight(&v, "unified_pre_gamma", dim, dt)?, eps),
         })
     }
-    fn embeddings(&self, s: &Step, x: &Tensor) -> Result<Tensor> {
+    pub(super) fn lookup(&self, ids: &[u32], n: usize) -> Result<(usize, Vec<f32>)> {
         let table = self.file.get(&self.name)?;
         let (heads, d) = self.norm.dims2()?;
-        let mut data = vec![0f32; s.n * heads * d];
+        let mut data = vec![0f32; n * heads * d];
         let pad = self.lookup[self.pad as usize];
-        let compressed =
-            |i: usize| self.lookup.get(s.ids[i] as usize).copied().unwrap_or(pad) as u64;
+        let compressed = |i: usize| self.lookup.get(ids[i] as usize).copied().unwrap_or(pad) as u64;
         // Each token reads its own n-gram history. Decode stays on the
         // calling thread, while prefill can convert independent rows in parallel.
         let lookup = |(token, dst): (usize, &mut [f32])| {
-            let i = s.ids.len() - s.n + token;
+            let i = ids.len() - n + token;
             let mut mixed = compressed(i) * self.mult[0];
             let mut offset = 0;
             for (j, sizes) in self.sizes.iter().enumerate() {
@@ -200,7 +203,7 @@ impl Engram {
                 }
             }
         };
-        if s.n == 1 {
+        if n == 1 {
             lookup((0, &mut data));
         } else {
             data.par_chunks_mut(heads * d)
@@ -208,7 +211,15 @@ impl Engram {
                 .enumerate()
                 .for_each(lookup);
         }
-        let z = Tensor::from_vec(data, (s.n, heads, d), x.device())?;
+        Ok((self.layer, data))
+    }
+    fn embeddings(&self, s: &Step, x: &Tensor) -> Result<Tensor> {
+        let (heads, d) = self.norm.dims2()?;
+        let z = if let Some(inputs) = &s.replay {
+            inputs.embeddings[&self.layer].reshape((1, heads, d))?
+        } else {
+            Tensor::from_vec(self.lookup(&s.ids, s.n)?.1, (s.n, heads, d), x.device())?
+        };
         let rms = (z.sqr()?.mean_keepdim(2)? + f32::EPSILON as f64)?.sqrt()?;
         z.broadcast_div(&rms)?
             .broadcast_mul(&self.norm)?
@@ -224,21 +235,27 @@ impl Engram {
             let q =
                 b.qn.forward(&x.narrow(1, i, 1)?.squeeze(1)?.contiguous()?)?;
             let dot = ((k * q)?.to_dtype(DType::F32)?.sum_keepdim(1)? / (x.dim(2)? as f64).sqrt())?;
-            let gate = sigmoid(&(dot.abs()?.maximum(1e-6)?.sqrt()? * dot.sign()?)?)?
-                .to_dtype(x.dtype())?;
+            let gate =
+                sigmoid(&(dot.abs()?.broadcast_maximum(&self.epsilon)?.sqrt()? * dot.sign()?)?)?
+                    .to_dtype(x.dtype())?;
             out.push((signal.broadcast_mul(&gate)? + signal.broadcast_mul(&b.scale)?)?);
         }
-        let mask: Vec<f32> = s.ids[s.ids.len() - s.n..]
-            .iter()
-            .map(|&id| {
-                if id == self.pad || s.media.contains(&id) {
-                    0.
-                } else {
-                    1.
-                }
-            })
-            .collect();
-        let mask = Tensor::from_vec(mask, (s.n, 1, 1), x.device())?.to_dtype(x.dtype())?;
+        let mask = if let Some(inputs) = &s.replay {
+            inputs.mask.clone()
+        } else {
+            let mask: Vec<f32> = s.ids[s.ids.len() - s.n..]
+                .iter()
+                .map(|&id| {
+                    if id == self.pad || s.media.contains(&id) {
+                        0.
+                    } else {
+                        1.
+                    }
+                })
+                .collect();
+            Tensor::from_vec(mask, (s.n, 1, 1), x.device())?
+        }
+        .to_dtype(x.dtype())?;
         x + Tensor::stack(&out, 1)?.broadcast_mul(&mask)?
     }
 }

@@ -1,5 +1,7 @@
 //! Tencent Hy4.1 Flash target decoder for native safetensors checkpoints.
 mod attention;
+#[cfg(feature = "cuda")]
+mod decode;
 mod engram;
 pub(crate) mod vision;
 
@@ -170,6 +172,18 @@ impl Hyper {
     fn collapse(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
         let (n, m, dim) = x.dims3()?;
         let bf16_cuda = x.device().is_cuda() && x.dtype() == DType::BF16 && x.is_contiguous();
+        #[cfg(feature = "cuda")]
+        if n == 1 && bf16_cuda {
+            return attention_rs::ihc::decode(
+                x,
+                &self.mix,
+                &self.scale,
+                &self.base,
+                self.eps as f32,
+                self.floor as f32,
+                self.magnitude as f32,
+            );
+        }
         let mixes = if bf16_cuda {
             attention_rs::deepseek_v4::hc_mixes(
                 x,
@@ -202,6 +216,10 @@ impl Hyper {
         Ok((y, g))
     }
     fn merge(&self, x: &Tensor, g: &Tensor, y: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if x.dim(0)? == 1 && x.device().is_cuda() && x.dtype() == DType::BF16 && x.is_contiguous() {
+            return attention_rs::ihc::merge(x, g, &y.contiguous()?);
+        }
         let m = x.dim(1)?;
         let post = ((g.narrow(1, m, m)? * self.magnitude)? + self.floor)?.unsqueeze(2)?;
         (x.to_dtype(DType::F32)? + post.broadcast_mul(&y.to_dtype(DType::F32)?.unsqueeze(1)?)?)?
@@ -339,6 +357,8 @@ impl Layer {
 }
 
 pub struct HyV4FlashForConditionalGeneration {
+    #[cfg(feature = "cuda")]
+    decoder: Option<parking_lot::Mutex<decode::Decoder>>,
     embedding: Tensor,
     layers: Vec<Layer>,
     head: Hyper,
@@ -410,6 +430,17 @@ impl HyV4FlashForConditionalGeneration {
             DType::F32
         };
         Ok(Self {
+            #[cfg(feature = "cuda")]
+            decoder: (comm.world_size() == 1
+                && dtype == DType::BF16
+                && t.compressed_indexer_compress_ratio > 1
+                && embedding.device().is_cuda()
+                && crate::utils::env::moe_offload_rate().is_none()
+                && !crate::utils::env::moe_offload_profile()
+                && attention_rs::cuda_utils::sm_version(embedding.device().as_cuda_device()?)
+                    .unwrap_or(0)
+                    >= 80)
+                .then(Default::default),
             embedding,
             layers,
             head: Hyper::load(v.pp("hc_head"), cfg, &t, true)?,
@@ -429,6 +460,10 @@ impl HyV4FlashForConditionalGeneration {
         images: Option<&ImageData>,
         embed: bool,
     ) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &self.decoder {
+            state.lock().reset();
+        }
         if caches.is_some_and(|c| c.len() != self.layers.len()) {
             candle_core::bail!("Hy4 cache layer count mismatch")
         }
@@ -474,20 +509,36 @@ impl HyV4FlashForConditionalGeneration {
                 &mut widths,
                 x.device(),
             )?;
-            let mut streams =
-                x.narrow(0, begin, n)?
-                    .unsqueeze(1)?
-                    .repeat((1, self.t.hc_mult, 1))?;
-            for (i, layer) in self.layers.iter().enumerate() {
-                streams = layer.forward(streams, &step, caches.map(|c| &c[i]), meta.is_prefill)?;
-            }
-            if !embed {
-                streams = streams.narrow(0, n - 1, 1)?;
-            }
-            outputs.push(self.head.collapse(&streams)?.0);
+            outputs.push(self.transform(
+                &x.narrow(0, begin, n)?,
+                &step,
+                caches.map(Vec::as_slice),
+                meta.is_prefill,
+                embed,
+            )?);
             begin = end as usize;
         }
-        let y = self.norm.forward(&Tensor::cat(&outputs, 0)?)?;
+        self.project(&Tensor::cat(&outputs, 0)?, embed)
+    }
+    fn transform(
+        &self,
+        x: &Tensor,
+        step: &Step,
+        caches: Option<&[(Tensor, Tensor)]>,
+        prefill: bool,
+        embed: bool,
+    ) -> Result<Tensor> {
+        let mut streams = x.unsqueeze(1)?.repeat((1, self.t.hc_mult, 1))?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            streams = layer.forward(streams, step, caches.map(|c| &c[i]), prefill)?;
+        }
+        if !embed {
+            streams = streams.narrow(0, step.n - 1, 1)?;
+        }
+        Ok(self.head.collapse(&streams)?.0)
+    }
+    fn project(&self, outputs: &Tensor, embed: bool) -> Result<Tensor> {
+        let y = self.norm.forward(outputs)?;
         if embed {
             Ok(y)
         } else {

@@ -297,7 +297,7 @@ impl LLMEngine {
                 if econfig.disable_cuda_graph {
                     log_info!("CUDA graph capture disabled by --disable-cuda-graph");
                 } else if crate::utils::is_no_cuda_graph_supprt(arch.clone()) {
-                    log_info!("{arch} does not supprt CUDA graph");
+                    log_info!("Skipping generic CUDA graph capture for {arch}");
                 } else if crate::utils::env::moe_offload_profile() {
                     crate::log_info!(
                         "CUDA graph disabled: XINFER_MOE_OFFLOAD_PROFILE syncs every MoE call"

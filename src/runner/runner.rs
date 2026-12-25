@@ -222,7 +222,7 @@ pub fn run_runner() -> anyhow::Result<()> {
                 if init_req.econfig.disable_cuda_graph {
                     xinfer::log_info!("CUDA graph capture disabled by --disable-cuda-graph");
                 } else if xinfer::utils::is_no_cuda_graph_supprt(arch.clone()) {
-                    xinfer::log_info!("{arch} does not supprt CUDA graph");
+                    xinfer::log_info!("Skipping generic CUDA graph capture for {arch}");
                 } else if xinfer::utils::env::moe_offload_profile() {
                     xinfer::log_info!(
                         "CUDA graph disabled: XINFER_MOE_OFFLOAD_PROFILE syncs every MoE call"

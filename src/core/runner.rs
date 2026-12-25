@@ -1099,10 +1099,39 @@ impl ModelRunner {
         }
     }
 
+    // Models with host-side lookups can stage the scheduler's decode row
+    // directly. Run this before constructing the generic GPU input tensors.
+    #[cfg(feature = "cuda")]
+    fn try_single_decode(&self, seqs: Seqs) -> Result<Option<Tensor>> {
+        let Model::HyV4Flash(model) = &self.model else {
+            return Ok(None);
+        };
+        let seq: &dyn ToDecodeInput = match &seqs {
+            Seqs::SeqRefs([seq]) => seq,
+            Seqs::DecodeVec(rows) if rows.len() == 1 => &rows[0],
+            _ => return Ok(None),
+        };
+        let _guard = set_linear_is_prefill(false);
+        let kv = self.get_kv_cache();
+        match kv.as_pairs() {
+            Some(caches) => model.decode_one(seq, caches),
+            None => Ok(None),
+        }
+    }
+
     #[allow(unused)]
     pub fn run(&self, seqs: Seqs, is_prefill: bool) -> Result<Vec<u32>> {
         #[cfg(feature = "nvtx")]
         nvtx::range_push!("{}", if is_prefill { "prefill" } else { "decoding" });
+        #[cfg(feature = "cuda")]
+        if !is_prefill && !self.config.disable_cuda_graph && self.dflash_drafter.is_none() {
+            if let Some(logits) = self.try_single_decode(seqs)? {
+                let out = self.sample(&logits, seqs, false)?;
+                #[cfg(feature = "nvtx")]
+                nvtx::range_pop!();
+                return Ok(out);
+            }
+        }
         let (input_ids, positions, mut input_metadata) = if is_prefill {
             match &seqs {
                 Seqs::SeqRefs(seqs) => self.prepare_prefill(seqs)?,

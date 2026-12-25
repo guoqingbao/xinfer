@@ -701,7 +701,7 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 if init_req.econfig.disable_cuda_graph {
                     crate::log_info!("CUDA graph capture disabled by --disable-cuda-graph");
                 } else if crate::utils::is_no_cuda_graph_supprt(arch.clone()) {
-                    crate::log_info!("{arch} does not supprt CUDA graph");
+                    crate::log_info!("Skipping generic CUDA graph capture for {arch}");
                 } else if crate::utils::env::moe_offload_profile() {
                     crate::log_info!(
                         "CUDA graph disabled: XINFER_MOE_OFFLOAD_PROFILE syncs every MoE call"

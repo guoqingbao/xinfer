@@ -15,11 +15,14 @@ fn gather_rows(rows: &Tensor, indices: &Tensor) -> Result<Tensor> {
 enum Latents<'a> {
     Contiguous(Tensor),
     Paged(&'a Cache, &'a Tensor),
+    // Padded slot tables require the fused kernel's invalid-row mask.
+    Padded(&'a Cache, &'a Tensor),
 }
 impl Latents<'_> {
     fn gather(&self, ids: &Tensor, width: usize) -> Result<Tensor> {
         match self {
             Self::Contiguous(x) => gather_rows(x, ids),
+            Self::Padded(..) => candle_core::bail!("Padded pages require fused attention"),
             Self::Paged(cache, slots) => {
                 let ids = slots.index_select(ids, 0)?;
                 let (a, b) = halves(cache)?;
@@ -31,7 +34,7 @@ impl Latents<'_> {
     }
 }
 
-fn block_size((k, v): &Cache) -> Result<usize> {
+pub(super) fn block_size((k, v): &Cache) -> Result<usize> {
     if k.rank() == 5 {
         v.dim(3)
     } else {
@@ -44,7 +47,7 @@ fn halves(cache: &Cache) -> Result<Cache> {
 }
 
 // Three base-256 digits round trip through either BF16 or FP16.
-fn encode(x: u32) -> [f32; 3] {
+pub(super) fn encode(x: u32) -> [f32; 3] {
     [
         x as u8 as f32,
         (x >> 8) as u8 as f32,
@@ -55,12 +58,12 @@ fn decode(x: &[f32]) -> u32 {
     x[0] as u32 + 256 * x[1] as u32 + 65536 * x[2] as u32
 }
 
-struct Rotary {
+pub(super) struct Rotary {
     cos: Tensor,
     sin: Tensor,
 }
 impl Rotary {
-    fn new(pos: &[[u32; 3]], r: &Rope, dev: &Device) -> Result<Self> {
+    pub(super) fn phases(pos: &[[u32; 3]], r: &Rope) -> Vec<f32> {
         let d = r.mrope_section.iter().sum::<usize>();
         let mut phase = Vec::with_capacity(pos.len() * d);
         for p in pos {
@@ -73,7 +76,14 @@ impl Rotary {
                 phase.push(p[axis] as f32 * (r.rope_theta.powf(-(j as f64) / d as f64) as f32));
             }
         }
-        let phase = Tensor::from_vec(phase, (pos.len(), d), dev)?;
+        phase
+    }
+    fn new(pos: &[[u32; 3]], r: &Rope, dev: &Device) -> Result<Self> {
+        let phase = Self::phases(pos, r);
+        let len = phase.len();
+        Self::from_phase(&Tensor::from_vec(phase, len, dev)?.reshape((pos.len(), ()))?)
+    }
+    pub(super) fn from_phase(phase: &Tensor) -> Result<Self> {
         Ok(Self {
             cos: phase.cos()?,
             sin: phase.sin()?,
@@ -84,7 +94,7 @@ impl Rotary {
         let (n, _, d) = x.dims3()?;
         let width = self.cos.dim(1)? * 2;
         let select = |a: &Tensor| {
-            if stride == 1 {
+            if stride == 1 || n == 1 {
                 a.narrow(0, start, n)
             } else {
                 let idx = Tensor::from_vec(
@@ -113,16 +123,50 @@ impl Rotary {
     }
 }
 
+pub(super) fn read_history(
+    c: &Cache,
+    slots: &[u32],
+    ids: &mut Vec<u32>,
+    positions: &mut Vec<[u32; 3]>,
+) -> Result<()> {
+    let (_, v) = halves(c)?;
+    let idx = Tensor::from_slice(slots, slots.len(), v.device())?;
+    let data = gather_rows(&v, &idx)?
+        .narrow(1, v.dim(1)? - META, META)?
+        .to_dtype(DType::F32)?
+        .to_vec2::<f32>()?;
+    for row in data {
+        ids.push(decode(&row));
+        positions.push([decode(&row[3..]), decode(&row[6..]), decode(&row[9..])]);
+    }
+    Ok(())
+}
+
+// Device views updated before each single-token replay. The last slot in
+// each complete compression group holds the key used for sparse selection.
+pub(super) struct DecodeInputs {
+    pub destination: Tensor,
+    pub tail: Tensor,
+    pub complete: Tensor,
+    pub prior: Option<Tensor>,
+    pub own: Tensor,
+    pub offsets: Tensor,
+    pub window: Tensor,
+    pub embeddings: HashMap<usize, Tensor>,
+    pub mask: Tensor,
+}
+
 pub(super) struct Step {
+    pub replay: Option<DecodeInputs>,
     pub ids: Vec<u32>,
     pub media: [u32; 2],
     pub n: usize,
-    past: usize,
-    slots: Vec<u32>,
-    slot_ids: Option<Tensor>,
-    meta: Tensor,
-    ropes: HashMap<String, Rotary>,
-    history: usize,
+    pub(super) past: usize,
+    pub(super) slots: Vec<u32>,
+    pub(super) slot_ids: Option<Tensor>,
+    pub(super) meta: Tensor,
+    pub(super) ropes: HashMap<String, Rotary>,
+    pub(super) history: usize,
 }
 impl Step {
     pub fn new(
@@ -159,16 +203,7 @@ impl Step {
                 slots.push((block * size + j % size) as u32);
             }
             if history != 0 {
-                let (_, v) = halves(c)?;
-                let idx = Tensor::from_slice(&slots[past - history..past], history, dev)?;
-                let data = gather_rows(&v, &idx)?
-                    .narrow(1, v.dim(1)? - META, META)?
-                    .to_dtype(DType::F32)?
-                    .to_vec2::<f32>()?;
-                for row in data {
-                    ids.push(decode(&row));
-                    positions.push([decode(&row[3..]), decode(&row[6..]), decode(&row[9..])]);
-                }
+                read_history(c, &slots[past - history..past], &mut ids, &mut positions)?;
             }
         } else if past != 0 {
             candle_core::bail!("Missing Hy4 prefix cache")
@@ -211,6 +246,7 @@ impl Step {
             None
         };
         Ok(Self {
+            replay: None,
             ids,
             media,
             n,
@@ -254,6 +290,16 @@ impl Step {
         let mut rows = rows.pad_with_zeros(1, 0, pad)?;
         if first {
             rows = Tensor::cat(&[&rows, &self.meta.to_dtype(rows.dtype())?], 1)?;
+        }
+        if let Some(plan) = &self.replay {
+            for (part, dst) in [&k, &v].iter().enumerate() {
+                attention_rs::qwen4::qsa_store_groups(
+                    &rows.narrow(1, part * split, split)?,
+                    dst,
+                    &plan.destination,
+                )?;
+            }
+            return Ok(());
         }
         let mut j = 0;
         while j < self.n {
@@ -314,6 +360,26 @@ impl Indexer {
             budget: t.index_topk,
         })
     }
+    fn pool(&self, all: &Tensor, count: usize, rope: &Rotary, start: usize) -> Result<Tensor> {
+        let (g, d) = (self.group, self.d);
+        let full = all.narrow(0, 0, count * g)?.to_dtype(DType::F32)?;
+        let values = self.value.forward(&full)?.reshape((count, g, d))?;
+        let gates = self
+            .gate
+            .forward(&full)?
+            .reshape((count, g, d))?
+            .broadcast_add(&self.ape)?;
+        let pooled = (candle_nn::ops::softmax(&gates, 1)? * values)?.sum(1)?;
+        rope.apply(
+            &self
+                .pooled
+                .forward(&pooled)?
+                .to_dtype(all.dtype())?
+                .unsqueeze(1)?,
+            start,
+            g,
+        )
+    }
     // The last slot in each complete group holds its pooled key. Partial
     // groups keep the raw keys so a later chunk can finish the same pool.
     fn keys(
@@ -333,6 +399,26 @@ impl Indexer {
         let prefix = || {
             cache.ok_or_else(|| candle_core::Error::Msg("Missing compressed index prefix".into()))
         };
+        if let Some(plan) = &s.replay {
+            let (k, v) = halves(prefix()?)?;
+            let col = offset
+                .checked_sub(k.dim(1)?)
+                .ok_or_else(|| candle_core::Error::Msg("Index keys cross a cache plane".into()))?;
+            let read = |idx: &Tensor| gather_rows(&v, idx)?.narrow(1, col, d);
+            let all = Tensor::cat(&[&read(&plan.tail)?, &raw], 0)?;
+            let pooled = self.pool(&all, 1, rope, s.history + 1 - g)?.squeeze(1)?;
+            let key = plan
+                .complete
+                .to_dtype(DType::U8)?
+                .broadcast_as(raw.shape())?
+                .where_cond(&pooled, &raw)?;
+            let groups = plan
+                .prior
+                .as_ref()
+                .map(|ids| read(ids)?.contiguous())
+                .transpose()?;
+            return Ok((key, groups));
+        }
         if total > self.budget && s.past >= g {
             complete.push(s.read(prefix()?, g - 1..s.past, g, offset, d)?);
         }
@@ -347,23 +433,7 @@ impl Indexer {
                     0,
                 )?
             };
-            let full = all.narrow(0, 0, count * g)?.to_dtype(DType::F32)?;
-            let values = self.value.forward(&full)?.reshape((count, g, d))?;
-            let gates = self
-                .gate
-                .forward(&full)?
-                .reshape((count, g, d))?
-                .broadcast_add(&self.ape)?;
-            let pooled = (candle_nn::ops::softmax(&gates, 1)? * values)?.sum(1)?;
-            let k = rope.apply(
-                &self
-                    .pooled
-                    .forward(&pooled)?
-                    .to_dtype(x.dtype())?
-                    .unsqueeze(1)?,
-                s.history - tail,
-                g,
-            )?;
+            let k = self.pool(&all, count, rope, s.history - tail)?;
             complete.push(k.squeeze(1)?);
             let prefix = all
                 .narrow(0, 0, count * g)?
@@ -379,40 +449,81 @@ impl Indexer {
             rows.narrow(0, tail, s.n)?
         };
         let groups = if total > self.budget {
-            Some(Tensor::cat(&complete, 0)?.to_dtype(DType::F32)?)
+            let keys = Tensor::cat(&complete, 0)?;
+            Some(if s.n == 1 {
+                keys
+            } else {
+                keys.to_dtype(DType::F32)?
+            })
         } else {
             None
         };
         Ok((new_keys, groups))
     }
-    fn select(&self, q: &Tensor, weights: &Tensor, keys: &Tensor, start: usize) -> Result<Tensor> {
+    fn select(
+        &self,
+        q: &Tensor,
+        weights: &Tensor,
+        keys: &Tensor,
+        start: usize,
+        replay: Option<&DecodeInputs>,
+    ) -> Result<Tensor> {
         let n = q.dim(0)?;
         let g = self.group;
         let groups = (start + n - 1) / g;
-        let q = q.reshape((n * self.h, self.d))?.to_dtype(DType::F32)?;
-        let scores = q
-            .matmul(&keys.narrow(0, 0, groups)?.t()?)?
-            .relu()?
-            .reshape((n, self.h, groups))?;
-        let scores = weights.unsqueeze(1)?.matmul(&scores)?.squeeze(1)?;
-        let dev = q.device();
-        let own = Tensor::from_vec(
-            (start..start + n).map(|p| (p / g) as u32).collect(),
-            (n, 1),
-            dev,
-        )?;
-        let valid = Tensor::arange(0u32, groups as u32, dev)?
+        let keys = keys.narrow(0, 0, groups)?;
+        let scale = ((self.h * self.d) as f64).sqrt();
+        // Reduce each group's dot products independently, so padding the
+        // table for replay cannot change the reduction order of visible keys.
+        let scores = if n == 1
+            && q.device().is_cuda()
+            && q.dtype() == DType::BF16
+            && keys.dtype() == DType::BF16
+            && weights.dtype() == DType::BF16
+        {
+            attention_rs::deepseek_v4::indexer_scores_decode(
+                &q.contiguous()?,
+                &keys.contiguous()?,
+                &weights.contiguous()?,
+                self.h,
+                self.d,
+                groups,
+                scale.recip() as f32,
+            )?
             .unsqueeze(0)?
-            .broadcast_lt(&own)?;
-        let masked = valid.where_cond(
-            &scores,
-            &Tensor::full(f32::NEG_INFINITY, scores.shape(), dev)?,
-        )?;
+        } else {
+            let q = q.reshape((n * self.h, self.d))?.to_dtype(DType::F32)?;
+            let scores = q
+                .matmul(&keys.to_dtype(DType::F32)?.t()?)?
+                .relu()?
+                .reshape((n, self.h, groups))?;
+            let weights = (weights.to_dtype(DType::F32)? / scale)?;
+            weights.unsqueeze(1)?.matmul(&scores)?.squeeze(1)?
+        };
+        let dev = q.device();
+        let (own, masked, offsets) = if let Some(plan) = replay {
+            attention_rs::qwen4::qsa_mask_scores(&scores, &plan.own)?;
+            (plan.own.reshape((1, 1))?, scores, plan.offsets.clone())
+        } else {
+            let own = Tensor::from_vec(
+                (start..start + n).map(|p| (p / g) as u32).collect(),
+                (n, 1),
+                dev,
+            )?;
+            let valid = Tensor::arange(0u32, groups as u32, dev)?
+                .unsqueeze(0)?
+                .broadcast_lt(&own)?;
+            let masked = valid.where_cond(
+                &scores,
+                &Tensor::full(f32::NEG_INFINITY, scores.shape(), dev)?,
+            )?;
+            (own, masked, Tensor::arange(0f32, g as f32, dev)?)
+        };
         let prior = select_prior(&masked, self.budget / g - 1)?;
         let group_ids = Tensor::cat(&[prior, own], 1)?;
         let starts = (group_ids.to_dtype(DType::F32)? * g as f64)?.unsqueeze(2)?;
         starts
-            .broadcast_add(&Tensor::arange(0f32, g as f32, dev)?)?
+            .broadcast_add(&offsets)?
             .flatten_from(1)?
             .to_dtype(DType::U32)
     }
@@ -547,8 +658,7 @@ impl Attention {
                     s.history,
                     1,
                 )?;
-                let weights = (idx.heads.forward(x)?.to_dtype(DType::F32)?
-                    / ((idx.h * idx.d) as f64).sqrt())?;
+                let weights = idx.heads.forward(x)?;
                 Some((idx, iq, weights, groups))
             } else {
                 None
@@ -565,9 +675,11 @@ impl Attention {
         } else {
             0
         };
-        let keys = match (cache, &s.slot_ids, &self.index) {
-            (Some(c), Some(slots), Some(_)) => Latents::Paged(c, slots),
-            (Some(c), _, _) if s.past > base => Latents::Contiguous(Tensor::cat(
+        let keys = match (cache, &s.replay, &self.index, &s.slot_ids) {
+            (Some(c), Some(plan), None, _) => Latents::Padded(c, &plan.window),
+            (Some(c), Some(_), Some(_), Some(slots)) => Latents::Padded(c, slots),
+            (Some(c), None, Some(_), Some(slots)) => Latents::Paged(c, slots),
+            (Some(c), _, _, _) if s.past > base => Latents::Contiguous(Tensor::cat(
                 &[s.read(c, base..s.past, 1, 0, width)?, current],
                 0,
             )?),
@@ -599,6 +711,7 @@ impl Attention {
                         &w.narrow(0, off, len)?,
                         groups,
                         pos,
+                        s.replay.as_ref(),
                     )?)
                 } else {
                     len = len.min(idx.budget - pos);
@@ -662,7 +775,7 @@ fn attend(
         };
         let out = match keys {
             Latents::Contiguous(k) => run(k, None)?,
-            Latents::Paged(cache, slots) => {
+            Latents::Paged(cache, slots) | Latents::Padded(cache, slots) => {
                 let (k, v) = halves(cache)?;
                 run(&k, Some((&v, slots)))?
             }
@@ -670,6 +783,9 @@ fn attend(
         if let Some(out) = out {
             return Ok(out);
         }
+    }
+    if matches!(keys, Latents::Padded(..)) {
+        candle_core::bail!("Padded attention needs the fused latent kernel")
     }
     // The portable path materializes gathered rows and probabilities. Bound
     // its temporary storage independently of the fused kernel's query tile.
@@ -814,6 +930,18 @@ mod tests {
                 cache.narrow(3, 352, 352)?.contiguous()?,
             );
             let paged = Latents::Paged(&pages, &slots);
+            // Padded replay tables must mask both the physical tail and
+            // future members of a partially filled compression group.
+            let padded_slots = Tensor::cat(&[&slots, &Tensor::full(u32::MAX, 160, dev)?], 0)?;
+            let padded = Latents::Padded(&pages, &padded_slots);
+            let query = random(vec![h, 1, d])?;
+            let selected = Tensor::new(&[[0u32, 31, 173, 350, 351, 352, 353]], dev)?;
+            for ids in [None, Some(&selected)] {
+                let expected = attend(&query, &flat, &sink, r, 256., 351, None, ids)?;
+                let actual = attend(&query, &padded, &sink, r, 256., 511, None, ids)?;
+                let diff = (expected.to_dtype(DType::F32)? - actual.to_dtype(DType::F32)?)?;
+                assert!(diff.abs()?.max_all()?.to_scalar::<f32>()? < 0.016);
+            }
             for &(n, start) in &[(1, 351), (257, 95), (25, 0)] {
                 let q = random(vec![h, n, d])?;
                 // Include future IDs and one entirely masked tile.
