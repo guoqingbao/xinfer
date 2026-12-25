@@ -107,11 +107,11 @@ impl<'de> Deserialize<'de> for EosTokenId {
 
             deserializer.deserialize_any(EosTokenIdVisitor)
         } else {
-            // For Bincode: deserialize as "tagged"
-            let bincode_id = BincodeEosTokenId::deserialize(deserializer)?;
-            let id = match bincode_id {
-                BincodeEosTokenId::Single(v) => EosTokenId::Single(v),
-                BincodeEosTokenId::Multiple(v) => EosTokenId::Multiple(v),
+            // For non-human-readable formats (MsgPack): deserialize as "tagged"
+            let tagged_id = TaggedEosTokenId::deserialize(deserializer)?;
+            let id = match tagged_id {
+                TaggedEosTokenId::Single(v) => EosTokenId::Single(v),
+                TaggedEosTokenId::Multiple(v) => EosTokenId::Multiple(v),
             };
             Ok(id)
         }
@@ -130,12 +130,12 @@ impl Serialize for EosTokenId {
                 EosTokenId::Multiple(v) => v.serialize(serializer),
             }
         } else {
-            // For Bincode: serialize as "tagged"
-            let bincode_id = match self {
-                EosTokenId::Single(v) => BincodeEosTokenId::Single(*v),
-                EosTokenId::Multiple(v) => BincodeEosTokenId::Multiple(v.clone()),
+            // For non-human-readable formats (MsgPack): serialize as "tagged"
+            let tagged_id = match self {
+                EosTokenId::Single(v) => TaggedEosTokenId::Single(*v),
+                EosTokenId::Multiple(v) => TaggedEosTokenId::Multiple(v.clone()),
             };
-            bincode_id.serialize(serializer)
+            tagged_id.serialize(serializer)
         }
     }
 }
@@ -221,10 +221,11 @@ where
     }
 }
 
-// To make the "tagged" logic work for bincode, we need a separate
-// definition of the enum with derived traits. We keep it private inside this module.
+// For non-human-readable formats (MsgPack), the untagged visitor above is not
+// available, so we round-trip through a plain derived enum (externally tagged).
+// We keep it private inside this module.
 #[derive(Serialize, Deserialize)]
-enum BincodeEosTokenId {
+enum TaggedEosTokenId {
     Single(u32),
     Multiple(Vec<u32>),
 }

@@ -105,7 +105,7 @@ impl ProgressLike for RemoteProgressReporter {
     fn get_progress(&mut self) -> std::result::Result<Vec<(usize, usize)>, String> {
         let mut progress_values = Vec::with_capacity(self.streams.len());
         for mut stream in &mut self.streams {
-            match receive_local(&mut stream, false) {
+            match receive_local(&mut stream) {
                 Ok(MessageType::LoadingProgress((rank, progress))) => {
                     progress_values.push((rank, progress));
                 }
@@ -123,9 +123,7 @@ impl ProgressLike for RemoteProgressReporter {
     fn set_progress(&mut self, p: usize) {
         let _ = send_local(
             &mut self.streams,
-            &MessageType::LoadingProgress((self.rank, p)),
-            false,
-        );
+            &MessageType::LoadingProgress((self.rank, p)));
     }
 }
 

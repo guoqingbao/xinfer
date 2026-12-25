@@ -600,9 +600,8 @@ impl ModelRunner {
             send_local(
                 &mut vec![s.try_clone()?],
                 &cache_plan.map_or(MessageType::InitAck(true), MessageType::InitCachePlan),
-                false,
             )?;
-            let msg = receive_local(&mut s.try_clone()?, true)?;
+            let msg = receive_local(&mut s.try_clone()?)?;
             if let MessageType::UsableMemoryLeft(ecfg) = msg {
                 *econfig = ecfg.clone(); // Update Engine config
             }
