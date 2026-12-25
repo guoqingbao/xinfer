@@ -585,17 +585,15 @@ impl Attention {
         let q = Tensor::cat(&[qn, qr], 2)?;
         // Bound attention and FP32 index score workspaces independently of
         // context length. Each DSA query may gather a different set of rows.
-        const MAX_INDEX_SCORES: usize = 4 * 1024 * 1024;
+        const MAX_INDEX_SCORES: usize = 16 * 1024 * 1024;
         let mut parts = Vec::new();
         let mut off = 0;
         while off < s.n {
             let pos = s.past + off;
-            let mut len = (s.n - off).min(128);
+            let mut len = (s.n - off).min(1024);
             let selected = if let Some((idx, iq, w, groups)) = &selection {
                 if pos >= idx.budget {
-                    len = len
-                        .min(32)
-                        .min((MAX_INDEX_SCORES / (groups.dim(0)? * idx.h)).max(1));
+                    len = len.min((MAX_INDEX_SCORES / (groups.dim(0)? * idx.h)).max(1));
                     Some(idx.select(
                         &iq.narrow(0, off, len)?,
                         &w.narrow(0, off, len)?,
@@ -638,6 +636,64 @@ impl Attention {
 // Q is [heads, queries, latent + rotary]. Gather only selected key rows
 // for DSA, or use a shared contiguous interval for a causal window.
 fn attend(
+    q: &Tensor,
+    keys: &Latents,
+    sink: &Tensor,
+    r: usize,
+    scale_dim: f64,
+    start: usize,
+    window: Option<usize>,
+    selected: Option<&Tensor>,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if q.device().is_cuda() {
+        let run = |k: &Tensor, planes: Option<(&Tensor, &Tensor)>| {
+            attention_rs::mla::latent_attention(
+                q,
+                k,
+                planes,
+                sink,
+                r,
+                scale_dim.sqrt().recip() as f32,
+                start,
+                window,
+                selected,
+            )
+        };
+        let out = match keys {
+            Latents::Contiguous(k) => run(k, None)?,
+            Latents::Paged(cache, slots) => {
+                let (k, v) = halves(cache)?;
+                run(&k, Some((&v, slots)))?
+            }
+        };
+        if let Some(out) = out {
+            return Ok(out);
+        }
+    }
+    // The portable path materializes gathered rows and probabilities. Bound
+    // its temporary storage independently of the fused kernel's query tile.
+    let n = q.dim(1)?;
+    let chunk = if selected.is_some() { 32 } else { 128 };
+    let mut parts = Vec::new();
+    for off in (0..n).step_by(chunk) {
+        let len = chunk.min(n - off);
+        let ids = selected.map(|v| v.narrow(0, off, len)).transpose()?;
+        parts.push(attend_unfused(
+            &q.narrow(1, off, len)?.contiguous()?,
+            keys,
+            sink,
+            r,
+            scale_dim,
+            start + off,
+            window,
+            ids.as_ref(),
+        )?);
+    }
+    Tensor::cat(&parts, 1)
+}
+
+fn attend_unfused(
     q: &Tensor,
     keys: &Latents,
     sink: &Tensor,
@@ -728,6 +784,76 @@ fn select_prior(scores: &Tensor, k: usize) -> Result<Tensor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fused_latent_matches_unfused_across_tiles_and_pages() -> Result<()> {
+        let dev = &Device::new_cuda(0)?;
+        if attention_rs::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+            return Ok(());
+        }
+        let (h, d, r) = (16, 576, 512);
+        let sink = Tensor::arange(0f32, h as f32, dev)?.affine(0.5, -3.)?;
+        for dtype in [DType::BF16, DType::F16] {
+            let random = |shape: Vec<usize>| Tensor::randn(0f32, 0.6, shape, dev)?.to_dtype(dtype);
+            let rows = random(vec![352, d])?;
+            let flat = Latents::Contiguous(rows.clone());
+            // Reverse the physical page order, and put unused index keys
+            // after the rotary suffix. The latent crosses the plane boundary.
+            let slots = Tensor::from_vec(
+                (0..352u32).map(|i| (10 - i / 32) * 32 + i % 32).collect(),
+                352,
+                dev,
+            )?;
+            let cache = rows
+                .index_select(&slots, 0)?
+                .pad_with_zeros(1, 0, 128)?
+                .reshape((11, 32, 1, 704))?;
+            let pages = (
+                cache.narrow(3, 0, 352)?.contiguous()?,
+                cache.narrow(3, 352, 352)?.contiguous()?,
+            );
+            let paged = Latents::Paged(&pages, &slots);
+            for &(n, start) in &[(1, 351), (257, 95), (25, 0)] {
+                let q = random(vec![h, n, d])?;
+                // Include future IDs and one entirely masked tile.
+                let ids = Tensor::from_vec(
+                    (0..n)
+                        .flat_map(|i| {
+                            (0..97).map(move |j| {
+                                if j < 32 {
+                                    u32::MAX
+                                } else {
+                                    ((i + 13 * j) % 352) as u32
+                                }
+                            })
+                        })
+                        .collect(),
+                    (n, 97),
+                    dev,
+                )?;
+                for (keys, selected, window) in [
+                    (&paged, Some(&ids), None),
+                    (&flat, None, Some(51)),
+                    (&flat, None, None),
+                ] {
+                    let reference =
+                        attend_unfused(&q, &flat, &sink, r, 256., start, window, selected)?
+                            .to_dtype(DType::F32)?;
+                    let actual = attend(&q, keys, &sink, r, 256., start, window, selected)?
+                        .to_dtype(DType::F32)?;
+                    let diff = (&reference - &actual)?.abs()?;
+                    let max = diff.max_all()?.to_scalar::<f32>()?;
+                    let mean = diff.mean_all()?.to_scalar::<f32>()?;
+                    assert!(
+                        max < 0.016 && mean < 0.001,
+                        "{dtype:?} {n} {window:?} max={max} mean={mean}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn sliding_and_sparse_attention_include_zero_value_sink() -> Result<()> {
