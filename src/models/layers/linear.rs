@@ -1127,13 +1127,7 @@ impl LnFp8 {
         // weight_scale: [out_dim, in_dim // block_size[1]]  (assuming block_size_y = 1)
         // Or weight_scale: [out_dim // block_size_y, in_dim // block_size_x]
 
-        let block_size = quant_cfg
-            .weight_block_size
-            .clone()
-            .unwrap_or(vec![128, 128]);
-        if block_size.len() != 2 {
-            candle_core::bail!("LnFp8: weight_block_size must have 2 elements");
-        }
+        let block_size = quant_cfg.fp8_block_size(in_dim)?;
 
         // FP8 weights are stored as E4M3 bytes. Keep the native dtype so the
         // backend can load them without a redundant U8 conversion.
@@ -1354,13 +1348,7 @@ fn load_ln_fp8_with_hints(
         )
     }
 
-    let mut block_size = quant_cfg
-        .weight_block_size
-        .clone()
-        .unwrap_or(vec![128, 128]);
-    if block_size.len() != 2 {
-        candle_core::bail!("LnFp8: weight_block_size must have 2 elements");
-    }
+    let mut block_size = quant_cfg.fp8_block_size(in_dim)?;
 
     let by = block_size[0];
     let bx = block_size[1];

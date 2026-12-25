@@ -1090,7 +1090,7 @@ fn merge_multimodal_top_level_config(
         if !qcfg.is_null() {
             let mut parsed = serde_json::from_value::<QuantConfig>(qcfg.clone())
                 .map_err(candle_core::Error::wrap)?;
-            parsed.normalize_compressed_tensors();
+            parsed.normalize_compressed_tensors()?;
             config.quantization_config = Some(parsed);
         }
     }
@@ -1823,7 +1823,7 @@ pub fn init_config_tokenizer(
         }
 
         if let Some(qcfg) = &mut config.quantization_config {
-            qcfg.normalize_compressed_tensors();
+            qcfg.normalize_compressed_tensors()?;
             if let Some(mode) = &qcfg.mode {
                 if mode.eq_ignore_ascii_case("mxfp4") && qcfg.quant_method.is_empty() {
                     panic!(

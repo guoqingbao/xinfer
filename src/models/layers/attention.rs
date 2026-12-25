@@ -274,26 +274,15 @@ impl Attention {
             vb.pp("v_proj")
         };
 
-        let is_fp8_quant = quant_cfg
-            .as_ref()
-            .map(|cfg| cfg.quant_method == "fp8")
-            .unwrap_or(false);
         if let Some(cfg) = quant_cfg {
-            if cfg.quant_method != "fp8" {
+            if cfg.quant_method != "fp8"
+                || [&q_vb, &k_vb, &v_vb]
+                    .iter()
+                    .any(|v| cfg.should_skip_module(v.module_path()) || v.has_key("input_scale"))
+            {
                 return Ok(None);
             }
-        }
-
-        if is_fp8_quant {
-            let Some(block_size) = quant_cfg
-                .as_ref()
-                .and_then(|cfg| cfg.weight_block_size.clone())
-            else {
-                candle_core::bail!("LnFp8: weight_block_size must be configured for packed qkv");
-            };
-            if block_size.len() != 2 {
-                candle_core::bail!("LnFp8: weight_block_size must have 2 elements");
-            }
+            let block_size = cfg.fp8_block_size(hidden_size)?;
 
             let Some((q_weight, q_scale)) = Self::try_load_sharded_fp8_weight_scale(
                 &q_vb,
