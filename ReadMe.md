@@ -165,6 +165,7 @@ Throughput covers decode across the entire batch. [M4 benchmark setup](docs/perf
 * ✅ Qwen3.5/3.6/3.8 Dense/MoE (27B, 35B, 122B, 397B, Multimodal model)
 * ✅ Qwen3.8-Next
 * ✅ Qwen4 (Dense/MoE, 27B, 35B, QSA attention, and PLE)
+* ✅ Tencent Hy4.1 Flash (text and images, BF16 Safetensors, memory-mapped Engram tables)
 * ✅ Muse-Glimmer-1.5-30B (text and images, Safetensors and GGUF)
 * ✅ Mistral v1, v2
 * ✅ Mistral-3-VL Reasoning (3B, 8B, 14B, Multimodal model)

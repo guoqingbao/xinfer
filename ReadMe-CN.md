@@ -164,6 +164,7 @@ XINFER_MOE_OFFLOAD=0.2 xinfer \
 * ✅ Qwen3.5/3.6/3.8 Dense/MoE 系列（27B、35B、122B、397B、多模态）
 * ✅ Qwen3.8-Next 系列
 * ✅ Qwen4（Dense/MoE系列、27B、35B, QSA 注意力和 PLE）
+* ✅ 腾讯混元 Hy4.1 Flash（文本和图像，支持 BF16 Safetensors，使用内存映射读取 Engram 嵌入表）
 * ✅ Muse-Glimmer-1.5-30B（文本和图像，支持 Safetensors 和 GGUF）
 * ✅ Mistral v1、v2
 * ✅ Mistral-3-VL Reasoning（3B、8B、14B、多模态）
