@@ -671,8 +671,7 @@ impl MLP {
         // path previously narrowed the output into two contiguous tensors and
         // ran `silu(gate) * up` (two more launches); the fused kernel reads the
         // packed output in place.  BF16/F16/F32 are supported by the CUDA and
-        // Metal kernels; clamped (DeepSeek-V4) and non-SiLU activations keep
-        // the reference path.
+        // Metal kernels. Clipped activations use separate projections below.
         if self.swiglu_limit <= 0.0
             && matches!(self.activation, Activation::Silu)
             && matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32)
@@ -740,6 +739,18 @@ impl MLP {
             // limit]), and only casts back immediately before w2.  Doing the
             // clamp and SiLU in BF16 changes routed/shared expert outputs
             // enough to perturb later HC and router values.
+            #[cfg(feature = "cuda")]
+            if xs.device().is_cuda()
+                && xs.dtype() == DType::BF16
+                && gate.dtype() == DType::BF16
+                && up.dtype() == DType::BF16
+                && gate.is_contiguous()
+                && up.is_contiguous()
+            {
+                let activated =
+                    attention_rs::deepseek_v4::clipped_swiglu(&gate, &up, self.swiglu_limit)?;
+                return self.down_proj.forward(&activated);
+            }
             let gate = gate.to_dtype(DType::F32)?.minimum(self.swiglu_limit)?;
             let up = up
                 .to_dtype(DType::F32)?

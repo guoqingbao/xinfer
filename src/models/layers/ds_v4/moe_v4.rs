@@ -47,6 +47,14 @@ fn score_route(
     route_scale: f32,
     is_prefill: bool,
 ) -> Result<(Tensor, Tensor)> {
+    #[cfg(feature = "cuda")]
+    if !is_prefill && router_logits.device().is_cuda() {
+        if let Some(routes) =
+            attention_rs::deepseek_v4::score_route(router_logits, bias, topk, route_scale)?
+        {
+            return Ok(routes);
+        }
+    }
     let scores = stable_softplus(&router_logits.to_dtype(DType::F32)?)?.sqrt()?;
     let scores_for_choice = if let Some(bias) = bias {
         scores.broadcast_add(&bias.to_dtype(DType::F32)?)?
@@ -588,7 +596,7 @@ impl FusedMoeMxfp4 {
             }
         };
 
-        let mut ys = moe::moe_gemm_mxfp4(
+        let rows = moe::moe_gemm_mxfp4(
             &down_inputs,
             &self.down_blocks,
             &self.down_scales,
@@ -597,9 +605,8 @@ impl FusedMoeMxfp4 {
             is_prefill,
             None,
         )?
-        .reshape((num_tokens, topk, hidden_dim))?
-        .to_dtype(DType::F32)?
-        .sum(1)?;
+        .reshape((num_tokens, topk, hidden_dim))?;
+        let mut ys = moe::sum_experts_f32(&rows)?;
 
         if self.world_size > 1 {
             ys = self.all_reduce.apply(&ys)?;
