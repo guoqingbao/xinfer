@@ -133,3 +133,6 @@ assets = [
     ["target/release/xinfer", "usr/local/bin/", "755"],
     ["target/release/lib/*", "usr/local/lib/xinfer/", "644"],
 ]
+
+[patch."https://github.com/guoqingbao/attention.rs.git"]
+attention-rs = { path = "../attention.rs" }
