@@ -582,6 +582,8 @@ impl QLinear {
 pub enum LinearX {
     Linear(Linear),
     QLinear(QLinear),
+    #[cfg(feature = "cuda")]
+    Iq3Tiles(attention_rs::gguf_linear::Iq3Tiles),
     LnFp8(LnFp8),
     LnMxfp4(LnMxfp4),
     LnNvfp4(LnNvfp4),
@@ -592,6 +594,8 @@ impl Module for LinearX {
         match self {
             Self::Linear(ln) => ln.forward(x),
             Self::QLinear(ln) => ln.forward(x),
+            #[cfg(feature = "cuda")]
+            Self::Iq3Tiles(tiles) => tiles.forward(x, linear_is_prefill(), gguf_fp8_prefill()),
             Self::LnMxfp4(ln) => ln.forward(x),
             Self::LnNvfp4(ln) => ln.forward(x),
             Self::LnFp8(ln) => ln.forward(x),
@@ -600,6 +604,27 @@ impl Module for LinearX {
 }
 
 impl LinearX {
+    /// Convert finalized dense matrices only. The source stays in GGUF
+    /// format until sharding and concatenation have finished.
+    pub(super) fn repack_gguf(self) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if let Self::QLinear(linear) = &self {
+            if let Some(w) = linear.qtensor() {
+                if linear.bias.is_none()
+                    && w.dtype() == GgmlDType::IQ3_S
+                    && w.device().is_cuda()
+                    && matches!(
+                        std::env::var("XINFER_GGUF_REPACK_IQ3_S").as_deref(),
+                        Ok("1" | "true")
+                    )
+                {
+                    return Ok(Self::Iq3Tiles(attention_rs::gguf_linear::Iq3Tiles::new(w)?));
+                }
+            }
+        }
+        Ok(self)
+    }
+
     pub fn as_qtensor(&self) -> Option<&Arc<QTensor>> {
         match self {
             Self::QLinear(linear) => linear.qtensor(),
@@ -650,6 +675,8 @@ impl LinearX {
                 panic!("No supported!")
             }
             Self::QLinear(ln) => ln.indexed_moe_forward(x, ids),
+            #[cfg(feature = "cuda")]
+            Self::Iq3Tiles(_) => candle_core::bail!("IQ3_S tiles require a dense projection"),
             Self::LnFp8(_) => panic!("LnFp8 does not support indexed_moe_forward yet"),
             Self::LnMxfp4(_) => panic!("LnMxfp4 does not support indexed_moe_forward yet"),
             Self::LnNvfp4(_) => panic!("LnNvfp4 does not support indexed_moe_forward yet"),
@@ -678,6 +705,10 @@ impl LinearX {
                 panic!("Unquantized tensor unable to be dequantized!")
             }
             Self::QLinear(ln) => ln.dequantize(),
+            #[cfg(feature = "cuda")]
+            Self::Iq3Tiles(_) => {
+                candle_core::bail!("cannot dequantize a finalized IQ3_S projection")
+            }
             Self::LnFp8(_) => panic!("LnFp8 unable to be dequantized"),
             Self::LnMxfp4(_) => panic!("LnMxfp4 unable to be dequantized"),
             Self::LnNvfp4(_) => panic!("LnNvfp4 unable to be dequantized"),

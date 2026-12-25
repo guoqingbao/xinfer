@@ -228,7 +228,9 @@ impl MergedParallelColumnLinear {
         bias: Option<Tensor>,
         output_splits: Vec<usize>,
     ) -> Result<Self> {
-        let tp_linear = TensorParallelColumnLinear { linear: qlinear };
+        let tp_linear = TensorParallelColumnLinear {
+            linear: qlinear.repack_gguf()?,
+        };
         Ok(Self {
             linears: vec![tp_linear],
             biases: vec![bias],
@@ -1436,7 +1438,7 @@ impl TensorParallelRowLinear {
             quant,
             dtype,
         )?;
-        Ok(Self::new(linear, comm, dtype))
+        Ok(Self::new(linear.repack_gguf()?, comm, dtype))
     }
 }
 
