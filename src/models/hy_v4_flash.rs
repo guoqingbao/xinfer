@@ -168,20 +168,37 @@ impl Hyper {
         })
     }
     fn collapse(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
-        let (_, m, _) = x.dims3()?;
-        let streams = x.to_dtype(DType::F32)?;
-        let flat = streams.flatten_from(1)?;
-        let inv = (flat.sqr()?.mean_keepdim(1)? + self.eps)?.sqrt()?.recip()?;
-        let logits = flat
-            .matmul(&self.mix.t()?)?
-            .broadcast_mul(&inv)?
-            .reshape((x.dim(0)?, (), m))?
+        let (n, m, dim) = x.dims3()?;
+        let bf16_cuda = x.device().is_cuda() && x.dtype() == DType::BF16 && x.is_contiguous();
+        let mixes = if bf16_cuda {
+            attention_rs::deepseek_v4::hc_mixes(
+                x,
+                &self.mix,
+                m,
+                dim,
+                self.mix.dim(0)?,
+                self.eps as f32,
+            )?
+        } else {
+            let flat = x.flatten_from(1)?.to_dtype(DType::F32)?;
+            let inv = (flat.sqr()?.mean_keepdim(1)? + self.eps)?.sqrt()?.recip()?;
+            flat.matmul(&self.mix.t()?)?.broadcast_mul(&inv)?
+        };
+        let logits = mixes
+            .reshape((n, (), m))?
             .broadcast_mul(&self.scale.unsqueeze(1)?)?
             .flatten_from(1)?
             .broadcast_add(&self.base)?;
         let g = sigmoid(&logits)?;
         let pre = (g.narrow(1, 0, m)? + self.floor)?.unsqueeze(2)?;
-        let y = streams.broadcast_mul(&pre)?.sum(1)?.to_dtype(x.dtype())?;
+        let y = if bf16_cuda {
+            attention_rs::deepseek_v4::hc_pre_output(x, &pre.contiguous()?, m, dim)?
+        } else {
+            x.to_dtype(DType::F32)?
+                .broadcast_mul(&pre)?
+                .sum(1)?
+                .to_dtype(x.dtype())?
+        };
         Ok((y, g))
     }
     fn merge(&self, x: &Tensor, g: &Tensor, y: &Tensor) -> Result<Tensor> {
@@ -380,12 +397,24 @@ impl HyV4FlashForConditionalGeneration {
             layers.push(Layer::load(layer, i, cfg, &t, comm.clone(), dtype, mem)?);
             reporter.write().set_progress(i + 1);
         }
+        // The checkpoint normally stores the head in BF16. Keep that storage
+        // only when the projection can still return full-precision logits.
+        let output_dtype = if cfg!(feature = "cuda")
+            && embedding.device().is_cuda()
+            && dtype == DType::BF16
+            && cfg.hidden_size % 8 == 0
+            && tables.get("lm_head.weight")?.dtype() == DType::BF16.into()
+        {
+            DType::BF16
+        } else {
+            DType::F32
+        };
         Ok(Self {
             embedding,
             layers,
             head: Hyper::load(v.pp("hc_head"), cfg, &t, true)?,
             norm: norm(&v, "norm", cfg.hidden_size, cfg.rms_norm_eps, dtype)?,
-            output: linear(vb, "lm_head", cfg.hidden_size, vocab, DType::F32, false)?,
+            output: linear(vb, "lm_head", cfg.hidden_size, vocab, output_dtype, false)?,
             vision: vision::Vision::load(vb, &root, dtype)?,
             media,
             t,
@@ -462,6 +491,10 @@ impl HyV4FlashForConditionalGeneration {
         if embed {
             Ok(y)
         } else {
+            #[cfg(feature = "cuda")]
+            if self.output.weight().dtype() == DType::BF16 {
+                return attention_rs::ops::bf16_matvec_f32(&y.contiguous()?, self.output.weight());
+            }
             self.output.forward(&y.to_dtype(DType::F32)?)
         }
     }

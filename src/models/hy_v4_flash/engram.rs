@@ -1,6 +1,7 @@
 use super::*;
 use candle_core::safetensors::MmapedSafetensors;
 use half::bf16;
+use rayon::prelude::*;
 
 // Checkpoint hashes use NumPy SeedSequence (four 32-bit pool words) and
 // PCG64, followed by bounded int64 draws. The seed is a layer number offset.
@@ -173,29 +174,39 @@ impl Engram {
     fn embeddings(&self, s: &Step, x: &Tensor) -> Result<Tensor> {
         let table = self.file.get(&self.name)?;
         let (heads, d) = self.norm.dims2()?;
-        let mut data = Vec::with_capacity(s.n * heads * d);
+        let mut data = vec![0f32; s.n * heads * d];
         let pad = self.lookup[self.pad as usize];
         let compressed =
             |i: usize| self.lookup.get(s.ids[i] as usize).copied().unwrap_or(pad) as u64;
-        for i in s.ids.len() - s.n..s.ids.len() {
+        // Each token reads its own n-gram history. Decode stays on the
+        // calling thread, while prefill can convert independent rows in parallel.
+        let lookup = |(token, dst): (usize, &mut [f32])| {
+            let i = s.ids.len() - s.n + token;
             let mut mixed = compressed(i) * self.mult[0];
             let mut offset = 0;
             for (j, sizes) in self.sizes.iter().enumerate() {
                 let prev = i.checked_sub(j + 1).map_or(pad as u64, compressed);
                 mixed ^= prev * self.mult[j + 1];
-                for &size in sizes {
+                for (col, &size) in sizes.iter().enumerate() {
                     let row = offset + (mixed % size as u64) as usize;
                     let bytes = &table.data()[row * d * 2..(row + 1) * d * 2];
-                    let start = data.len();
-                    data.extend(
-                        bytes
-                            .chunks_exact(2)
-                            .map(|b| bf16::from_le_bytes([b[0], b[1]]).to_f32()),
-                    );
-                    round_trip(&mut data[start..]);
+                    let start = (j * sizes.len() + col) * d;
+                    let vector = &mut dst[start..start + d];
+                    for (out, b) in vector.iter_mut().zip(bytes.chunks_exact(2)) {
+                        *out = bf16::from_le_bytes([b[0], b[1]]).to_f32();
+                    }
+                    round_trip(vector);
                     offset += size;
                 }
             }
+        };
+        if s.n == 1 {
+            lookup((0, &mut data));
+        } else {
+            data.par_chunks_mut(heads * d)
+                .with_min_len(32)
+                .enumerate()
+                .for_each(lookup);
         }
         let z = Tensor::from_vec(data, (s.n, heads, d), x.device())?;
         let rms = (z.sqr()?.mean_keepdim(2)? + f32::EPSILON as f64)?.sqrt()?;
