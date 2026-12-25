@@ -5,7 +5,8 @@
 ### Single-request prefill and decode
 
 Each full model ran separately on one 80 GB Hopper PCIe GPU with CUDA 13.0.
-The release build used xInfer `580e7f5` and attention.rs `e29cf75`.
+The Muse Glimmer runs used xInfer `d19f09e` and attention.rs `dfa4046`.
+Other runs used xInfer `580e7f5` and attention.rs `e29cf75`.
 Each request generated **512 tokens** with greedy decoding and prefix caching
 disabled. Input counts vary because each model applies its own chat template
 and tokenizer.
@@ -18,6 +19,8 @@ and tokenizer.
 | Qwen3.8-27B | GGUF Q4_K_M | 1,024 | 2,994.15 | 68.88 |
 | Qwen3.6-35B-A3B | FP8 | 1,024 | 11,906.98 | 151.84 |
 | Qwen3.5-35B-A3B | GGUF Q3_K_M | 1,024 | 3,953.67 | 135.31 |
+| Muse-Glimmer-1.5-30B | GGUF UD-IQ3_XXS | 1,024 | 7,211.27 | 73.38 |
+| Muse-Glimmer-1.5-30B | GGUF UD-IQ3_XXS | 2,560 | 8,231.51 | 73.31 |
 | GLM-4.7-Flash | NVFP4 | 1,019 | 1,662.32 | 103.00 |
 | Gemma-4-26B-A4B-it | NVFP4 | 1,029 | 1,628.16 | 88.50 |
 | Gemma-4-31B-it | ISQ Q4K | 1,029 | 2,715.04 | 41.60 |
@@ -26,7 +29,7 @@ and tokenizer.
 Prefill and decode rates are separate medians over three requests after
 one warmup. The NVFP4 models used software FP4 on Hopper.
 The [per-request CSV](../bench/xinfer-512-server-runs.csv)
-contains the prompt lengths and both rates for all 33 runs, including the
+contains the prompt lengths and both rates for all 39 runs, including the
 [12-layer DeepSeek diagnostic](#deepseek-v4-flash-memory-and-measurement).
 
 Both Qwen4 formats also returned the expected numbers for 24 multiplication
@@ -38,6 +41,11 @@ Markdown emphasis and thousands separators.
 
 Set `MODEL` to the checkpoint directory or the first GGUF shard. For the
 two ISQ rows, use the BF16 checkpoint and add `--isq q4k` to the server command.
+For Muse Glimmer, use an FP16 KV cache, one sequence and the two GGUF options
+below. The prompts requested a long astronomy guide from repeated field notes.
+
+- `XINFER_GGUF_REPACK_IQ3_S=1` trades 1.69 GiB of additional device memory on this checkpoint for faster decode. It preserves the IQ3_S weights exactly.
+- `XINFER_GGUF_FP8_PREFILL=1` allows E4M3 rounding of supported weights and activations during prefill. This can change the generated text. Unsupported hardware and shapes retain the standard path.
 
 ```bash
 cargo build --release --locked --features cuda,nccl,flashinfer,cutlass

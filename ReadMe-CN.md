@@ -123,7 +123,7 @@ XINFER_MOE_OFFLOAD=0.2 xinfer \
 | **Qwen3.5/3.6/3.8 27B** | FP8 | **27B (Dense)** | **52.37** tokens/s (**Qwen3.8, Hopper**) |
 | **Qwen3.6-35B-A3B** (**多模态**) | FP8 | **35B (MoE)** | **151.84** tokens/s (**Hopper**) |
 | **Qwen4-35B-A3B-FP8** | FP8 MoE + FP8 PLE（主机 RAM） | **35B（激活 3B）** | **119.74** tokens/s (**Hopper**) |
-| **Muse-Glimmer-1.5-30B** | GGUF UD-IQ3_XXS | **30B（稠密）** | **61.80** tokens/s (**Hopper**) |
+| **Muse-Glimmer-1.5-30B** | GGUF UD-IQ3_XXS | **30B（稠密）** | **73.38** tokens/s (**Hopper**, IQ3_S 重排，FP8 预填充) |
 | **GLM4.7 Flash** | NVFP4 | **30B (MoE)** | **103.00** tokens/s (**Hopper, Software FP4**) |
 | **Gemma4-31B** | ISQ (BF16→Q4K) | **31B (Dense)** | **41.60** tokens/s (**Hopper**) |
 | **Gemma4-26B-A4B** | NVFP4 | **26B (MoE)** | **137.23** tokens/s (**RTX 5090**), **88.50** tokens/s (**Hopper, Software FP4**) |
