@@ -492,9 +492,14 @@ impl MlaV4Attention {
     }
 
     /// Per-head RMSNorm on Q output via CUDA kernel.
-    fn per_head_rms_norm(&self, q: &Tensor, eps: f32) -> Result<Tensor> {
-        // q: [seq_len, num_heads, head_dim]
-        attention_rs::deepseek_v4::head_rms_norm(q, self.num_heads, self.head_dim, eps)
+    fn normalized_query(&self, qr: &Tensor, seq_len: usize) -> Result<Tensor> {
+        let q = self
+            .wq_b
+            .forward(qr)?
+            .reshape((seq_len, self.num_heads, self.head_dim))?
+            .to_dtype(DType::BF16)?
+            .contiguous()?;
+        attention_rs::deepseek_v4::head_rms_norm(&q, self.num_heads, self.head_dim, 1e-6)
     }
 
     /// Compute the shared Q bottleneck (wq_a -> q_norm) for indexer and sparse attention.
@@ -535,21 +540,10 @@ impl MlaV4Attention {
     ) -> Result<Tensor> {
         let (seq_len, _) = xs.dims2()?;
 
-        // Q: wq_b -> reshape -> per-head RMSNorm -> partial RoPE
-        let q_raw = self.wq_b.forward(qr)?;
-        let q = q_raw.reshape((seq_len, self.num_heads, self.head_dim))?;
-        let q = self.per_head_rms_norm(&q, 1e-6_f32)?;
-        let q_nope = q.narrow(D::Minus1, 0, self.qk_nope_head_dim)?;
-        let q_pe = q.narrow(D::Minus1, self.qk_nope_head_dim, self.qk_rope_head_dim)?;
-        let q_pe = q_pe.contiguous()?;
-
-        let q_pe = q_pe.to_dtype(DType::BF16)?;
-        rope.apply_inplace(&q_pe, start_pos, false)?;
-
-        // Reconstruct full Q: [nope | pe]
-        let q_pe = q_pe.to_dtype(self.dtype)?;
-        let q_nope = q_nope.contiguous()?.to_dtype(self.dtype)?;
-        let q_full = Tensor::cat(&[&q_nope, &q_pe], D::Minus1)?;
+        // The RoPE kernel skips the non-rotary prefix of each full head.
+        // Both RMSNorm and sparse attention produce owned, contiguous buffers.
+        let q = self.normalized_query(qr, seq_len)?;
+        rope.apply_inplace(&q, start_pos, false)?;
 
         let attn_sink = self
             .attn_sink
@@ -557,7 +551,7 @@ impl MlaV4Attention {
             .ok_or_else(|| candle_core::Error::msg("V4 sparse attention requires attn_sink"))?;
 
         let out = attention_rs::deepseek_v4::sparse_attention(
-            &q_full.contiguous()?,
+            &q,
             &kv_combined.contiguous()?,
             attn_sink,
             &topk_idxs.contiguous()?,
@@ -569,19 +563,8 @@ impl MlaV4Attention {
             self.sm_scale,
         )?;
 
-        // Inverse RoPE on the rope dimensions of the output (conjugate / -sin).
-        let out_nope = out.narrow(D::Minus1, 0, self.qk_nope_head_dim)?;
-        let out_pe = out.narrow(D::Minus1, self.qk_nope_head_dim, self.qk_rope_head_dim)?;
-        let out_pe = out_pe.contiguous()?;
-        let out_pe_inv = out_pe.to_dtype(DType::BF16)?;
-        rope.apply_inplace(&out_pe_inv, start_pos, true)?;
-
-        let out_full = Tensor::cat(
-            &[&out_nope.contiguous()?, &out_pe_inv.to_dtype(self.dtype)?],
-            D::Minus1,
-        )?;
-
-        let y = out_full
+        rope.apply_inplace(&out, start_pos, true)?;
+        let y = out
             .reshape((seq_len, self.num_heads * self.head_dim))?
             .to_dtype(xs.dtype())?;
         self.project_output(&y, seq_len, xs.dtype())
@@ -603,17 +586,8 @@ impl MlaV4Attention {
     ) -> Result<Tensor> {
         let (seq_len, _) = xs.dims2()?;
 
-        let q_raw = self.wq_b.forward(qr)?;
-        let q = q_raw.reshape((seq_len, self.num_heads, self.head_dim))?;
-        let q = self.per_head_rms_norm(&q, 1e-6_f32)?;
-        let q_nope = q.narrow(D::Minus1, 0, self.qk_nope_head_dim)?;
-        let q_pe = q.narrow(D::Minus1, self.qk_nope_head_dim, self.qk_rope_head_dim)?;
-        let q_pe = q_pe.contiguous()?.to_dtype(DType::BF16)?;
-        rope.apply_from_positions(&q_pe, positions, 0, false)?;
-
-        let q_pe = q_pe.to_dtype(self.dtype)?;
-        let q_nope = q_nope.contiguous()?.to_dtype(self.dtype)?;
-        let q_full = Tensor::cat(&[&q_nope, &q_pe], D::Minus1)?;
+        let q = self.normalized_query(qr, seq_len)?;
+        rope.apply_from_positions(&q, positions, 0, false)?;
 
         let attn_sink = self
             .attn_sink
@@ -621,7 +595,7 @@ impl MlaV4Attention {
             .ok_or_else(|| candle_core::Error::msg("V4 sparse attention requires attn_sink"))?;
 
         attention_rs::deepseek_v4::sparse_attention_into_with_sm120_layout(
-            &q_full.contiguous()?,
+            &q,
             &kv_combined.contiguous()?,
             attn_sink,
             &topk_idxs.contiguous()?,
@@ -635,18 +609,9 @@ impl MlaV4Attention {
             layout,
         )?;
 
-        let out = attn_out;
-        let out_nope = out.narrow(D::Minus1, 0, self.qk_nope_head_dim)?;
-        let out_pe = out.narrow(D::Minus1, self.qk_nope_head_dim, self.qk_rope_head_dim)?;
-        let out_pe = out_pe.contiguous()?.to_dtype(DType::BF16)?;
-        rope.apply_from_positions(&out_pe, positions, 0, true)?;
-
-        let out_full = Tensor::cat(
-            &[&out_nope.contiguous()?, &out_pe.to_dtype(self.dtype)?],
-            D::Minus1,
-        )?;
-
-        let y = out_full
+        // The caller reserves this buffer for the current attention call.
+        rope.apply_from_positions(attn_out, positions, 0, true)?;
+        let y = attn_out
             .reshape((seq_len, self.num_heads * self.head_dim))?
             .to_dtype(xs.dtype())?;
         self.project_output(&y, seq_len, xs.dtype())

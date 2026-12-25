@@ -111,7 +111,7 @@ Add `--kvcache-dtype` to compress KV cache and extend context length:
 
 | Model | Format | Size | Decoding Speed (without MTP) |
 |---|---|---|---|
-| Ministral-3-3B (**Multimodal**) | ISQ (BF16→Q4K) | 3B | **193.67** tokens/s |
+| Ministral-3-3B (**Multimodal**) | ISQ (BF16→Q4K) | 3B | **257.93** tokens/s (**Hopper**) |
 | Qwen3-VL-8B-Instruct (**Multimodal**) | Q8_0 | 8B | **112.51** tokens/s |
 | Llama-3.1-8B | ISQ (BF16→Q4K) | 8B | **133.10** tokens/s |
 | DeepSeek-R1-0528-Qwen3-8B | Q4_K_M | 8B | **161.60** tokens/s |
@@ -120,13 +120,13 @@ Add `--kvcache-dtype` to compress KV cache and extend context length:
 | **Qwen3-30B-A3B** | NVFP4 | **30B (MoE)** | **197.29** tokens/s (**RTX 5090**) |
 | **Qwen3-30B-A3B** | NVFP4 | **30B (MoE)** | **72.86** tokens/s (**V100, Software FP4**) |
 | **Qwen3-Next-80B** | AWQ | **80B (MoE)** | **90** tokens/s (**Hopper**) |
-| **Qwen3.5/3.6/3.8 27B** (**Multimodal**) | Q4_K_M/IQ4 | **27B (Dense)** | **61.9** tokens/s |
-| **Qwen3.5/3.6/3.8 27B** | FP8 | **27B (Dense)** | **52.2** tokens/s (**Hopper**) |
-| **Qwen3.6-35B-A3B** (**Multimodal**) | FP8 | **35B (MoE)** | **120** tokens/s (**Hopper**) |
-| **Qwen4-35B-A3B-FP8** | FP8 MoE + FP8 PLE (host RAM) | **35B (3B active)** | **91.6** tokens/s |
-| **GLM4.7 Flash** | NVFP4 | **30B (MoE)** | **79** tokens/s (**Hopper, Software FP4**) |
-| **Gemma4-31B** | ISQ (BF16→Q4K) | **31B (Dense)** | **55** tokens/s (**Hopper**) |
-| **Gemma4-26B-A4B** | NVFP4 | **26B (MoE)** | **137.23** tokens/s (**RTX 5090**) |
+| **Qwen3.5/3.6/3.8 27B** (**Multimodal**) | Q4_K_M/IQ4 | **27B (Dense)** | **68.88** tokens/s (**Qwen3.8 Q4_K_M, Hopper**) |
+| **Qwen3.5/3.6/3.8 27B** | FP8 | **27B (Dense)** | **52.37** tokens/s (**Qwen3.8, Hopper**) |
+| **Qwen3.6-35B-A3B** (**Multimodal**) | FP8 | **35B (MoE)** | **151.84** tokens/s (**Hopper**) |
+| **Qwen4-35B-A3B-FP8** | FP8 MoE + FP8 PLE (host RAM) | **35B (3B active)** | **119.74** tokens/s (**Hopper**) |
+| **GLM4.7 Flash** | NVFP4 | **30B (MoE)** | **103.00** tokens/s (**Hopper, Software FP4**) |
+| **Gemma4-31B** | ISQ (BF16→Q4K) | **31B (Dense)** | **41.60** tokens/s (**Hopper**) |
+| **Gemma4-26B-A4B** | NVFP4 | **26B (MoE)** | **137.23** tokens/s (**RTX 5090**), **88.50** tokens/s (**Hopper, Software FP4**) |
 | **MiniMax-M2.5** | NVFP4 | **229B (MoE)** | **64.50** tokens/s (**Hopper, Software FP4, TP=2**) |
 
 <details>

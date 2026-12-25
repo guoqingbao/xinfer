@@ -47,6 +47,14 @@ fn score_route(
     route_scale: f32,
     is_prefill: bool,
 ) -> Result<(Tensor, Tensor)> {
+    #[cfg(feature = "cuda")]
+    if !is_prefill && router_logits.device().is_cuda() {
+        if let Some(routes) =
+            attention_rs::deepseek_v4::score_route(router_logits, bias, topk, route_scale)?
+        {
+            return Ok(routes);
+        }
+    }
     let scores = stable_softplus(&router_logits.to_dtype(DType::F32)?)?.sqrt()?;
     let scores_for_choice = if let Some(bias) = bias {
         scores.broadcast_add(&bias.to_dtype(DType::F32)?)?
@@ -526,47 +534,69 @@ impl FusedMoeMxfp4 {
             None,
         )?;
 
-        let down_inputs = if matches!(self.act, Activation::Silu) && self.swiglu_limit > 0.0 {
-            let gate_up_f32 = gate_up.to_dtype(DType::F32)?;
-            let flat_gate_up = gate_up_f32.reshape((num_tokens * topk, self.w_size_n * 2))?;
-            let gate = flat_gate_up
-                .narrow(D::Minus1, 0, self.w_size_n)?
-                .minimum(self.swiglu_limit)?;
-            let up = flat_gate_up
-                .narrow(D::Minus1, self.w_size_n, self.w_size_n)?
-                .clamp(-self.swiglu_limit, self.swiglu_limit)?;
-            let flat_down = (candle_nn::ops::silu(&gate)? * up)?;
-            flat_down.reshape((num_tokens, topk, self.w_size_n))?
+        let clipped_silu = matches!(self.act, Activation::Silu) && self.swiglu_limit > 0.0;
+        #[cfg(feature = "cuda")]
+        let fused = if clipped_silu
+            && moe_dtype == DType::BF16
+            && gate_up.device().is_cuda()
+            && self.w_size_n % 128 == 0
+            && topk_weights.dtype() == DType::F32
+        {
+            Some(attention_rs::deepseek_v4::routed_swiglu(
+                &gate_up,
+                &topk_weights.contiguous()?,
+                self.swiglu_limit,
+            )?)
         } else {
-            gated_activation(&gate_up, self.w_size_n, &self.act)?
+            None
         };
-        // Match official Expert.forward exactly: route weights multiply the
-        // F32 SwiGLU activation before the BF16 boundary and W2's dynamic FP8
-        // quantizer. Moving this scalar multiplication after W2 is only valid
-        // for an unquantized linear; here it changes the per-route UE8M0 scale.
-        let down_inputs = down_inputs
-            .to_dtype(DType::F32)?
-            .broadcast_mul(&topk_weights.unsqueeze(D::Minus1)?)?
-            .to_dtype(moe_dtype)?
-            .contiguous()?;
-
-        // W2 uses the official FP8 activation quantizer over the local
-        // tensor-parallel slice (which is 128-aligned).
-        let down_inputs = if moe_dtype == DType::BF16 {
-            let flat_down = down_inputs.reshape((num_tokens * topk, self.w_size_n))?;
-            attention_rs::deepseek_v4::fp8_act_quant_nope_bf16(
-                &flat_down,
-                1,
-                self.w_size_n,
-                0,
-                128,
-            )?
-            .reshape((num_tokens, topk, self.w_size_n))?
+        #[cfg(not(feature = "cuda"))]
+        let fused: Option<Tensor> = None;
+        let down_inputs = if let Some(activations) = fused {
+            activations
         } else {
-            down_inputs
+            let down_inputs = if clipped_silu {
+                let gate_up_f32 = gate_up.to_dtype(DType::F32)?;
+                let flat_gate_up = gate_up_f32.reshape((num_tokens * topk, self.w_size_n * 2))?;
+                let gate = flat_gate_up
+                    .narrow(D::Minus1, 0, self.w_size_n)?
+                    .minimum(self.swiglu_limit)?;
+                let up = flat_gate_up
+                    .narrow(D::Minus1, self.w_size_n, self.w_size_n)?
+                    .clamp(-self.swiglu_limit, self.swiglu_limit)?;
+                let flat_down = (candle_nn::ops::silu(&gate)? * up)?;
+                flat_down.reshape((num_tokens, topk, self.w_size_n))?
+            } else {
+                gated_activation(&gate_up, self.w_size_n, &self.act)?
+            };
+            // Match official Expert.forward exactly: route weights multiply the
+            // F32 SwiGLU activation before the BF16 boundary and W2's dynamic FP8
+            // quantizer. Moving this scalar multiplication after W2 is only valid
+            // for an unquantized linear; here it changes the per-route UE8M0 scale.
+            let down_inputs = down_inputs
+                .to_dtype(DType::F32)?
+                .broadcast_mul(&topk_weights.unsqueeze(D::Minus1)?)?
+                .to_dtype(moe_dtype)?
+                .contiguous()?;
+
+            // W2 uses the official FP8 activation quantizer over the local
+            // tensor-parallel slice (which is 128-aligned).
+            if moe_dtype == DType::BF16 {
+                let flat_down = down_inputs.reshape((num_tokens * topk, self.w_size_n))?;
+                attention_rs::deepseek_v4::fp8_act_quant_nope_bf16(
+                    &flat_down,
+                    1,
+                    self.w_size_n,
+                    0,
+                    128,
+                )?
+                .reshape((num_tokens, topk, self.w_size_n))?
+            } else {
+                down_inputs
+            }
         };
 
-        let mut ys = moe::moe_gemm_mxfp4(
+        let rows = moe::moe_gemm_mxfp4(
             &down_inputs,
             &self.down_blocks,
             &self.down_scales,
@@ -575,9 +605,8 @@ impl FusedMoeMxfp4 {
             is_prefill,
             None,
         )?
-        .reshape((num_tokens, topk, hidden_dim))?
-        .to_dtype(DType::F32)?
-        .sum(1)?;
+        .reshape((num_tokens, topk, hidden_dim))?;
+        let mut ys = moe::sum_experts_f32(&rows)?;
 
         if self.world_size > 1 {
             ys = self.all_reduce.apply(&ys)?;

@@ -452,16 +452,12 @@ impl DeepSeekV4DecoderLayer {
             IndexerWeights::load(
                 &attn_vb,
                 "",
-                config.hidden_size,
+                config,
                 v4_cfg.index_head_dim,
                 v4_cfg.index_n_heads,
                 v4_cfg.index_topk,
                 mla_cfg.q_lora_rank,
-                mla_cfg.qk_rope_head_dim,
-                comm.world_size(),
                 comm.clone(),
-                layer_idx,
-                v4_cfg.compress_rope_theta,
             )?
         } else {
             None
@@ -800,7 +796,7 @@ impl DeepSeekV4DecoderLayer {
             .expect("sparse cache ensured")
             .write_window_token_from_pos(&kv, positions)?;
 
-        let out = {
+        {
             let bufs_guard = self.decode_buffers.lock();
             let bufs = bufs_guard.as_ref().expect("decode buffers ensured");
 
@@ -872,90 +868,8 @@ impl DeepSeekV4DecoderLayer {
                     }
                 }
             }
-
-            let win = self.sliding_window;
-            attention_rs::deepseek_v4::window_topk_indices_decode_from_pos_into(
-                positions,
-                win,
-                &bufs.window_topk,
-            )?;
-
-            let compress_topk = if self.indexer.is_some() {
-                self.indexer.as_ref().unwrap().index_topk
-            } else if self.compressor.is_some() {
-                self.sparse_kv
-                    .lock()
-                    .as_ref()
-                    .expect("sparse cache ensured")
-                    .compressed_slots
-            } else {
-                0
-            };
-
-            if self.compressor.is_some() {
-                if let Some(indexer) = &self.indexer {
-                    let state = self.indexer_state.lock();
-                    let state = state.as_ref().expect("indexer state ensured");
-                    let score_len = state.compressed_len.max(1).min(state.max_compressed_len);
-                    let scores = bufs.indexer_scores.as_ref().expect("indexer scores buffer");
-                    indexer.scores_decode_from_positions_into(
-                        attn_normed,
-                        qr,
-                        &state.kv_cache,
-                        score_len,
-                        &self.rope,
-                        positions,
-                        scores,
-                    )?;
-                    attention_rs::deepseek_v4::indexer_mask_scores_by_position(
-                        scores,
-                        positions,
-                        self.compression.ratio().max(1),
-                    )?;
-                    let topk_row = bufs.compress_topk.narrow(0, 0, 1)?.squeeze(0)?;
-                    indexer.topk_decode_into(scores, score_len, win, &topk_row)?;
-                } else {
-                    attention_rs::deepseek_v4::compress_topk_indices_decode_from_pos_into(
-                        positions,
-                        compress_topk,
-                        win,
-                        self.compression.ratio().max(1),
-                        &bufs.compress_topk,
-                    )?;
-                }
-            }
-
-            attention_rs::deepseek_v4::concat_topk_indices_into(
-                &bufs.window_topk,
-                &bufs.compress_topk,
-                1,
-                win,
-                compress_topk,
-                &bufs.concat_topk,
-            )?;
-            let total_topk = win + compress_topk;
-
-            let (attention_kv, kv_len) = {
-                let sparse_cache = self.sparse_kv.lock();
-                let sparse_cache = sparse_cache.as_ref().expect("sparse cache ensured");
-                (sparse_cache.kv.clone(), sparse_cache.total_slots().max(1))
-            };
-            self.self_attn.sparse_attn_from_positions(
-                attn_normed,
-                qr,
-                &self.rope,
-                positions,
-                &attention_kv,
-                &bufs.concat_topk,
-                &bufs.attn_out,
-                kv_len,
-                total_topk,
-                Some(attention_rs::deepseek_v4::FlashInferSm120Layout {
-                    window_len: win,
-                    compressed_offset: Some(win),
-                }),
-            )?
-        };
+        }
+        let out = self.decode_attend_only(attn_normed, qr, positions)?;
         // Write-through into engine pages (pages = source of truth).
         self.commit_pages(abs_pos, 1, block_table, None)?;
         Ok(out)
@@ -973,78 +887,73 @@ impl DeepSeekV4DecoderLayer {
         let bufs_guard = self.decode_buffers.lock();
         let bufs = bufs_guard.as_ref().expect("decode buffers ensured");
         let win = self.sliding_window;
+        let (attention_kv, kv_len, compressed_len) = {
+            let sparse_cache = self.sparse_kv.lock();
+            let sparse = sparse_cache.as_ref().expect("sparse cache ensured");
+            (
+                sparse.kv.clone(),
+                sparse.total_slots(),
+                sparse.compressed_len,
+            )
+        };
+        let index_state = self.indexer.as_ref().map(|_| self.indexer_state.lock());
+        let state = index_state.as_ref().and_then(|s| s.as_ref());
+        let live = match state {
+            Some(s) => compressed_len
+                .min(s.compressed_len)
+                .min(s.max_compressed_len),
+            None => compressed_len,
+        };
+        let indices = bufs.attention_indices(live)?;
+        let total_topk = indices.dim(1)?;
         attention_rs::deepseek_v4::window_topk_indices_decode_from_pos_into(
             positions,
             win,
-            &bufs.window_topk,
+            &indices.narrow(1, 0, win)?,
         )?;
-
-        let compress_topk = if self.indexer.is_some() {
-            self.indexer.as_ref().unwrap().index_topk
-        } else if self.compressor.is_some() {
-            self.sparse_kv
-                .lock()
-                .as_ref()
-                .expect("sparse cache ensured")
-                .compressed_slots
-        } else {
-            0
-        };
-
-        if self.compressor.is_some() {
+        let selected = total_topk - win;
+        if selected > 0 {
+            let compressed = indices.narrow(1, win, selected)?;
+            let ratio = self.compression.ratio().max(1);
             if let Some(indexer) = &self.indexer {
-                let state = self.indexer_state.lock();
-                let state = state.as_ref().expect("indexer state ensured");
-                let score_len = state.compressed_len.max(1).min(state.max_compressed_len);
-                let scores = bufs.indexer_scores.as_ref().expect("indexer scores buffer");
+                let state = state.expect("indexer state ensured");
+                // Limit the score projection, TP reduction and masking to live rows.
+                let scores = bufs
+                    .indexer_scores
+                    .as_ref()
+                    .expect("indexer scores buffer")
+                    .narrow(0, 0, live)?;
                 indexer.scores_decode_from_positions_into(
                     attn_normed,
                     qr,
                     &state.kv_cache,
-                    score_len,
+                    live,
                     &self.rope,
                     positions,
-                    scores,
+                    &scores,
                 )?;
                 attention_rs::deepseek_v4::indexer_mask_scores_by_position(
-                    scores,
-                    positions,
-                    self.compression.ratio().max(1),
+                    &scores, positions, ratio,
                 )?;
-                let topk_row = bufs.compress_topk.narrow(0, 0, 1)?.squeeze(0)?;
-                indexer.topk_decode_into(scores, score_len, win, &topk_row)?;
+                indexer.topk_decode_into(&scores, live, win, &compressed.squeeze(0)?)?;
             } else {
                 attention_rs::deepseek_v4::compress_topk_indices_decode_from_pos_into(
                     positions,
-                    compress_topk,
+                    selected,
                     win,
-                    self.compression.ratio().max(1),
-                    &bufs.compress_topk,
+                    ratio,
+                    &compressed,
                 )?;
             }
         }
-
-        attention_rs::deepseek_v4::concat_topk_indices_into(
-            &bufs.window_topk,
-            &bufs.compress_topk,
-            1,
-            win,
-            compress_topk,
-            &bufs.concat_topk,
-        )?;
-        let total_topk = win + compress_topk;
-        let (attention_kv, kv_len) = {
-            let sparse_cache = self.sparse_kv.lock();
-            let sparse_cache = sparse_cache.as_ref().expect("sparse cache ensured");
-            (sparse_cache.kv.clone(), sparse_cache.total_slots().max(1))
-        };
+        drop(index_state);
         self.self_attn.sparse_attn_from_positions(
             attn_normed,
             qr,
             &self.rope,
             positions,
             &attention_kv,
-            &bufs.concat_topk,
+            &indices,
             &bufs.attn_out,
             kv_len,
             total_topk,

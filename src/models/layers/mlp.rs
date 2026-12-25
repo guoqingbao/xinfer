@@ -646,13 +646,32 @@ impl MLP {
         self
     }
 
+    /// Apply a sigmoid output gate to a shared expert.
+    pub(crate) fn forward_gated(
+        &self,
+        xs: &Tensor,
+        router: &super::linear::LinearX,
+    ) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if self.swiglu_limit <= 0. && matches!(self.activation, Activation::Silu) {
+            if let GateUpProjection::Separate { gate_proj, up_proj } = &self.gate_up_proj {
+                if let Some(out) = self
+                    .down_proj
+                    .try_gated_swiglu(xs, gate_proj, up_proj, router)?
+                {
+                    return Ok(out);
+                }
+            }
+        }
+        candle_nn::ops::sigmoid(&router.forward(xs)?)?.broadcast_mul(&self.forward(xs)?)
+    }
+
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         // Fused SiLU-and-mul on the packed gate/up projection.  The packed
         // path previously narrowed the output into two contiguous tensors and
         // ran `silu(gate) * up` (two more launches); the fused kernel reads the
         // packed output in place.  BF16/F16/F32 are supported by the CUDA and
-        // Metal kernels; clamped (DeepSeek-V4) and non-SiLU activations keep
-        // the reference path.
+        // Metal kernels. Clipped activations use separate projections below.
         if self.swiglu_limit <= 0.0
             && matches!(self.activation, Activation::Silu)
             && matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32)
@@ -720,6 +739,18 @@ impl MLP {
             // limit]), and only casts back immediately before w2.  Doing the
             // clamp and SiLU in BF16 changes routed/shared expert outputs
             // enough to perturb later HC and router values.
+            #[cfg(feature = "cuda")]
+            if xs.device().is_cuda()
+                && xs.dtype() == DType::BF16
+                && gate.dtype() == DType::BF16
+                && up.dtype() == DType::BF16
+                && gate.is_contiguous()
+                && up.is_contiguous()
+            {
+                let activated =
+                    attention_rs::deepseek_v4::clipped_swiglu(&gate, &up, self.swiglu_limit)?;
+                return self.down_proj.forward(&activated);
+            }
             let gate = gate.to_dtype(DType::F32)?.minimum(self.swiglu_limit)?;
             let up = up
                 .to_dtype(DType::F32)?

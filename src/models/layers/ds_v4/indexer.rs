@@ -28,16 +28,12 @@ impl IndexerWeights {
     pub fn load(
         vb: &VarBuilderX,
         prefix: &str,
-        hidden_dim: usize,
+        config: &crate::utils::config::Config,
         index_head_dim: usize,
         index_n_heads: usize,
         index_topk: usize,
         q_lora_rank: usize,
-        _rope_head_dim: usize,
-        _n_shards: usize,
         comm: std::rc::Rc<Comm>,
-        _layer_idx: usize,
-        _rope_base: f64,
     ) -> Result<Option<Self>> {
         if index_n_heads % comm.world_size() != 0 {
             candle_core::bail!(
@@ -46,6 +42,7 @@ impl IndexerWeights {
                 comm.world_size()
             );
         }
+        let hidden_dim = config.hidden_size;
         let wq_b_out = index_n_heads * index_head_dim;
 
         let indexer_prefix = if prefix.is_empty() {
@@ -73,11 +70,22 @@ impl IndexerWeights {
         };
 
         let wq_b_scale = if has_scale {
+            // Match the attention projections so UE8M0 checkpoints use the
+            // same packed scale representation for the indexer query.
+            let scale_fmt = config
+                .quantization_config
+                .as_ref()
+                .and_then(|quant| quant.scale_fmt.as_deref());
+            let scale_dtype = if scale_fmt == Some("ue8m0") {
+                DType::F8E8M0
+            } else {
+                DType::F32
+            };
             Some(vb.get_with_hints_dtype(
                 (wq_b_out / 128, q_lora_rank / 128),
                 &format!("{indexer_prefix}.wq_b.scale"),
                 crate::models::layers::distributed::shard(0, comm.rank(), comm.world_size()),
-                DType::F32,
+                scale_dtype,
             )?)
         } else {
             None
