@@ -68,7 +68,9 @@ import {
   short,
 } from './lib'
 import { Inspector, Review, KV } from './inspector'
-import { Settings as Preferences, Stats, Logs } from './pages'
+import { Logs } from './activity'
+import { Settings as Preferences, Stats } from './pages'
+import { timeline } from './timeline.mjs'
 import './app.css'
 
 function preference(key, initial) {
@@ -123,9 +125,13 @@ function Home(prefs) {
       return () => clearTimeout(tid)
     }
   }, [error])
+  // Ignore state polls that started before a successful deletion.
+  const historyVersion = useRef(0)
   async function refresh() {
+    const version = historyVersion.current
     try {
       const v = await api('state')
+      if (version !== historyVersion.current) return
       setDb(v)
       setOffline(false)
     } catch {
@@ -159,6 +165,18 @@ function Home(prefs) {
     next((x) => x + 1)
   }
   const [query, filter] = useState('')
+  const [deleteId, confirmDelete] = useState(null)
+  const target = db?.sessions.find((s) => s.id === deleteId)
+  function removed(deleted) {
+    historyVersion.current++
+    setDb((prev) => ({ ...prev, sessions: prev.sessions.filter((s) => s.id !== deleted) }))
+    if (id === deleted) {
+      select('')
+      sessionStorage.removeItem('session')
+    }
+    confirmDelete(null)
+    notify(t('Session deleted', '会话已删除'))
+  }
   const nav = [
     ['agent', SquareTerminal, t('Agent', '智能体')],
     ['stats', ChartNoAxesCombined, t('Statistics', '统计')],
@@ -166,6 +184,7 @@ function Home(prefs) {
   ]
   useEffect(() => {
     function shortcut(e) {
+      if (document.querySelector('dialog[open]')) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         create()
@@ -234,7 +253,12 @@ function Home(prefs) {
             {name}
           </button>
         ))}
-        <a className="navitem" href={db.chat} target="_blank" rel="noreferrer">
+        <a
+          className="navitem"
+          href={`http://${location.hostname}:${db.chat_port}/`}
+          target="_blank"
+          rel="noreferrer"
+        >
           <MessagesSquare />
           {t('Chat', '聊天')}
           <ExternalLink />
@@ -254,23 +278,35 @@ function Home(prefs) {
           {db.sessions
             .filter((s) => (s.title + s.cwd).toLowerCase().includes(query.toLowerCase()))
             .map((s) => (
-              <button
+              <div
                 key={s.id}
-                className={'session ' + (page === 'agent' && id === s.id ? 'chosen' : '')}
-                onClick={() => open(s.id)}
-                title={s.title || s.cwd}
+                className={'sessionRow ' + (page === 'agent' && id === s.id ? 'chosen' : '')}
               >
-                {db.jobs[s.id] ? (
-                  db.jobs[s.id] === 'approval' ? (
-                    <ShieldAlert />
+                <button className="session" onClick={() => open(s.id)} title={s.title || s.cwd}>
+                  {db.jobs[s.id] ? (
+                    db.jobs[s.id] === 'approval' ? (
+                      <ShieldAlert />
+                    ) : (
+                      <LoaderCircle className="spin" />
+                    )
                   ) : (
-                    <LoaderCircle className="spin" />
-                  )
-                ) : (
-                  <MessageCircle />
-                )}
-                <span>{s.title || base(s.cwd)}</span>
-              </button>
+                    <MessageCircle />
+                  )}
+                  <span>{s.title || base(s.cwd)}</span>
+                </button>
+                <IconButton
+                  title={
+                    db.jobs[s.id]
+                      ? t('Stop the session before deleting it', '请先停止会话再删除')
+                      : t('Delete session', '删除会话')
+                  }
+                  aria-label={t('Delete session', '删除会话') + ' · ' + (s.title || s.cwd)}
+                  disabled={!!db.jobs[s.id]}
+                  onClick={() => confirmDelete(s.id)}
+                >
+                  <Trash2 />
+                </IconButton>
+              </div>
             ))}
           {!db.sessions.length && (
             <p className="muted small">{t('Your sessions will appear here.', '会话将显示在这里。')}</p>
@@ -317,12 +353,23 @@ function Home(prefs) {
           </button>
         </header>
         {page === 'agent' && (
-          <Agent key={(session?.id || 'new') + generation} {...{ ...common, session, open, create }} />
+          <Agent
+            key={(session?.id || 'new') + generation}
+            {...{ ...common, session, open, confirmDelete }}
+          />
         )}
         {page === 'stats' && <Stats {...{ ...common, range, setRange }} />}
-        {page === 'logs' && <Logs />}
+        {page === 'logs' && <Logs db={db} />}
         {page === 'settings' && <Preferences {...{ ...common, ...prefs }} />}
       </div>
+      {target && (
+        <DeleteSession
+          session={target}
+          busy={!!db.jobs[target.id]}
+          close={() => confirmDelete(null)}
+          removed={removed}
+        />
+      )}
       {error && (
         <button className="toast" onClick={() => notify('')}>
           {error}
@@ -332,7 +379,52 @@ function Home(prefs) {
     </div>
   )
 }
-function Agent({ db, session: s, refresh, stats, open, create, notify }) {
+function DeleteSession({ session, busy, close, removed }) {
+  const t = useT()
+  const [deleting, setDeleting] = useState(false)
+  const [error, setError] = useState('')
+  const title = t('Delete session', '删除会话')
+  async function submit() {
+    setDeleting(true)
+    try {
+      await api('sessions/' + session.id, null, 'DELETE')
+      removed(session.id)
+    } catch (e) {
+      setError(e.message)
+      setDeleting(false)
+    }
+  }
+  return (
+    <Modal title={title} close={() => !deleting && close()}>
+      <div className="note">
+        <b>{session.title || base(session.cwd)}</b>
+        <div>{session.cwd}</div>
+        <time>{new Date(session.updated).toLocaleString(document.documentElement.lang)}</time>
+      </div>
+      <p>
+        {t(
+          'This permanently deletes the conversation and tool history. Project files stay unchanged.',
+          '将永久删除对话和工具调用记录，项目文件不受影响。',
+        )}
+      </p>
+      {(busy || error) && (
+        <p className="bad" role="alert">
+          {busy ? t('Stop the session before deleting it', '请先停止会话再删除') : error}
+        </p>
+      )}
+      <div className="row deleteActions">
+        <button className="secondary" disabled={deleting} onClick={close}>
+          {t('Cancel', '取消')}
+        </button>
+        <button className="danger" disabled={busy || deleting} onClick={submit}>
+          {deleting ? <LoaderCircle className="spin" /> : <Trash2 />}
+          {title}
+        </button>
+      </div>
+    </Modal>
+  )
+}
+function Agent({ db, session: s, refresh, stats, open, confirmDelete, notify }) {
   const t = useT(),
     [show, setShow] = useState(false),
     [settings, configure] = useState(false),
@@ -353,6 +445,7 @@ function Agent({ db, session: s, refresh, stats, open, create, notify }) {
     box = useRef(),
     area = useRef(),
     near = useRef(true)
+  const rows = React.useMemo(() => timeline(events), [events])
   const ctx = events.findLast((e) => e.kind === 'context')?.data
   const busy = !!job.status || waiting
   const call = (suffix, body, method) => api('sessions/' + id + suffix, body, method)
@@ -417,10 +510,14 @@ function Agent({ db, session: s, refresh, stats, open, create, notify }) {
     write(text)
     area.current?.focus()
   }
-  const decision = async (allow) => {
+  const decision = async (allow, scope) => {
     try {
-      await call('/approve', { approval: job.approval, allow })
+      await call('/approve', { approval: job.approval, allow, scope })
       setJob({ ...job, approval: null })
+      if (scope === 'session') {
+        await refresh()
+        notify(t('Full access enabled for this session', '已为本会话启用完全访问'))
+      }
     } catch (e) {
       notify(e.message)
     }
@@ -611,14 +708,19 @@ function Agent({ db, session: s, refresh, stats, open, create, notify }) {
               }}
             >
               <div>
-                {events.map((e, i) => {
-                  const d = e.data
-                  const activity =
-                    e.kind === 'assistant' && !d.tool_calls
-                      ? events
-                          .slice(events.slice(0, i).findLastIndex((x) => x.kind === 'user') + 1, i)
-                          .filter((x) => x.kind === 'tool')
-                      : null
+                {rows.map((e, i) => {
+                  const { data: d, activity } = e
+                  if (e.kind === 'tools')
+                    return (
+                      <ToolGroup
+                        key={e.id}
+                        items={e.items}
+                        active={i === rows.length - 1 && !!job.status && !job.partial}
+                        approval={job.approval}
+                        decision={decision}
+                        review={review}
+                      />
+                    )
                   if (e.kind === 'user')
                     return (
                       <div className="user" key={e.id}>
@@ -641,41 +743,19 @@ function Agent({ db, session: s, refresh, stats, open, create, notify }) {
                             ) : (
                               <>
                                 {' '}
-                                {activity.filter((x) => !x.data.error).length} / {activity.length}{' '}
+                                {activity.filter((x) => !x.error).length} / {activity.length}{' '}
                                 {t('tools succeeded', '工具成功')} ·{' '}
-                                {activity.filter((x) => x.data.diff).length}{' '}
-                                {t('file revisions', '文件修订')}
+                                {activity.filter((x) => x.diff).length} {t('file revisions', '文件修订')}
                               </>
                             )}
                           </div>
                         )}
                       </div>
                     )
-                  if (e.kind === 'call')
-                    return (
-                      <Tool
-                        key={e.id}
-                        d={d}
-                        result={
-                          events.slice(i + 1, i + 4).find((x) => x.kind === 'tool' && x.data.id === d.id)
-                            ?.data
-                        }
-                        approval={d.ticket === job.approval}
-                        decision={decision}
-                        review={review}
-                        busy={busy}
-                      />
-                    )
-                  if (['error', 'stopped', 'git', 'decision'].includes(e.kind))
+                  if (['error', 'stopped', 'git'].includes(e.kind))
                     return (
                       <p className={'event ' + e.kind} key={e.id}>
-                        {d.message ||
-                          d.output ||
-                          (e.kind === 'stopped'
-                            ? t('Stopped', '已停止')
-                            : d.allow
-                              ? t('Approved', '已批准')
-                              : t('Denied', '已拒绝'))}
+                        {d.message || d.output || t('Stopped', '已停止')}
                       </p>
                     )
                   return null
@@ -805,17 +885,7 @@ function Agent({ db, session: s, refresh, stats, open, create, notify }) {
           <ModeInfo mode={opts.mode} />
           <div className="row">
             {s && (
-              <button
-                className="danger"
-                disabled={busy}
-                onClick={async () => {
-                  if (confirm(t('Delete this session and its history?', '确认删除会话和历史？'))) {
-                    await call('', null, 'DELETE')
-                    create()
-                    refresh()
-                  }
-                }}
-              >
+              <button className="danger" disabled={busy} onClick={() => confirmDelete(s.id)}>
                 <Trash2 />
                 {t('Delete', '删除')}
               </button>
@@ -836,9 +906,176 @@ function Agent({ db, session: s, refresh, stats, open, create, notify }) {
     </div>
   )
 }
-function Tool({ d, result, approval, decision, review, busy }) {
+function Revision({ result, review }) {
+  const t = useT()
+  return (
+    <button className="revision" onClick={() => review(result)}>
+      <FileCode2 />
+      <span>{result.path || t('View revision', '查看更改')}</span>
+      <Changes diff={result.diff} />
+      <ChevronRight />
+    </button>
+  )
+}
+
+function ToolGroup({ items, active, approval, decision, review }) {
+  const t = useT()
+  const [expanded, toggle] = useState(false)
+  const last = items.at(-1)
+  const current = active && !last.result ? last : null
+  const waiting = current && current.d.ticket === approval
+  const changes = items.filter((x) => x.result?.diff)
+  const failed = items.filter((x) => x.result?.error && !x.result.skipped).length
+  const skipped = items.filter((x) => x.result?.skipped).length
+  const incomplete = !active && !last.result
+  const { name, args } = last.d.call
+  const detail = args.command || args.path || args.query || args.action
+  const label = waiting
+    ? t('Awaiting approval', '等待批准')
+    : active
+      ? t('Working', '执行中')
+      : incomplete
+        ? t('Interrupted', '已中断')
+        : t('Tool activity', '工具记录')
+  return (
+    <div className={'toolgroup' + (active ? ' livegroup' : '')}>
+      <button className="grouphead" aria-expanded={expanded} onClick={() => toggle(!expanded)}>
+        {waiting ? <ShieldCheck /> : active ? <LoaderCircle className="spin" /> : <Terminal />}
+        <strong>{label}</strong>
+        <span className="toolcount">
+          {items.length} {t(items.length === 1 ? 'tool call' : 'tool calls', '次工具调用')}
+        </span>
+        <span className="groupdetail">
+          {active
+            ? name + (detail ? ' · ' + detail : '')
+            : changes.length
+              ? changes.length + ' ' + t('revisions', '次修订')
+              : null}
+        </span>
+        {!!skipped && (
+          <small>
+            {skipped} {t('skipped', '已跳过')}
+          </small>
+        )}
+        {!!failed && (
+          <small className="bad">
+            {failed} {t('failed', '失败')}
+          </small>
+        )}
+        <ChevronDown />
+      </button>
+      {expanded && (
+        <div className="groupbody">
+          {items.map((item) => (
+            <Tool
+              key={item.id}
+              d={item.d}
+              result={item.result}
+              decision={decision}
+              review={review}
+              approved={item.decision}
+              scope={item.scope}
+              busy={current === item}
+              approval={!!waiting && current === item}
+            />
+          ))}
+        </div>
+      )}
+      {!expanded && waiting && (
+        <Tool key={current.id} d={current.d} approval busy decision={decision} review={review} />
+      )}
+      {!expanded && !!changes.length && <Revision result={changes.at(-1).result} review={review} />}
+    </div>
+  )
+}
+function ApprovalButtons({ decision }) {
+  const t = useT()
+  const [menu, show] = useState(false)
+  const [sending, wait] = useState(false)
+  const wrapper = useRef()
+  const toggle = useRef()
+  const choices = React.useId()
+  async function choose(allow, scope = 'once') {
+    if (sending) return
+    wait(true)
+    show(false)
+    try {
+      await decision(allow, scope)
+    } finally {
+      wait(false)
+    }
+  }
+  useEffect(() => {
+    if (!menu) return
+    document.getElementById(choices)?.scrollIntoView({ block: 'nearest' })
+    function close(e) {
+      if (!wrapper.current?.contains(e.target)) show(false)
+    }
+    document.addEventListener('pointerdown', close)
+    return () => document.removeEventListener('pointerdown', close)
+  }, [menu])
+  return (
+    <div
+      ref={wrapper}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          show(false)
+          toggle.current?.focus()
+        }
+      }}
+    >
+      <div className="inline">
+        <button disabled={sending} className="secondary" onClick={() => choose(false)}>
+          {t('Deny', '拒绝')}
+        </button>
+        <div className="allowSplit">
+          <button className="primary" disabled={sending} onClick={() => choose(true)}>
+            {t('Allow once', '允许一次')}
+          </button>
+          <button
+            ref={toggle}
+            className="primary"
+            disabled={sending}
+            aria-expanded={menu}
+            aria-controls={choices}
+            aria-label={t('Approval options', '批准选项')}
+            onClick={() => show(!menu)}
+          >
+            <ChevronDown />
+          </button>
+        </div>
+      </div>
+      {menu && (
+        <div id={choices} className="approvalOptions">
+          <button disabled={sending} onClick={() => choose(true)}>
+            <Check />
+            <span>
+              {t('Allow once', '允许一次')}
+              <small>{t('Keep the current permission mode.', '保持当前权限模式。')}</small>
+            </span>
+          </button>
+          <button disabled={sending} onClick={() => choose(true, 'session')}>
+            <ShieldCheck />
+            <span>
+              {t('Allow for this session', '本会话始终允许')}
+              <small>
+                {t(
+                  'Switch to Full access. Future tools, including local shell commands, run without asking until you change the mode.',
+                  '切换到完全访问。此会话后续工具及本地命令无需再确认，直到你更改权限。',
+                )}
+              </small>
+            </span>
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+function Tool({ d, result, approval, decision, review, busy, approved, scope }) {
+  const [open, setOpen] = useState(false)
   const t = useT(),
     { name, args } = d.call
+  const shell = name === 'run' || name === 'start_process'
   const I =
     {
       read_file: FileText,
@@ -846,16 +1083,33 @@ function Tool({ d, result, approval, decision, review, busy }) {
       edit_file: FilePenLine,
       search: Search,
       run: Terminal,
+      start_process: Terminal,
+      process_status: Terminal,
+      stop_process: Terminal,
       git: GitBranch,
       list_files: FolderOpen,
     }[name] || Box
   return (
     <div className={'tool ' + (approval ? 'pending' : '')}>
-      <details open={approval || undefined}>
+      <details open={approval || open} onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>
           <I />
           <b>{name}</b>
-          <span>{args.command || args.query || args.path || args.action || '.'}</span>
+          <span>
+            {args.command || args.query || args.path || args.action || '.'}
+            {args.offset && ' · +' + args.offset}
+          </span>
+          {approved !== undefined && (
+            <time>
+              {scope === 'session'
+                ? t('Session approved', '本会话已批准')
+                : approved
+                  ? t('Approved', '已批准')
+                  : t('Denied', '已拒绝')}
+            </time>
+          )}
+          {d.inspection && <time>{t('Read only', '只读')}</time>}
+          {result?.skipped && <time>{t('Skipped', '已跳过')}</time>}
           {result ? (
             <>
               {result.error ? <ShieldAlert className="bad" /> : <Check className="ok" />}
@@ -868,12 +1122,14 @@ function Tool({ d, result, approval, decision, review, busy }) {
           )}
           <ChevronDown />
         </summary>
-        <pre>
-          {Object.entries(args)
-            .map(([k, v]) => k + '  ' + v)
-            .join('\n\n')}
-        </pre>
-        {result && (
+        {(open || approval) && (
+          <pre>
+            {Object.entries(args)
+              .map(([k, v]) => k + '  ' + v)
+              .join('\n\n')}
+          </pre>
+        )}
+        {open && result && (
           <div className="tooloutput">
             <div className="row">
               <strong>{t('Result', '返回结果')}</strong>
@@ -884,7 +1140,7 @@ function Tool({ d, result, approval, decision, review, busy }) {
             ) : name === 'git' && args.action === 'diff' ? (
               <Diff diff={result.output} />
             ) : (
-              <pre className={name === 'run' ? 'terminal' : ''}>{result.output}</pre>
+              <pre className={shell ? 'terminal' : ''}>{result.output}</pre>
             )}
           </div>
         )}
@@ -895,7 +1151,7 @@ function Tool({ d, result, approval, decision, review, busy }) {
             <ShieldCheck />
             {t('Allow this action?', '允许此次操作？')}
           </strong>
-          {name === 'run' && (
+          {shell && (
             <p>
               {t(
                 'This command runs with your OS privileges, outside file tool restrictions.',
@@ -903,24 +1159,18 @@ function Tool({ d, result, approval, decision, review, busy }) {
               )}
             </p>
           )}
-          <div className="inline">
-            <button className="secondary" onClick={() => decision(false)}>
-              {t('Deny', '拒绝')}
-            </button>
-            <button className="primary" onClick={() => decision(true)}>
-              {t('Allow', '允许')}
-            </button>
-          </div>
+          {name === 'start_process' && (
+            <p>
+              {t(
+                'Runs in the background until stopped, the turn ends, or 15 minutes pass.',
+                '在后台运行，直到手动停止、本轮结束或达到 15 分钟上限。',
+              )}
+            </p>
+          )}
+          <ApprovalButtons decision={decision} />
         </div>
       )}
-      {result?.diff && (
-        <button className="revision" onClick={() => review(result)}>
-          <FileCode2 />
-          <span>{result.path || t('View revision', '查看更改')}</span>
-          <Changes diff={result.diff} />
-          <ChevronRight />
-        </button>
-      )}
+      {result?.diff && <Revision result={result} review={review} />}
     </div>
   )
 }

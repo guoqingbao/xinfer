@@ -1,6 +1,12 @@
 //! The same operation contract is used for model calls and the Git sidebar.
 use super::*;
+mod inspection;
+#[cfg(unix)]
+mod managed;
 use cap_std::{ambient_authority, fs::Dir};
+pub(super) use inspection::Inspection;
+#[cfg(unix)]
+pub(super) use managed::TurnProcess;
 use std::{
     io::{Read, Write},
     path::Component,
@@ -33,6 +39,8 @@ pub(super) struct Outcome {
     pub error: bool,
     #[serde(default)]
     pub repo: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
 }
 impl Outcome {
     pub fn text(output: String) -> Self {
@@ -69,8 +77,27 @@ impl Call {
             Ok("read_file" | "list_files" | "search" | "status" | "diff" | "log")
         )
     }
+    // Report invalid plans to the model before asking the operator for a
+    // permission that cannot make them work. Never rewrite a shell command.
+    pub fn preflight(&self) -> Result<()> {
+        match self.name.as_str() {
+            "write_file" | "edit_file" => {
+                relative(self.arg("path")?).context("Use a relative path inside the current workspace. For temporary tests prefer inline scripts via run.")?;
+            }
+            #[cfg(unix)]
+            "run" | "start_process" => {
+                let cmd = self.arg("command")?;
+                ensure!(!detached_launch(cmd), "Nothing started. run cleans up its process group, including nohup and &. Call start_process with just the foreground server command, no & or log redirection. Then call process_status and test via run.");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     pub fn needs_approval(&self, mode: &Mode, grants: &std::collections::HashSet<String>) -> bool {
-        if !self.writes() || *mode == Mode::Full {
+        if !self.writes()
+            || *mode == Mode::Full
+            || matches!(self.name.as_str(), "process_status" | "stop_process")
+        {
             return false;
         }
         if *mode == Mode::Smart && matches!(self.name.as_str(), "write_file" | "edit_file") {
@@ -78,6 +105,39 @@ impl Call {
         }
         true
     }
+}
+
+// Catch common attempts to leave a service behind after a shell returns.
+// This is a model hint, not a shell parser or a security boundary. Preserve
+// self-contained scripts that wait for, test or clean up their children.
+#[cfg(unix)]
+fn detached_launch(cmd: &str) -> bool {
+    if cmd.contains("<<") {
+        return false;
+    }
+    let mut lines = cmd.trim().lines().rev().map(str::trim);
+    let Some(last) = lines.next() else {
+        return false;
+    };
+    let background =
+        |line: &str| line.ends_with('&') && !line.ends_with("&&") && !line.ends_with(r"\&");
+    for line in std::iter::once(last).chain(lines) {
+        if background(line) {
+            return true;
+        }
+        if !line.is_empty()
+            && !line.starts_with('#')
+            && !line.split(';').all(|part| {
+                matches!(
+                    part.split_whitespace().next(),
+                    None | Some("echo" | "sleep" | "tail" | "head" | "cat" | "ps" | "jobs")
+                )
+            })
+        {
+            return false;
+        }
+    }
+    false
 }
 
 pub(super) fn tools(write: bool, commands: bool) -> Vec<Value> {
@@ -99,13 +159,13 @@ pub(super) fn tools(write: bool, commands: bool) -> Vec<Value> {
         ),
         spec(
             "read_file",
-            "Read a UTF-8 file. Optional offset is a byte position.",
+            "Read a page of a UTF-8 file. For more use the exact next_offset from the previous page. Repeating a path without offset continues a partial read.",
             &[path, ("offset", "Start at this byte number")],
             &["path"],
         ),
         spec(
             "search",
-            "Search text files for a literal string under a directory.",
+            "Search a single file or directory for a literal string. Returns matching line numbers.",
             &[path, ("query", "Text to find")],
             &["query"],
         ),
@@ -132,10 +192,16 @@ pub(super) fn tools(write: bool, commands: bool) -> Vec<Value> {
         if commands {
             list.push(spec(
                 "run",
-                "Run a shell command in the local session directory. Non-interactive, 60s limit.",
-                &[("command", "Shell command")],
+                "Run a foreground shell command in the session directory. Default timeout 60 seconds. Never use & or nohup to launch a service here. The command group is cleaned up on return. Prefer built-in file and Git tools for inspection.",
+                &[("command", "Shell command"), ("timeout_seconds", "1 to 600 seconds")],
                 &["command"],
             ));
+            #[cfg(unix)]
+            list.extend([
+                spec("start_process", "Launch a test server or long job that stays running across tool calls in this turn. One at a time. Use a foreground command without & or nohup. Check readiness with process_status or run before testing. Automatically stopped at turn end or after 15 minutes.", &[("command", "Foreground shell command")], &["command"]),
+                spec("process_status", "Wait briefly and get the managed command's running or exit status and recent stdout and stderr. Running does not guarantee readiness.", &[("wait_seconds", "0 to 30 seconds, default 1")], &[]),
+                spec("stop_process", "Stop only the process group launched by start_process in this turn.", &[], &[]),
+            ]);
         }
     }
     list
@@ -208,6 +274,21 @@ fn read(dir: &Dir, path: &Path) -> Result<String> {
     ensure!(text.len() <= 1024 * 1024, "File too large");
     Ok(text)
 }
+fn search_lines(output: &mut String, file: &Path, text: &str, query: &str) {
+    for (idx, line) in text.lines().enumerate() {
+        if line.contains(query) {
+            output.push_str(&format!(
+                "{}:{}: {}\n",
+                file.display(),
+                idx + 1,
+                clip(line.into(), 240)
+            ));
+        }
+        if output.len() > 16000 {
+            break;
+        }
+    }
+}
 fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
     let dir = Dir::open_ambient_dir(cwd, ambient_authority())?;
     let path = relative(if matches!(call.name.as_str(), "list_files" | "search") {
@@ -240,10 +321,14 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
         "search" => {
             let query = call.arg("query")?;
             ensure!(!query.is_empty(), "Search text is empty");
-            let mut stack = vec![path.to_path_buf()];
             let mut output = String::new();
-            let mut count = 0;
             let mut bytes = 0;
+            let mut count = 0;
+            if dir.symlink_metadata(path)?.is_file() {
+                search_lines(&mut output, path, &read(&dir, path)?, query);
+                return Ok(Outcome::text(output));
+            }
+            let mut stack = vec![path.to_path_buf()];
             while let Some(p) = stack.pop() {
                 for e in dir.read_dir(&p)? {
                     count += 1;
@@ -268,19 +353,7 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
                     }
                     if let Ok(text) = read(&dir, &file) {
                         bytes += text.len();
-                        for (idx, line) in text.lines().enumerate() {
-                            if line.contains(query) {
-                                output += &format!(
-                                    "{}:{}: {}\n",
-                                    file.display(),
-                                    idx + 1,
-                                    clip(line.into(), 240)
-                                );
-                            }
-                            if output.len() > 16000 {
-                                break;
-                            }
-                        }
+                        search_lines(&mut output, &file, &text, query);
                     }
                 }
             }
@@ -289,10 +362,36 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
         "read_file" => {
             let text = read(&dir, path)?;
             let pos = call.arg("offset").unwrap_or("0").parse::<usize>()?;
-            Ok(Outcome::text(clip(
-                text.get(pos..).context("Invalid UTF-8 offset")?.to_string(),
-                24000,
-            )))
+            let remaining = text.get(pos..).context("Invalid UTF-8 offset")?;
+            const PAGE: usize = 24000;
+            if pos == 0 && remaining.len() <= PAGE {
+                return Ok(Outcome::text(text));
+            }
+            let mut end = text.len().min(pos + PAGE);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            // Prefer a whole source line when a newline is near the page boundary.
+            if end < text.len() {
+                if let Some(i) = text[pos..end].rfind('\n').filter(|i| *i >= PAGE - 1024) {
+                    end = pos + i + 1;
+                }
+            }
+            let next_offset = (end < text.len()).then_some(end);
+            let hint = if let Some(next) = next_offset {
+                format!("next_offset={next}. To continue, call read_file with the same path and offset=\"{next}\".")
+            } else {
+                "End of file. Do not request this page again.".into()
+            };
+            Ok(Outcome {
+                output: format!(
+                    "{}\n[Read bytes {pos}..{end} of {}. {hint}]",
+                    &text[pos..end],
+                    text.len()
+                ),
+                next_offset,
+                ..Default::default()
+            })
         }
         "write_file" | "edit_file" => {
             let exists = dir.try_exists(path)?;
@@ -367,7 +466,15 @@ impl Drop for ChildGroup {
         }
     }
 }
-async fn process(cwd: &Path, program: &str, args: &[&str]) -> Result<(bool, String)> {
+fn seconds(call: &Call, key: &str, default: u64, max: u64) -> Result<u64> {
+    let Some(value) = call.args.get(key) else {
+        return Ok(default);
+    };
+    let n = value.as_str().context("Expected seconds")?.parse::<u64>()?;
+    ensure!(n <= max, "Maximum {max} seconds");
+    Ok(n)
+}
+fn spawn(cwd: &Path, program: &str, args: &[&str]) -> Result<tokio::process::Child> {
     let mut c = tokio::process::Command::new(program);
     c.args(args)
         .current_dir(cwd)
@@ -386,7 +493,18 @@ async fn process(cwd: &Path, program: &str, args: &[&str]) -> Result<(bool, Stri
     }
     #[cfg(unix)]
     c.process_group(0);
-    let mut child = c.spawn()?;
+    Ok(c.spawn()?)
+}
+async fn process(cwd: &Path, program: &str, args: &[&str]) -> Result<(bool, String)> {
+    timed_process(cwd, program, args, 60).await
+}
+async fn timed_process(
+    cwd: &Path,
+    program: &str,
+    args: &[&str],
+    seconds: u64,
+) -> Result<(bool, String)> {
+    let mut child = spawn(cwd, program, args)?;
     #[cfg(unix)]
     let _group = ChildGroup(child.id().context("No PID")? as i32);
     async fn collect(mut pipe: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
@@ -404,11 +522,11 @@ async fn process(cwd: &Path, program: &str, args: &[&str]) -> Result<(bool, Stri
     }
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let (status, mut out, err) = tokio::time::timeout(Duration::from_secs(60), async {
+    let (status, mut out, err) = tokio::time::timeout(Duration::from_secs(seconds), async {
         tokio::try_join!(child.wait(), collect(stdout), collect(stderr))
     })
     .await
-    .context("Process timed out")??;
+    .with_context(|| format!("Process timed out after {seconds}s. Use timeout_seconds for longer jobs or start_process for test servers."))??;
     if !status.success() || program != "git" {
         out.extend(err);
     }
@@ -565,12 +683,16 @@ pub(super) async fn execute(
     commands: bool,
 ) -> Result<Outcome> {
     ensure!(write || !call.writes(), "Executor is read-only");
+    call.preflight()?;
     let path = directory(root, cwd)?;
     match call.name.as_str() {
         "git" => repository(root, &path, &call).await,
         "run" => {
             ensure!(commands, "Shell commands unavailable on this executor");
-            let (ok, text) = process(&path, "sh", &["-c", call.arg("command")?]).await?;
+            let cmd = call.arg("command")?;
+            let timeout = seconds(&call, "timeout_seconds", 60, 600)?;
+            ensure!(timeout > 0, "Set timeout_seconds between 1 and 600");
+            let (ok, text) = timed_process(&path, "sh", &["-c", cmd], timeout).await?;
             Ok(Outcome {
                 output: clip(text, 24000),
                 error: !ok,

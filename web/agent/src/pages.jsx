@@ -13,7 +13,6 @@ import {
   Unplug,
   Plus,
   RefreshCw,
-  Search,
   Monitor,
   Sun,
   Moon,
@@ -26,22 +25,8 @@ import {
   Terminal,
   Clock3,
   Radio,
-  Pause,
-  Play,
 } from 'lucide-react'
-import {
-  api,
-  usePoll,
-  useT,
-  IconButton,
-  CopyButton,
-  Modal,
-  num,
-  short,
-  size,
-  pct,
-  timestamp,
-} from './lib'
+import { api, usePoll, useT, IconButton, CopyButton, Modal, num, short, size, pct } from './lib'
 import { Bar, KV } from './inspector'
 
 function Traffic({ data, range }) {
@@ -332,72 +317,6 @@ export function Stats({ db, stats, range, setRange }) {
           )}{' '}
           {stats.dropped > 0 && t('Dropped records', '丢失的记录') + ' ' + stats.dropped}
         </p>
-      </div>
-    </main>
-  )
-}
-export function Logs() {
-  const t = useT(),
-    [search, setSearch] = useState(''),
-    [kind, setKind] = useState(''),
-    [rows, setRows] = useState([]),
-    [paused, pause] = useState(false)
-  const load = async (before = 0) => api('logs?' + new URLSearchParams({ search, kind, before }))
-  usePoll(
-    async (stale) => {
-      const data = await load()
-      if (!stale()) setRows(data)
-    },
-    paused ? 0 : 3000,
-    [search, kind],
-  )
-  return (
-    <main className="page">
-      <div className="wrap">
-        <div className="row heading">
-          <h1>{t('Activity log', '活动日志')}</h1>
-          <button className="secondary" onClick={() => pause(!paused)}>
-            {paused ? <Play /> : <Pause />}
-            {paused ? t('Resume', '继续') : t('Pause', '暂停')}
-          </button>
-        </div>
-        <div className="row inputrow">
-          <input
-            value={search}
-            placeholder={t('Search requests, events, or sequence IDs', '搜索请求、事件或序列号')}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          <select value={kind} onChange={(e) => setKind(e.target.value)}>
-            <option value="">{t('All events', '全部事件')}</option>
-            {['api', 'inference', 'tool', 'git', 'executor', 'system', 'error'].map((k) => (
-              <option key={k}>{k}</option>
-            ))}
-          </select>
-        </div>
-        <div className="card logs">
-          {rows.map((r) => (
-            <div key={r.id}>
-              <time title={new Date(r.ts).toLocaleString()}>{timestamp(r.ts)}</time>
-              <b className={r.kind}>{r.kind}</b>
-              <code>{r.message}</code>
-            </div>
-          ))}
-          {!rows.length && <p>{t('No matching activity', '没有匹配的活动')}</p>}
-        </div>
-        {rows.length >= 150 && (
-          <button
-            className="secondary"
-            onClick={async () => {
-              if (!paused) {
-                pause(true)
-              }
-              const data = await load(rows.at(-1).id)
-              setRows([...rows, ...data])
-            }}
-          >
-            {t('Older events', '更早的事件')}
-          </button>
-        )}
       </div>
     </main>
   )

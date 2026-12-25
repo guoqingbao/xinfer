@@ -17,6 +17,32 @@ pub(super) struct Session {
     pub updated: i64,
 }
 
+// Older transcripts may contain many identical truncated pages. Only drop
+// whole consecutive, text-free read exchanges. Keep the audit log unchanged.
+fn duplicate_page(history: &[Value], batch: usize, result: &Value) -> bool {
+    if batch < 2
+        || history.len() != batch + 1
+        || result["name"] != "read_file"
+        || result["error"] == true
+    {
+        return false;
+    }
+    let previous = &history[batch - 2];
+    let current = &history[batch];
+    let read_only = |m: &Value| {
+        m["role"] == "assistant"
+            && m["content"] == ""
+            && m["tool_calls"].as_array().is_some_and(|calls| {
+                calls.len() == 1 && calls[0]["function"]["name"] == "read_file"
+            })
+    };
+    read_only(previous)
+        && read_only(current)
+        && previous["tool_calls"][0]["function"] == current["tool_calls"][0]["function"]
+        && history[batch - 1]["role"] == "tool"
+        && history[batch - 1]["content"] == result["output"]
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let c = Connection::open(path)?;
@@ -54,6 +80,36 @@ impl Store {
     pub fn save(&self, s: &Session) -> Result<()> {
         self.0.lock().execute("INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,data=excluded.data",
             params![s.id,s.updated,serde_json::to_string(s)?])?;
+        Ok(())
+    }
+    // Commit the grant and its audit record together before the approved action.
+    // The running turn and subsequent turns must see the same permission mode.
+    pub fn record_decision(&self, s: &mut Session, d: &Decision) -> Result<()> {
+        let mut db = self.0.lock();
+        let tx = db.transaction()?;
+        if d.scope == ApprovalScope::Session {
+            ensure!(
+                d.allow && matches!(s.mode, Mode::Smart | Mode::Ask),
+                "Invalid session grant"
+            );
+            s.mode = Mode::Full;
+            ensure!(
+                tx.execute(
+                    "UPDATE sessions SET data=? WHERE id=?",
+                    params![serde_json::to_string(&s)?, s.id]
+                )? == 1,
+                "Session not found"
+            );
+        }
+        tx.execute(
+            "INSERT INTO events(session,ts,kind,data) VALUES(?,?,'decision',?)",
+            params![
+                s.id,
+                now(),
+                json!({"allow":d.allow,"scope":d.scope}).to_string()
+            ],
+        )?;
+        tx.commit()?;
         Ok(())
     }
     pub fn event(&self, id: &str, kind: &str, data: Value) -> Result<()> {
@@ -102,6 +158,10 @@ impl Store {
             if kind == "tool" {
                 if pending.last() == Some(&data["id"]) {
                     pending.pop();
+                    if duplicate_page(&history, batch, &data) {
+                        history.truncate(batch);
+                        continue;
+                    }
                     history.push(
                         json!({"role":"tool","tool_call_id":data["id"],"content":data["output"]}),
                     );

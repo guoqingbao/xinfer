@@ -11,12 +11,13 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
+use colored::Colorize;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -78,7 +79,7 @@ struct Job {
     status: String,
     partial: String,
     stop: CancellationToken,
-    approval: Option<(String, oneshot::Sender<bool>)>,
+    approval: Option<(String, oneshot::Sender<Decision>)>,
 }
 struct Workspace {
     db: Arc<Store>,
@@ -89,7 +90,7 @@ struct Workspace {
     tokenizer: tokenizers::Tokenizer,
     root: PathBuf,
     api: String,
-    chat: String,
+    chat_port: u16,
     secret: String,
     client: reqwest::Client,
     hardware: Arc<RwLock<Value>>,
@@ -107,6 +108,7 @@ pub struct Prepared {
 
 pub async fn prepare(
     addr: &ServerAddr,
+    bind: Ipv4Addr,
     root: Option<PathBuf>,
     data: Option<PathBuf>,
 ) -> Result<Prepared> {
@@ -124,9 +126,9 @@ pub async fn prepare(
             std::net::Ipv6Addr::LOCALHOST.into()
         });
     }
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", api.port() + 2))
+    let listener = tokio::net::TcpListener::bind((bind, api.port() + 2))
         .await
-        .context("Cannot bind agent port")?;
+        .with_context(|| format!("Cannot bind agent workspace on {bind}:{}", api.port() + 2))?;
     let root = root.unwrap_or(std::env::current_dir()?).canonicalize()?;
     ensure!(
         root.is_dir() && root.parent().is_some(),
@@ -182,6 +184,18 @@ pub async fn prepare(
     })
 }
 
+// Only a wildcard listener can advertise both the LAN and loopback URLs.
+fn access_addresses(bind: SocketAddr, advertised_ip: std::net::IpAddr) -> Vec<SocketAddr> {
+    if !bind.ip().is_unspecified() {
+        return vec![bind];
+    }
+    let mut addresses = vec![SocketAddr::new(advertised_ip, bind.port())];
+    if !advertised_ip.is_loopback() {
+        addresses.push(SocketAddr::from((Ipv4Addr::LOCALHOST, bind.port())));
+    }
+    addresses
+}
+
 impl Prepared {
     pub fn start(self, engine: Arc<RwLock<LLMEngine>>) -> Result<()> {
         let (model, weights) = {
@@ -207,7 +221,7 @@ impl Prepared {
             hardware,
             secret: token(),
             api: format!("http://{}/v1/chat/completions", self.api),
-            chat: format!("http://127.0.0.1:{}", self.api.port() + 1),
+            chat_port: self.api.port() + 1,
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -217,15 +231,35 @@ impl Prepared {
             sharing: AsyncMutex::new(None),
             gate: Default::default(),
         });
-        println!(
-            "Agent workspace (private URL, keep secret): http://{}/#token={}",
-            self.listener.local_addr()?,
-            app.secret
-        );
-        println!(
-            "Chat UI uses the existing rustchatui listener on 0.0.0.0:{}",
-            self.api.port() + 1
-        );
+        let address = self.listener.local_addr()?;
+        let workspace = app.clone();
+        tokio::spawn(async move {
+            // rustchatui prints its link just before binding. Wait for that
+            // listener, including any interactive URL selection, before ours.
+            let chat = (Ipv4Addr::LOCALHOST, workspace.chat_port);
+            while tokio::net::TcpStream::connect(chat).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let ip = if address.ip().is_unspecified() {
+                local_ip_address::local_ip().unwrap_or(Ipv4Addr::LOCALHOST.into())
+            } else {
+                address.ip()
+            };
+            for host in access_addresses(address, ip) {
+                let link = format!("http://{host}/#token={}", workspace.secret);
+                let access = if host.ip().is_loopback() {
+                    "Local Access"
+                } else {
+                    "Remote Access"
+                };
+                println!(
+                    "🤖 Agent UI server running at ({}): {} ({access}, {})",
+                    "click to open".bold(),
+                    link.bright_cyan().bold().underline(),
+                    "keep this link secret".yellow().bold()
+                );
+            }
+        });
         app.rec
             .log("system", format!("Workspace started · {}", app.model));
         tokio::spawn(async move {
@@ -295,7 +329,7 @@ async fn state(State(app): State<App>) -> Reply {
         .collect();
     Ok(Json(
         json!({"sessions":sessions,"executors":executors,"sharing":share,"jobs":jobs,
-        "presets":turn::presets(),"limit":app.limit,"chat":app.chat,"model":app.model,"root":app.root}),
+        "presets":turn::presets(),"limit":app.limit,"chat_port":app.chat_port,"model":app.model,"root":app.root}),
     ))
 }
 #[derive(Deserialize)]
@@ -403,10 +437,19 @@ async fn stop(State(app): State<App>, Param(id): Param<String>) -> Reply {
     }
     Ok(Json(json!({})))
 }
+#[derive(Default, Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ApprovalScope {
+    #[default]
+    Once,
+    Session,
+}
 #[derive(Deserialize)]
 struct Decision {
     approval: String,
     allow: bool,
+    #[serde(default)]
+    scope: ApprovalScope,
 }
 async fn approve(
     State(app): State<App>,
@@ -419,9 +462,14 @@ async fn approve(
         job.approval.as_ref().is_some_and(|p| p.0 == d.approval),
         "Stale approval"
     );
+    ensure!(
+        d.allow || d.scope == ApprovalScope::Once,
+        "Cannot grant a denied action"
+    );
+    ensure!(!job.stop.is_cancelled(), "Session stopped");
     let (_, tx) = job.approval.take().unwrap();
-    app.db.event(&id, "decision", json!({"allow":d.allow}))?;
-    let _ = tx.send(d.allow);
+    tx.send(d)
+        .map_err(|_| anyhow::anyhow!("Approval expired"))?;
     Ok(Json(json!({})))
 }
 impl Workspace {

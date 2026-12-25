@@ -1,0 +1,36 @@
+// Tool deltas, usage events and approval decisions can arrive in different
+// polls. Only visible messages and terminal events end a group.
+export function timeline(events) {
+  const rows = []
+  let group,
+    pending,
+    activity = []
+  for (const event of events) {
+    const { kind, id, data } = event
+    if (kind === 'call') {
+      if (!group) {
+        group = { kind: 'tools', id, items: [] }
+        rows.push(group)
+      }
+      pending = { id, d: data }
+      group.items.push(pending)
+    } else if (kind === 'decision' && pending) {
+      pending.decision = data.allow
+      pending.scope = data.scope
+    } else if (kind === 'tool') {
+      if (pending?.d.id === data.id) {
+        pending.result = data
+        pending = undefined
+      }
+      activity.push(data)
+    } else if (kind === 'assistant' && data.content?.trim()) {
+      rows.push({ ...event, activity: data.tool_calls?.length ? null : activity.slice() })
+      group = pending = undefined
+    } else if (['user', 'stopped', 'error', 'git'].includes(kind)) {
+      if (kind === 'user') activity = []
+      rows.push(event)
+      group = pending = undefined
+    }
+  }
+  return rows
+}

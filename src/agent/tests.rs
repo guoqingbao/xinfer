@@ -173,3 +173,281 @@ fn history_never_replays_incomplete_calls() -> Result<()> {
     assert_eq!(db.history("1")?.last().unwrap()["content"], "second");
     Ok(())
 }
+
+#[test]
+fn advertise_remote_first_and_only_reachable_addresses() {
+    let any = SocketAddr::from(([0, 0, 0, 0], 8002));
+    let lan = SocketAddr::from(([192, 0, 2, 5], 8002));
+    let local = SocketAddr::from(([127, 0, 0, 1], 8002));
+    assert_eq!(access_addresses(any, lan.ip()), [lan, local]);
+    assert_eq!(access_addresses(any, local.ip()), [local]);
+    assert_eq!(access_addresses(local, lan.ip()), [local]);
+    assert_eq!(access_addresses(lan, lan.ip()), [lan]);
+}
+
+#[tokio::test]
+async fn large_reads_resume_at_utf8_boundaries_without_gaps() -> Result<()> {
+    let p = Project::new();
+    let text = "a".repeat(23999) + "我" + &"b".repeat(24000) + "\nend";
+    std::fs::write(p.0.join("source"), &text)?;
+    let mut offset = 0;
+    let mut rebuilt = String::new();
+    loop {
+        let result = p
+            .run(
+                "read_file",
+                json!({"path":"source","offset":offset.to_string()}),
+            )
+            .await?;
+        let (body, info) = result.output.rsplit_once("\n[Read bytes").unwrap();
+        rebuilt.push_str(body);
+        if let Some(next) = result.next_offset {
+            assert!(next > offset && next <= offset + 24000);
+            assert!(text.is_char_boundary(next));
+            assert!(info.contains(&format!("next_offset={next}")));
+            offset = next;
+        } else {
+            assert!(info.contains("End of file"));
+            break;
+        }
+    }
+    assert_eq!(rebuilt, text);
+    Ok(())
+}
+
+#[test]
+fn replay_compacts_identical_pages_without_changing_transcript() -> Result<()> {
+    let db = Store::open(Path::new(":memory:"))?;
+    db.save(&Session {
+        id: "1".into(),
+        title: String::new(),
+        cwd: ".".into(),
+        executor: "local".into(),
+        system: String::new(),
+        mode: Mode::Smart,
+        thinking: false,
+        updated: now(),
+    })?;
+    db.event("1", "user", json!({"role":"user","content":"inspect"}))?;
+    for i in 1..=34 {
+        db.event("1","assistant",json!({"role":"assistant","content":"","tool_calls":[{"id":i,"function":{"name":"read_file","arguments":"{}"}}]}))?;
+        db.event(
+            "1",
+            "tool",
+            json!({"id":i,"name":"read_file","output":if i<=33{"repeated"}else{"different"}}),
+        )?;
+    }
+    db.event("1", "error", json!({"message":"step limit"}))?;
+    db.event("1", "user", json!({"role":"user","content":"continue"}))?;
+    let history = db.history("1")?;
+    assert_eq!(history.len(), 6);
+    assert_eq!(history[2]["content"], "repeated");
+    assert_eq!(history[4]["content"], "different");
+    assert_eq!(db.events("1", 0)?.len(), 71);
+    Ok(())
+}
+
+#[test]
+fn session_permission_applies_to_pending_and_later_calls_only_in_that_session() -> Result<()> {
+    let db = Store::open(Path::new(":memory:"))?;
+    let mut s = Session {
+        id: uuid(),
+        title: "".into(),
+        cwd: ".".into(),
+        executor: "local".into(),
+        system: "".into(),
+        mode: Mode::Smart,
+        thinking: false,
+        updated: now(),
+    };
+    let other = Session {
+        id: uuid(),
+        ..s.clone()
+    };
+    db.save(&s)?;
+    db.save(&other)?;
+    let mut d: Decision = serde_json::from_value(json!({"approval":"ticket","allow":true}))?;
+    let cmd = call("run", json!({"command":"cargo test"}));
+    db.record_decision(&mut s, &d)?;
+    assert!(cmd.needs_approval(&s.mode, &HashSet::new()));
+    assert_eq!(db.get(&s.id)?.mode, Mode::Smart);
+    d.scope = ApprovalScope::Session;
+    d.allow = false;
+    assert!(db.record_decision(&mut s, &d).is_err());
+    assert_eq!(s.mode, Mode::Smart);
+    d.allow = true;
+    db.record_decision(&mut s, &d)?;
+    assert!(!cmd.needs_approval(&s.mode, &HashSet::new()));
+    assert_eq!(db.get(&s.id)?.mode, Mode::Full);
+    assert_eq!(db.get(&other.id)?.mode, Mode::Smart);
+    let events = db.events(&s.id, 0)?;
+    assert_eq!(events[0]["data"]["scope"], "once");
+    assert_eq!(events[1]["data"]["scope"], "session");
+    Ok(())
+}
+#[tokio::test]
+async fn smart_inspections_are_bounded_and_do_not_invoke_shell() -> Result<()> {
+    use executor::Inspection;
+    let p = Project::new();
+    let cwd = p.0.to_str().unwrap();
+    std::fs::write(p.0.join("sample.log"), "alpha\nbeta\ngamma\n")?;
+    for (command, expected) in [
+        ("cat sample.log | grep -i BETA", "beta"),
+        ("find . -name '*.log' -type f | head -5", "sample.log"),
+        ("ls -la 2>/dev/null | grep sample", "sample.log"),
+        ("head -n 2 sample.log | tail -1", "beta"),
+        ("cat sample.log | head -2 | wc -l", "2"),
+    ] {
+        let plan = Inspection::parse(&format!("cd {cwd} && {command}"), cwd).unwrap();
+        let out = plan.execute(&p.0, cwd).await?;
+        assert!(
+            out.output.contains(expected),
+            "{command} returned {}",
+            out.output
+        );
+    }
+    for command in [
+        "cat ../file",
+        "ls /.git",
+        "cat .git/config",
+        "cat /etc/passwd",
+        "cd /tmp && ls",
+        "find . -exec echo {} +",
+        "find . -delete",
+        "nvidia-smi -pl 1",
+        "pwd && echo hello",
+        "ls > sample.log",
+        "ls | sh",
+        "ls | grep x; pwd",
+        "ls $(pwd)",
+        "python3 -c 'print(1)'",
+        "git checkout main",
+        "cargo build",
+        "tail -f sample.log",
+    ] {
+        assert!(Inspection::parse(command, cwd).is_none(), "{command}");
+    }
+    assert!(Inspection::parse(
+        "nvidia-smi --query-gpu=index,name,memory.total,memory.used --format=csv,noheader,nounits",
+        cwd
+    )
+    .is_some());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/tmp", p.0.join("other"))?;
+        assert!(Inspection::parse("ls other", cwd)
+            .unwrap()
+            .execute(&p.0, cwd)
+            .await
+            .is_err());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_background_lifecycle_and_foreground_isolation() -> Result<()> {
+    use executor::TurnProcess;
+    let p = Project::new();
+    let mut active = TurnProcess::default();
+    let start = call(
+        "start_process",
+        json!({"command":"echo started; echo log >&2; exec sleep 60"}),
+    );
+    let status = call("process_status", json!({"wait_seconds":"0"}));
+    let stop = call("stop_process", json!({}));
+    assert!(start.needs_approval(&Mode::Smart, &HashSet::new()));
+    assert!(!start.needs_approval(&Mode::Full, &HashSet::new()));
+    assert!(!status.needs_approval(&Mode::Smart, &HashSet::new()));
+    assert!(!stop.needs_approval(&Mode::Smart, &HashSet::new()));
+    let out = active.handle(&p.0, ".", &start).await?;
+    assert!(out.output.starts_with("Running"));
+    assert!(active.handle(&p.0, ".", &start).await.is_err());
+    let mut other = TurnProcess::default();
+    assert!(other.handle(&p.0, ".", &status).await.is_err());
+    other.handle(&p.0, ".", &stop).await?;
+    let cmd = call("run", json!({"command":"printf normal"}));
+    let result = executor::execute(&p.0, ".", cmd, true, true).await?;
+    assert_eq!(result.output, "normal");
+    let out = active.handle(&p.0, ".", &status).await?;
+    assert!(out.output.contains("started") && out.output.contains("log"));
+    active.handle(&p.0, ".", &stop).await?;
+    assert!(active.handle(&p.0, ".", &status).await.is_err());
+    let failing = call(
+        "start_process",
+        json!({"command":"echo failed >&2; exit 7"}),
+    );
+    let mut out = active.handle(&p.0, ".", &failing).await?;
+    if !out.error {
+        out = active
+            .handle(&p.0, ".", &call("process_status", json!({})))
+            .await?;
+    }
+    assert!(out.error && out.output.contains("failed") && out.output.contains('7'));
+    for cmd in ["start_process", "run"] {
+        let bad = call(cmd, json!({"command":"sleep 120 &"}));
+        if cmd == "start_process" {
+            assert!(active.handle(&p.0, ".", &bad).await.is_err());
+        } else {
+            assert!(executor::execute(&p.0, ".", bad, true, true).await.is_err());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_turn_cleans_up_managed_process() -> Result<()> {
+    let p = Project::new();
+    let start = call(
+        "start_process",
+        json!({"command":"echo $$ > pid; exec sleep 90"}),
+    );
+    let mut process = executor::TurnProcess::default();
+    process.handle(&p.0, ".", &start).await?;
+    let pid: i32 = std::fs::read_to_string(p.0.join("pid"))?.trim().parse()?;
+    drop(process);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        // Signal zero only checks that the process still exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_launch_feedback_precedes_approval() {
+    for cmd in [
+        "nohup ./serve >log 2>&1 &",
+        "./serve &\necho $!; sleep 3; tail log",
+    ] {
+        let err = call("run", json!({"command":cmd})).preflight().unwrap_err();
+        assert!(err.to_string().contains("start_process"));
+    }
+    for cmd in [
+        "./serve &\npid=$!\ncurl localhost:9000\nkill $pid",
+        "sleep 2 &\nwait",
+        "echo hello &&\necho world",
+        "printf 'a&b'",
+        "cat <<'END'\nHi &\nEND",
+    ] {
+        assert!(call("run", json!({"command":cmd})).preflight().is_ok());
+    }
+    assert!(call("write_file", json!({"path":"/tmp/invalid"}))
+        .preflight()
+        .is_err());
+}
+
+#[tokio::test]
+async fn search_one_file() -> Result<()> {
+    let p = Project::new();
+    std::fs::write(p.0.join("main.rs"), "// header\nfn main() {}\n")?;
+    let result = p
+        .run("search", json!({"path":"main.rs","query":"fn main"}))
+        .await?;
+    assert_eq!(result.output, "main.rs:2: fn main() {}\n");
+    Ok(())
+}

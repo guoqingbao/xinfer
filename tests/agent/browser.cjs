@@ -35,6 +35,14 @@ const snap = async (page, name) => {
     await p.goto(url)
     await p.locator('.composer').waitFor()
     assert(!p.url().includes('token='))
+    const chat = new URL(await p.locator('a.navitem').getAttribute('href'))
+    assert.equal(chat.hostname, new URL(url).hostname)
+    assert.equal(+chat.port, +new URL(url).port - 1)
+    assert.equal(chat.hash, '')
+    for (const headers of [{}, { Authorization: 'Bearer invalid' }]) {
+      const response = await p.request.get(new URL('/api/state', url).href, { headers })
+      assert.equal(response.status(), 401)
+    }
     const workspace = await p.evaluate(
       async () =>
         (
@@ -52,6 +60,12 @@ const snap = async (page, name) => {
     await click('form .primary')
     await send('Use write_file to create colour.txt containing RED.')
     await p.locator('.permission').waitFor()
+    const group = p.locator('.toolgroup').last()
+    assert.equal(await group.locator('.grouphead').getAttribute('aria-expanded'), 'false')
+    await group.locator('.grouphead').click()
+    assert.equal(await group.locator('.permission').count(), 1)
+    await group.locator('.grouphead').click()
+    assert.equal(await group.locator('.permission').count(), 1)
     await snap(p, 'approval')
     await send('Cancel that action. Do not make any more tool calls. Respond only with CANCELLED.')
     await p.locator('.permission').waitFor({ state: 'hidden' })
@@ -65,7 +79,9 @@ const snap = async (page, name) => {
     await pending.waitFor()
     assert.equal(await pending.locator('summary b').textContent(), 'write_file')
     assert.equal(await pending.locator('summary span').textContent(), 'note.txt')
-    await pending.locator('.permission .primary').click()
+    await pending.getByRole('button', { name: 'Approval options' }).click()
+    await pending.getByRole('button', { name: /^Allow for this session/ }).waitFor()
+    await pending.locator('.approvalOptions button').first().click()
     await p.locator('.revision').first().waitFor()
     assert.equal(fs.readFileSync(local('note.txt'), 'utf8').trim(), 'ALLOWED')
     await click('.revision')

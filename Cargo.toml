@@ -16,6 +16,7 @@ cap-std = "3.4"
 chrono = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }
 similar = "2.7"
+shlex = "2.0.1"
 rcgen = "0.14"
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }

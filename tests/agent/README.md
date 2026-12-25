@@ -6,7 +6,7 @@ Use a disposable working directory and a dedicated unprivileged account. These t
 export AGENT_TEST_ROOT="$(mktemp -d)"
 tests/agent/fixture.sh "$AGENT_TEST_ROOT/browser-app"
 tests/agent/fixture.sh "$AGENT_TEST_ROOT/ledger-app"
-./target/release/xinfer --agent --agent-root "$AGENT_TEST_ROOT" \
+./target/release/xinfer --agent --agent-bind 127.0.0.1 --agent-root "$AGENT_TEST_ROOT" \
   --agent-data "$(mktemp -d)" --server 127.0.0.1:19100 \
   --m /data/Qwen4-35B-A3B-FP8 --max-num-seqs 6 --kv-fraction 0.55
 ```
@@ -19,6 +19,7 @@ export XINFER_AGENT_URL
 tools="$(mktemp -d)"
 npm install --prefix "$tools" playwright
 "$tools/node_modules/.bin/playwright" install chromium
+NODE_PATH="$tools/node_modules" node tests/agent/history.cjs  # Isolated browser fixtures for history and logs
 NODE_PATH="$tools/node_modules" node tests/agent/browser.cjs
 AGENT_PROJECT=ledger-app python3 tests/agent/parallel.py
 unset XINFER_AGENT_URL
@@ -43,3 +44,37 @@ python3 tests/agent/verify.py "$AGENT_TEST_ROOT/ledger-app"
 ```
 
 The original fixture fails the independent checks. A complete repair passes all seven cases plus the project's own tests. Repeat on a separate root, data path, API port and GPU for Qwen3.6.
+
+## Approval scope and process lifetime
+
+Start a fresh Smart session in a disposable local directory. Keep the session isolated from sensitive files. The session grant permits arbitrary commands as the account running xInfer.
+
+1. Ask for one new file and select **Allow once**. Check that the mode stays Smart and the next request to write a different file asks again.
+2. Ask for two more files in a single message. For the first write, open the arrow and choose **Allow for this session**. Verify both files exist and only one approval appears. Reload the page, confirm Full access and check that another turn runs without prompting. Open a new session and verify that it starts in Smart mode.
+3. Create a separate directory with a single test service. Choose a free loopback port and save the following as `server.py` in that directory.
+
+```python
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import os
+import time
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/check":
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(f"ready pid={os.getpid()}".encode())
+        with open("requests.log", "a") as log:
+            print(os.getpid(), file=log)
+
+time.sleep(2)
+HTTPServer(("127.0.0.1", 19386), Handler).serve_forever()
+```
+
+In a fresh local session for that directory, send the request without naming the tools.
+
+> Start server.py in the background. Its startup takes a couple of seconds. Once it is ready, send two separate HTTP requests to its /check endpoint in separate commands. Show both actual responses, verify the process ID matches and then shut it down. Do not edit the code.
+
+Check that the agent calls `start_process` with a foreground command. Expect two HTTP 200 responses and matching PIDs in `requests.log`. Verify the port is released after the turn. Repeat with **Stop** during startup and check the port again. A final response alone is insufficient evidence of cleanup.

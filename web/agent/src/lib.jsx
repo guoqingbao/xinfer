@@ -81,7 +81,13 @@ export function CopyButton({ text }) {
     <IconButton
       title={t('Copy', '复制')}
       onClick={async () => {
-        await navigator.clipboard.writeText(text)
+        // Browsers may disable the Clipboard API on LAN HTTP origins.
+        try {
+          await navigator.clipboard.writeText(text)
+        } catch {
+          window.prompt(t('Select and copy this text', '请选择并复制文本'), text)
+          return
+        }
         set(true)
         setTimeout(() => set(false), 1300)
       }}
@@ -100,6 +106,7 @@ export function Modal({ title, close, children, wide = false }) {
   }, [])
   return (
     <dialog
+      aria-label={title}
       className={wide ? 'wide' : ''}
       ref={ref}
       onCancel={close}
@@ -244,8 +251,8 @@ export function ModeInfo({ mode }) {
             '仅查看文件和 Git 历史，禁止写入和命令。',
           ),
           smart: t(
-            'Approve the first write to each file per turn and every shell command.',
-            '每轮首次写入每个文件及每条命令均需批准。',
+            'Routine workspace and GPU checks run automatically. Approve the first edit to each file per turn and other commands.',
+            '常规工作区和 GPU 检查自动执行。每轮首次写入每个文件及其他命令需批准。',
           ),
           ask: t('Approve every file write and shell command.', '每次文件写入及命令都需批准。'),
           full: t(

@@ -8,36 +8,51 @@ Start xInfer with a trusted project directory and a separate history directory. 
   --server 127.0.0.1:8000
 ```
 
-Open the private URL printed at startup. The browser removes its secret fragment from the address bar and stores the bearer token in session storage. A restart generates a new URL. Protect terminal output and service logs. Anyone with the URL can change permissions and run commands as the service account.
+Open the highlighted **Agent UI** link immediately below the Chat UI link. The default listener prints the LAN link first and the loopback link second. Both include the same required access token in the URL fragment (`#token=…`). The browser removes its secret fragment from the address bar and stores the bearer token in session storage. A restart generates a new URL. Protect terminal output and service logs. Anyone with the URL can change permissions and run commands as the service account.
 
 | Port | Role | Access |
 | --- | --- | --- |
 | API port, default 8000 | Inference API | Existing API access rules. Agent mode defaults to loopback. |
 | API port + 1 | Existing chat UI, linked from Chat | rustchatui listens on all interfaces. Firewall this port on shared networks. |
-| API port + 2 | Agent, statistics, logs and settings | IPv4 loopback. Private API routes require the operator bearer token. |
+| API port + 2 | Agent, statistics, logs and settings | All IPv4 interfaces by default. Private API routes require the operator bearer token. |
 | Operator-selected address | Optional executor service | Off by default. Uses HTTPS and a separate pairing credential. |
 
-For a remote browser, forward the agent and chat ports over SSH using the same local port numbers. The private URL uses loopback. Agent mode requires TCP. Standalone `--ui-server` works as before.
+The agent uses HTTP. Limit access to trusted networks. Use `--agent-bind 127.0.0.1` to restrict the agent to loopback, or supply a specific local IPv4 address. For an SSH tunnel, bind the agent to loopback and forward the required ports. Protect the chat listener separately.
+
+The agent calls the model API from the server. The Chat shortcut opens port + 1 on the browser's current host. Chat makes API requests from the browser, so remote chat also requires a reachable inference API. To enable that on a trusted network, replace `--server 127.0.0.1:8000` with `--server <LAN-IP>:8000`. The agent token covers only the agent routes. Agent mode requires TCP. Standalone `--ui-server` works as before.
+
+## Activity log
+
+Open **Logs** to see the most recent 150 matching events. The chart counts only the events currently displayed. Search the recorded message or select an event type. Expand a row to inspect and copy the original record. API timings measure time to response headers. Inference rows show time to first token and decode speed.
+
+Use **Pause** to freeze the list. Loading **Older events** also pauses live updates. **Resume** returns to the latest matching page.
 
 ## Sessions and actions
 
 1. Choose Local or a paired executor and a project directory beneath that executor's root. Both stay fixed for that session. Start another session to change them. Use separate working copies for simultaneous edits.
 2. Session settings provide Engineer, Reviewer and Planner prompts. Edit the prompt or session name between turns. The permission selector controls actual capabilities independently of prompt wording.
-3. Send instructions. Expand a tool row for the arguments and result. Clicking a file revision opens its recorded diff. The workspace panel shows the current repository, including changes made outside xInfer.
+3. Send instructions. Each sequence of calls between messages appears as one group. Expand it to see individual arguments, approvals, results and diffs. A pending approval stays visible even with the group closed. Clicking a file revision opens its recorded diff. The workspace panel shows the current repository, including changes made outside xInfer.
 4. While the agent works, send **Steer** to redirect it. Steering interrupts generation, supersedes outstanding approval and skips remaining calls in that batch. A tool already executing may finish. Stop cancels the turn. Neither operation rolls back changes. Inspect the working tree after interruption.
-5. Verify the tool results and tests. A model may claim completion without performing an edit. The footer counts successful tools and recorded file revisions. Commands can also change files directly.
-6. Use the sidebar to review staged and unstaged changes, stage or unstage a file, commit the index, inspect recent commits, create a branch or switch local branches. Commit includes everything already staged. Branch changes require a clean tree. Git operations apply to the entire repository within the executor root. Linked worktrees and bare repositories are unsupported. The built-in Git commands disable hooks and commit signing.
+5. Use the trash icon beside a saved session or open **Session settings** and choose **Delete**. Confirm the title, directory and timestamp. Stop active sessions first. Deletion removes the conversation and tool history. Workspace files, server logs and usage statistics remain.
+6. Verify the tool results and tests. A model may claim completion without performing an edit. The footer counts successful tools and recorded file revisions. Commands can also change files directly.
+7. Use the sidebar to review staged and unstaged changes, stage or unstage a file, commit the index, inspect recent commits, create a branch or switch local branches. Commit includes everything already staged. Branch changes require a clean tree. Git operations apply to the entire repository within the executor root. Linked worktrees and bare repositories are unsupported. The built-in Git commands disable hooks and commit signing.
 
 | Mode | File tools | Local shell |
 | --- | --- | --- |
 | Read only | List, read, search, inspect Git | Unavailable |
 | Ask to write | Approve every change | Approve each command |
-| Smart, default | Approve first change per path in a turn. Steering clears approvals. | Approve each command |
+| Smart, default | Approve first change per path in a turn. Steering clears per-file grants. | Recognized inspections run automatically. Approve other commands. |
 | Full access | Automatic | Automatic |
+
+Choose **Allow once** for the proposed action, or use the arrow beside it and select **Allow for this session**. This grants Full access to that session immediately, including the pending action, future turns and reopens. Change the permission selector between turns to revoke it. Other sessions keep their own modes. Executor-side restrictions still apply.
+
+Smart mode handles a restricted set of local inspections directly, without passing the submitted text to a shell. These include workspace file listings, file previews, simple filename searches, Git status, log and diff, and GPU status. Filters such as `head` and literal `grep` are supported for selected commands. External paths, interpreters, project builds, arbitrary pipelines and unrecognized commands require approval.
 
 Shell commands use `sh -c` and have the operating system permissions of xInfer, including access outside the project. The file tool path checks do not sandbox shell commands. Review generated code before approving tests. Do not expose secrets, private keys or untrusted repositories to this service. Git project and global configuration, including filters, must be trusted.
 
-File tools accept relative UTF-8 paths and text files up to 1 MiB. They reject parent traversal, symlinks and Git metadata paths. Large outputs and diffs are truncated. Commands have a 60-second timeout. Approvals expire after 15 minutes. Each turn allows 48 inference steps with up to 16 calls per batch and 4,096 generated tokens per step. One turn runs per session with up to 16 active sessions. Local tools serialize across sessions. The model context uses recent history, capped at 192 messages or about 1 MiB, and drops older exchanges when nearing the context limit. Saved transcripts remain available independently. Interrupted calls are never replayed automatically.
+For local test servers on Unix, the system prompt instructs the model to use `start_process` with a foreground command. The executor keeps one process group alive across calls in that turn and captures the last 8 KiB of output. The model can use `process_status` to check startup logs, probe readiness and run tests with `run`, then use `stop_process`. Stopping or ending the turn also cleans up the group. The time limit is 15 minutes. Ordinary `run` calls clean up their process group on return, including commands launched with `&` or `nohup`. Their timeout defaults to 60 seconds and can be raised to 600 seconds with `timeout_seconds`.
+
+File tools accept relative UTF-8 paths and text files up to 1 MiB. They reject parent traversal, symlinks and Git metadata paths. Large reads return a continuation offset that respects UTF-8 boundaries. A repeated read without an offset continues the previous partial read. File edits, commands and steering reset this state. Other large outputs and diffs are truncated. Approvals expire after 15 minutes. Each turn allows 48 tool-enabled steps with up to 16 calls per batch and 4,096 generated tokens per step. Duplicate requests are skipped. After two consecutive batches of duplicates or the step limit, the agent requests a final answer with tools disabled. One turn runs per session with up to 16 active sessions. Local tools serialize across sessions. The model context uses recent history, capped at 192 messages or about 1 MiB, and drops older exchanges when nearing the context limit. Saved transcripts remain available independently. Interrupted calls are never replayed automatically.
 
 ## Pair two xInfer instances
 

@@ -376,9 +376,35 @@ kbd {
 .sessions p {
   padding: 10px;
 }
+.sessionRow {
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  border-radius: 9px;
+}
+.sessionRow:hover {
+  background: var(--hover);
+}
+.sessionRow .icon {
+  flex: none;
+  width: 34px;
+  height: 34px;
+}
+.sessionRow .icon svg {
+  width: 15px;
+}
+.sessionRow .icon:enabled:is(:hover, :focus-visible) {
+  background: var(--minus);
+  color: var(--red);
+}
+.sessionRow .icon:focus-visible {
+  outline-offset: -2px;
+}
 .session {
   display: flex;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
+  color: inherit;
   gap: 10px;
   font-size: 13px;
   padding: 9px 10px;
@@ -877,8 +903,7 @@ details > pre,
 }
 .bad,
 .changes em,
-.event.error,
-.logs .error {
+.event.error {
   color: var(--red);
 }
 .changes {
@@ -1222,25 +1247,6 @@ th {
   color: var(--fg);
   box-shadow: 0 1px 4px #1325200d;
 }
-.logs {
-  padding: 4px 15px;
-}
-.logs > div {
-  display: grid;
-  align-items: baseline;
-  grid-template-columns: 82px 74px auto;
-  gap: 10px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--border);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-.logs b {
-  color: var(--accent);
-}
-.logs .inference {
-  color: var(--secret);
-}
 .settings {
   max-width: 790px;
 }
@@ -1342,6 +1348,9 @@ dialog > div {
 dialog::backdrop {
   background: #0b181741;
   backdrop-filter: blur(5px);
+}
+.deleteActions {
+  margin-top: 20px;
 }
 .modal-header {
   margin-bottom: 20px;
@@ -1457,6 +1466,10 @@ dialog.wide {
   .brand .icon {
     margin-left: auto;
   }
+  .sessionRow .icon {
+    width: 42px;
+    height: 42px;
+  }
   .drawer .rail {
     display: flex;
     position: absolute;
@@ -1565,13 +1578,6 @@ dialog.wide {
   .segments button {
     padding: 5px 7px;
   }
-  .logs > div {
-    grid-template-columns: 62px 62px auto;
-  }
-  .logs code,
-  .logs time {
-    font-size: 11px;
-  }
   .plot {
     overflow: auto;
   }
@@ -1625,4 +1631,123 @@ dialog.wide {
 }
 .segments {
   flex-wrap: wrap;
+}
+.toolgroup {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+  margin: 12px 0;
+  overflow: hidden;
+  animation: arrive 0.18s;
+}
+.grouphead {
+  width: 100%;
+  padding: 11px 13px;
+  color: var(--muted);
+  font-size: 12px;
+  justify-content: flex-start;
+  gap: 9px;
+}
+.grouphead strong {
+  color: var(--fg);
+}
+.toolcount {
+  background: var(--rail);
+  padding: 3px 8px;
+  border-radius: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.grouphead > :not(.groupdetail) {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.groupdetail {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+.grouphead svg:last-child {
+  margin-left: auto;
+  transition: transform 0.2s;
+}
+.grouphead[aria-expanded='true'] svg:last-child {
+  transform: rotate(180deg);
+}
+.livegroup .grouphead strong,
+.livegroup .grouphead > svg:first-child {
+  color: var(--accent);
+}
+.groupbody {
+  border-top: 1px solid var(--border);
+  padding: 3px 9px;
+}
+.groupbody .tool:not(.pending) {
+  border-color: transparent;
+  margin: 0;
+}
+.groupbody .tool + .tool:not(.pending) {
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+}
+.toolgroup > .tool.pending {
+  margin: 0 8px 8px;
+}
+@media (max-width: 640px) {
+  .grouphead {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .groupdetail {
+    display: none;
+  }
+  .groupbody {
+    padding: 2px;
+  }
+  .tool summary {
+    gap: 4px;
+    padding: 9px 6px;
+  }
+}
+.allowSplit {
+  display: flex;
+  gap: 1px;
+}
+.allowSplit .primary:first-child {
+  border-radius: 9px 0 0 9px;
+}
+.allowSplit .primary:last-child {
+  border-radius: 0 9px 9px 0;
+  padding-inline: 8px;
+}
+.allowSplit [aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+.approvalOptions {
+  display: grid;
+  gap: 3px;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  margin: 10px 0 0 auto;
+  max-width: 390px;
+  animation: arrive 0.16s;
+}
+.approvalOptions button {
+  align-items: flex-start;
+  text-align: left;
+  justify-content: flex-start;
+}
+.approvalOptions svg {
+  color: var(--accent);
+  margin-top: 2px;
+}
+.approvalOptions small {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+  margin-top: 3px;
 }

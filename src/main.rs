@@ -273,6 +273,7 @@ async fn main() -> Result<()> {
         Some(
             xinfer::agent::prepare(
                 server_addr.as_ref().unwrap(),
+                args.agent_bind,
                 args.agent_root,
                 args.agent_data,
             )

@@ -841,9 +841,13 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub ui_server: bool, //Start the web chat
 
-    /// Start the private agent workspace and statistics UI (API port + 2) and chat (API port + 1)
+    /// Start the token-protected agent workspace and statistics UI (API port + 2) and chat (API port + 1)
     #[arg(long, conflicts_with_all = ["pd_server", "interactive", "batch"])]
     pub agent: bool,
+
+    /// Agent workspace IPv4 bind address. Use 127.0.0.1 for local access only.
+    #[arg(long, requires = "agent", default_value = "0.0.0.0")]
+    pub agent_bind: Ipv4Addr,
 
     /// Trusted workspace directory for the local executor (defaults to the current directory)
     #[arg(long, requires = "agent")]
@@ -2132,6 +2136,25 @@ mod tests {
                 .and_then(|v| v.as_u64()),
             Some(192),
             "reasoning_tokens should round-trip under completion_tokens_details, got: {value}",
+        );
+    }
+
+    #[test]
+    fn agent_listens_on_all_interfaces_unless_overridden() {
+        let args = Args::try_parse_from(["xinfer", "--m", "test", "--agent"]).unwrap();
+        assert_eq!(args.agent_bind, Ipv4Addr::UNSPECIFIED);
+        let local = Args::try_parse_from([
+            "xinfer",
+            "--m",
+            "test",
+            "--agent",
+            "--agent-bind",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(local.agent_bind, Ipv4Addr::LOCALHOST);
+        assert!(
+            Args::try_parse_from(["xinfer", "--m", "test", "--agent-bind", "127.0.0.1"]).is_err()
         );
     }
 
