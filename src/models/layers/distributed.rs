@@ -228,7 +228,9 @@ impl MergedParallelColumnLinear {
         bias: Option<Tensor>,
         output_splits: Vec<usize>,
     ) -> Result<Self> {
-        let tp_linear = TensorParallelColumnLinear { linear: qlinear };
+        let tp_linear = TensorParallelColumnLinear {
+            linear: qlinear.repack_gguf()?,
+        };
         Ok(Self {
             linears: vec![tp_linear],
             biases: vec![bias],
@@ -845,22 +847,13 @@ impl MergedParallelColumnLinear {
         quant: &Option<String>,
         dtype: DType,
     ) -> Result<Self> {
-        let is_fp8_quant = if let Some(cfg) = quant_cfg {
-            cfg.quant_method == "fp8"
-        } else {
-            false
-        };
-
-        let is_nvfp4_quant = if let Some(cfg) = quant_cfg {
-            cfg.quant_method == "nvfp4"
-        } else {
-            false
-        };
-        let is_mxfp4_quant = if let Some(cfg) = quant_cfg {
-            cfg.quant_method == "mxfp4"
-        } else {
-            false
-        };
+        let quant_cfg = quant_cfg
+            .as_ref()
+            .filter(|cfg| cfg.quant_method != "fp8" || !cfg.should_skip_module(vb.module_path()));
+        let method = quant_cfg.map(|cfg| cfg.quant_method.as_str());
+        let is_fp8_quant = method == Some("fp8");
+        let is_nvfp4_quant = method == Some("nvfp4");
+        let is_mxfp4_quant = method == Some("mxfp4");
 
         if vb.is_qvar_builder() {
             candle_core::bail!(
@@ -893,24 +886,13 @@ impl MergedParallelColumnLinear {
                             chunk_dim
                         );
                     }
-                    let quant_cfg = quant_cfg.as_ref().ok_or_else(|| {
+                    let quant_cfg = quant_cfg.ok_or_else(|| {
                         candle_core::Error::Msg(
                             "FP8 merged chunk loading requires quantization config".to_string(),
                         )
                     })?;
 
-                    let mut block_size = quant_cfg
-                        .weight_block_size
-                        .clone()
-                        .unwrap_or(vec![128, 128]);
-                    if block_size.len() != 2 {
-                        candle_core::bail!("LnFp8: weight_block_size must have 2 elements");
-                    }
-                    let by = block_size[0];
-                    let bx = block_size[1];
-                    if by == 0 || bx == 0 {
-                        candle_core::bail!("LnFp8: invalid zero in weight_block_size");
-                    }
+                    let mut block_size = quant_cfg.fp8_block_size(in_dim)?;
 
                     let weight = v
                         .get_with_hints_dtype(
@@ -1101,7 +1083,7 @@ impl MergedParallelColumnLinear {
                         );
                     }
 
-                    let is_mlx = quant_cfg.as_ref().map_or(false, |c| c.is_mlx_nvfp4);
+                    let is_mlx = quant_cfg.is_some_and(|c| c.is_mlx_nvfp4);
                     let pack_factor = 2; // 2 FP4 values per byte
                     let blocks = if is_mlx {
                         // MLX: weight is U32 [out_dim, in_dim/8], repack to U8 on GPU
@@ -1456,7 +1438,7 @@ impl TensorParallelRowLinear {
             quant,
             dtype,
         )?;
-        Ok(Self::new(linear, comm, dtype))
+        Ok(Self::new(linear.repack_gguf()?, comm, dtype))
     }
 }
 

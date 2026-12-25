@@ -105,6 +105,7 @@ pub trait DecodeStreamTrait: Send + Sync {
 /// a self-referential lifetime.
 #[derive(Default)]
 struct StreamDecoder {
+    recipient: Option<crate::utils::muse_chat::RecipientDecoder>,
     ids: Vec<u32>,
     prefix: String,
     prefix_index: usize,
@@ -116,7 +117,7 @@ impl StreamDecoder {
         tokenizer: &tokenizers::Tokenizer,
         id: u32,
     ) -> candle_core::Result<Option<String>> {
-        tokenizers::tokenizer::step_decode_stream(
+        let text = tokenizers::tokenizer::step_decode_stream(
             tokenizer,
             id,
             false,
@@ -124,7 +125,14 @@ impl StreamDecoder {
             &mut self.prefix,
             &mut self.prefix_index,
         )
-        .map_err(candle_core::Error::wrap)
+        .map_err(candle_core::Error::wrap)?;
+        match (&mut self.recipient, text) {
+            (Some(decoder), Some(chunk)) => {
+                let body = decoder.push(&chunk);
+                Ok((!body.is_empty()).then_some(body))
+            }
+            (_, text) => Ok(text),
+        }
     }
 }
 

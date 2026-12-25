@@ -81,7 +81,7 @@ impl Qwen3VLForConditionalGeneration {
 
         if let Some(cfg) = try_parse_multimodal_extra_config(config)? {
             if let Some(mut qcfg) = cfg.quantization_config.clone() {
-                qcfg.normalize_compressed_tensors();
+                qcfg.normalize_compressed_tensors()?;
                 config_text.quantization_config = Some(qcfg);
             }
 

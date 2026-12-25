@@ -447,6 +447,9 @@ impl ImageProcessTrait for ImageProcessor {
         prompt: &mut String,
         images: &Vec<DynamicImage>,
     ) -> Result<(Tensor, Vec<(usize, usize)>)> {
+        if matches!(self.cfg.model_type, ModelType::MuseGlimmer) {
+            return crate::models::muse_glimmer::vision::process_images(&self.cfg, prompt, images);
+        }
         let (pixel_values, image_sizes_all) =
             self.preprocess(images).expect("Preprocessing failed");
 
@@ -512,6 +515,7 @@ pub fn get_image_config(
     config: &Config,
 ) -> Result<Option<ImageProcessConfig>> {
     let img_cfg = match model_type {
+        ModelType::MuseGlimmer => return crate::models::muse_glimmer::vision::image_config(config),
         ModelType::Mistral3VL => {
             use crate::models::mistral3_vl::Mistral3Config;
             let Some(extra_config_json) = config.extra_config_json.as_ref() else {

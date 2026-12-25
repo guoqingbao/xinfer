@@ -15,6 +15,7 @@ pub mod heartbeat;
 pub mod image;
 pub mod kv_backend;
 pub mod kvcache_allocator;
+pub(crate) mod muse_chat;
 pub use kv_backend::{CpuKvCache, GpuKvCache, KvCacheBackend};
 pub mod logits_processor;
 pub mod multi_node;
@@ -172,6 +173,7 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
         "qwen35moe" => "Qwen3_5MoeForConditionalGeneration".to_string(),
         "qwen3vl" => "Qwen3VLForConditionalGeneration".to_string(),
         "qwen3vlmoe" => "Qwen3VLMoeForConditionalGeneration".to_string(),
+        "muse-glimmer" => "MuseGlimmerForConditionalGeneration".to_string(),
         "gemma3" => "Gemma3ForConditionalGeneration".to_string(),
         "gemma4" => "Gemma4ForConditionalGeneration".to_string(),
         "mistral3" => "Mistral3ForConditionalGeneration".to_string(),
@@ -549,7 +551,40 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
         None
     };
 
-    let extra_config_json = if arch == "gemma4" {
+    let extra_config_json = if arch == "muse-glimmer" {
+        let pattern = md_get("muse-glimmer.attention.sliding_window_pattern")?.to_vec()?;
+        if pattern.len() != block_count {
+            candle_core::bail!(
+                "Muse Glimmer sliding window pattern must cover all {block_count} layers"
+            );
+        }
+        let sliding = pattern
+            .iter()
+            .map(|v| v.to_bool())
+            .collect::<Result<Vec<_>>>()?;
+        let layer_types: Vec<_> = sliding
+            .iter()
+            .map(|&local| {
+                if local {
+                    "sliding_attention"
+                } else {
+                    "full_attention"
+                }
+            })
+            .collect();
+        let theta: Vec<_> = sliding
+            .iter()
+            .map(|&local| if local { rope_freq_base } else { 0. })
+            .collect();
+        Some(
+            serde_json::json!({
+                "layer_types": layer_types,
+                "layer_rope_theta": theta,
+                "output_multiplier": md_get("muse-glimmer.logit_scale")?.to_f32()?,
+            })
+            .to_string(),
+        )
+    } else if arch == "gemma4" {
         let sw = md_get(format!("{arch}.attention.sliding_window").as_str())
             .and_then(|v| v.to_u32())
             .ok()
@@ -800,6 +835,16 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
         expert_dtype: None,
     };
 
+    if arch == "muse-glimmer" {
+        cfg.attention_bias = Some(false);
+        cfg.sliding_window = _gguf_sliding_window;
+        cfg.final_logit_softcapping =
+            Some(md_get("muse-glimmer.final_logit_softcapping")?.to_f32()? as f64);
+        if let Ok(eot) = md_get("tokenizer.ggml.eot_token_id") {
+            let eot = EosTokenId::Single(eot.to_u32()?);
+            cfg.eos_token_id = cfg.eos_token_id.take().map(|ids| ids.merge_dedup(eot));
+        }
+    }
     if arch == "gemma4" || arch == "gemma3" {
         cfg.hidden_act = candle_nn::Activation::GeluPytorchTanh;
     }
@@ -1045,7 +1090,7 @@ fn merge_multimodal_top_level_config(
         if !qcfg.is_null() {
             let mut parsed = serde_json::from_value::<QuantConfig>(qcfg.clone())
                 .map_err(candle_core::Error::wrap)?;
-            parsed.normalize_compressed_tensors();
+            parsed.normalize_compressed_tensors()?;
             config.quantization_config = Some(parsed);
         }
     }
@@ -1778,7 +1823,7 @@ pub fn init_config_tokenizer(
         }
 
         if let Some(qcfg) = &mut config.quantization_config {
-            qcfg.normalize_compressed_tensors();
+            qcfg.normalize_compressed_tensors()?;
             if let Some(mode) = &qcfg.mode {
                 if mode.eq_ignore_ascii_case("mxfp4") && qcfg.quant_method.is_empty() {
                     panic!(
@@ -1984,6 +2029,11 @@ pub fn init_config_tokenizer(
                 .map(|id| vec![id])
                 .unwrap_or_default();
 
+            if arch_name == "MuseGlimmerForConditionalGeneration" {
+                if let Some(id) = tokenizer.token_to_id("<|eot|>") {
+                    tokenizer_eos_ids.push(id);
+                }
+            }
             if is_gemma4_chat {
                 for token in [
                     config_tokenizer.eot_token.as_ref(),
@@ -2053,7 +2103,17 @@ pub fn init_config_tokenizer(
                 .map(|s| s.as_str())
                 .unwrap_or("");
             if let Some(aux_path) = auxiliary_weight_files.first() {
-                if matches!(
+                if arch_name == "MuseGlimmerForConditionalGeneration" {
+                    let mut file = std::fs::File::open(aux_path)?;
+                    let aux = candle_core::quantized::gguf_file::Content::read(&mut file)?;
+                    config.extra_config_json =
+                        Some(crate::models::muse_glimmer::vision::mmproj_config(
+                            &config,
+                            &aux,
+                            tokenizer.token_to_id("<|patch|>"),
+                        )?);
+                    config.is_multi_model = Some(true);
+                } else if matches!(
                     arch_name,
                     "Qwen3VLForConditionalGeneration"
                         | "Qwen3VLMoeForConditionalGeneration"
@@ -2524,6 +2584,10 @@ pub fn get_arch_rope(
         "Phi3ForCausalLM" | "Phi4ForCausalLM" | "phi3" | "phi4" => {
             (ModelType::Phi4, "<|user|>\n{}<|assistant|>".to_string())
         }
+        "MuseGlimmerForConditionalGeneration" | "MuseGlimmerForCausalLM" | "muse-glimmer" => (
+            ModelType::MuseGlimmer,
+            "<|begin_of_text|><|start|>user<|message|>{}<|eot|><|start|>assistant".to_string(),
+        ),
         "Gemma3ForConditionalGeneration" | "Gemma3ForCausalLM" | "gemma3" => (
             ModelType::Gemma3,
             "<|start_header_id|>user<|end_header_id|>\n\n {} <|eot_id|>".to_string(),

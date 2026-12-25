@@ -308,15 +308,24 @@ impl MLP {
             return Ok(None);
         }
 
-        let is_fp8_quant = quant_cfg
-            .as_ref()
-            .map(|cfg| cfg.quant_method == "fp8")
-            .unwrap_or(false);
-        if let Some(cfg) = quant_cfg {
-            if cfg.quant_method != "fp8" {
+        let fp8_block = if let Some(cfg) = quant_cfg {
+            let projections: &[&str] = if gate_up_merged {
+                &["gate_up_proj"]
+            } else {
+                &["gate_proj", "up_proj"]
+            };
+            if cfg.quant_method != "fp8"
+                || projections.iter().any(|key| {
+                    let v = vb.pp(key);
+                    cfg.should_skip_module(v.module_path()) || v.has_key("input_scale")
+                })
+            {
                 return Ok(None);
             }
-        }
+            Some(cfg.fp8_block_size(hidden_size)?)
+        } else {
+            None
+        };
 
         let gate_shard = if gate_up_merged {
             shard(0, comm.rank(), comm.world_size() * 2)
@@ -331,18 +340,7 @@ impl MLP {
 
         if gate_up_merged {
             let gate_up_vb = vb.pp("gate_up_proj");
-            if is_fp8_quant {
-                let Some(block_size) = quant_cfg
-                    .as_ref()
-                    .and_then(|cfg| cfg.weight_block_size.clone())
-                else {
-                    candle_core::bail!(
-                        "LnFp8: weight_block_size must be configured for packed gate_up"
-                    );
-                };
-                if block_size.len() != 2 {
-                    candle_core::bail!("LnFp8: weight_block_size must have 2 elements");
-                }
+            if let Some(block_size) = fp8_block {
                 let by = block_size[0];
                 let total_out = intermediate_size * 2;
                 let Some((gate_weight, gate_scale)) = Self::try_load_sharded_fp8_weight_scale(
@@ -418,18 +416,7 @@ impl MLP {
 
         let gate_vb = vb.pp("gate_proj");
         let up_vb = vb.pp("up_proj");
-        if is_fp8_quant {
-            let Some(block_size) = quant_cfg
-                .as_ref()
-                .and_then(|cfg| cfg.weight_block_size.clone())
-            else {
-                candle_core::bail!(
-                    "LnFp8: weight_block_size must be configured for packed gate/up"
-                );
-            };
-            if block_size.len() != 2 {
-                candle_core::bail!("LnFp8: weight_block_size must have 2 elements");
-            }
+        if let Some(block_size) = fp8_block {
             let by = block_size[0];
             let Some((gate_weight, gate_scale)) = Self::try_load_sharded_fp8_weight_scale(
                 &gate_vb,

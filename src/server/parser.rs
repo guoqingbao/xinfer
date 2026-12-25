@@ -360,6 +360,14 @@ impl ToolConfig {
                     end_is_special: false,
                 }
             }
+            ModelType::MuseGlimmer => ToolConfig {
+                start_token_ids: start_ids,
+                end_token_ids: end_ids,
+                start_token_str: "<atem:function_calls>".to_string(),
+                end_token_str: "</atem:function_calls>".to_string(),
+                start_is_special: false,
+                end_is_special: false,
+            },
             ModelType::Gemma | ModelType::Gemma3 => {
                 // Gemma 2/3 - uses text-only matching
                 ToolConfig {
@@ -1434,6 +1442,13 @@ impl StreamToolParser {
         }
         let inner = self.buffer[inner_start..inner_end].trim();
 
+        if self.config.start_token_str == "<atem:function_calls>" {
+            return inner.contains("<atem:invoke ")
+                && inner.ends_with("</atem:invoke>")
+                && inner.matches("<atem:parameter ").count()
+                    == inner.matches("</atem:parameter>").count();
+        }
+
         // MiniMax XML style: <minimax:tool_call><invoke name="..."><parameter name="...">...</parameter></invoke></minimax:tool_call>
         if block.contains("<invoke ") || block.contains("<parameter name=") {
             let Some(invoke_start) = block.find("<invoke ") else {
@@ -1537,6 +1552,11 @@ impl StreamToolParser {
     }
 
     pub async fn parse_complete_with_fallback(&self, text: &str) -> Vec<ToolCall> {
+        if self.config.start_token_str == "<atem:function_calls>" {
+            // ATEM uses the same invoke/parameter attributes with an XML namespace.
+            let xml = text.replace("<atem:", "<").replace("</atem:", "</");
+            return parse_minimax_xml_tool_calls(&xml, &self.tools);
+        }
         if self.parse_strategy == "gemma4" {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 Self::parse_gemma4_tool_calls(text)
@@ -1688,7 +1708,9 @@ impl StreamToolParser {
                     "qwen"
                 }
             }
-            ModelType::Gemma | ModelType::Gemma3 | ModelType::Gemma4 => "json",
+            ModelType::Gemma | ModelType::Gemma3 | ModelType::Gemma4 | ModelType::MuseGlimmer => {
+                "json"
+            }
             ModelType::LLaMa4 => "pythonic",
             ModelType::Phi | ModelType::Phi4 => "qwen",
             ModelType::GLM4 | ModelType::GLM4MoE | ModelType::GLM4MoeLite | ModelType::GLM5 => {
@@ -2565,6 +2587,29 @@ mod tests {
         assert!(config.end_token_ids.contains(&200053));
         assert_eq!(config.start_token_str, "<minimax:tool_call>");
         assert_eq!(config.end_token_str, "</minimax:tool_call>");
+    }
+
+    #[tokio::test]
+    async fn muse_glimmer_parses_atem_invocations() {
+        let model = ModelType::MuseGlimmer;
+        let tools = vec![crate::tools::function_tool("weather", "desc").build()];
+        let parser = StreamToolParser::new_with_config(
+            &model,
+            String::new(),
+            ToolConfig::for_model_type(&model),
+            tools,
+            None,
+        );
+        let text = r#"<atem:function_calls><atem:invoke name="weather"><atem:parameter name="city">Beijing</atem:parameter></atem:invoke></atem:function_calls>"#;
+        let calls = parser.parse_complete_with_fallback(text).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "weather");
+        assert!(calls[0]
+            .function
+            .arguments
+            .as_deref()
+            .unwrap()
+            .contains("Beijing"));
     }
 
     #[tokio::test]

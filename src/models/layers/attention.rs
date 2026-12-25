@@ -35,6 +35,7 @@ pub struct Attention {
     num_kv_heads: usize,
     head_dim: usize,
     attn_output_gate: bool,
+    gate_proj: Option<TensorParallelColumnLinear>,
     attn: PagedAttention,
     softcapping: Option<f64>,
     dtype: DType,
@@ -273,26 +274,15 @@ impl Attention {
             vb.pp("v_proj")
         };
 
-        let is_fp8_quant = quant_cfg
-            .as_ref()
-            .map(|cfg| cfg.quant_method == "fp8")
-            .unwrap_or(false);
         if let Some(cfg) = quant_cfg {
-            if cfg.quant_method != "fp8" {
+            if cfg.quant_method != "fp8"
+                || [&q_vb, &k_vb, &v_vb]
+                    .iter()
+                    .any(|v| cfg.should_skip_module(v.module_path()) || v.has_key("input_scale"))
+            {
                 return Ok(None);
             }
-        }
-
-        if is_fp8_quant {
-            let Some(block_size) = quant_cfg
-                .as_ref()
-                .and_then(|cfg| cfg.weight_block_size.clone())
-            else {
-                candle_core::bail!("LnFp8: weight_block_size must be configured for packed qkv");
-            };
-            if block_size.len() != 2 {
-                candle_core::bail!("LnFp8: weight_block_size must have 2 elements");
-            }
+            let block_size = cfg.fp8_block_size(hidden_size)?;
 
             let Some((q_weight, q_scale)) = Self::try_load_sharded_fp8_weight_scale(
                 &q_vb,
@@ -715,6 +705,7 @@ impl Attention {
             num_kv_heads: kv_heads,
             head_dim,
             attn_output_gate,
+            gate_proj: None,
             attn: PagedAttention::new(
                 attention_heads,
                 head_dim,
@@ -733,6 +724,60 @@ impl Attention {
             promote_qk_to_f32: is_qvar_builder || config.higher_precision_required() || qk_l2_norm,
             v_norm_eps,
         })
+    }
+
+    /// Separate, per-channel sigmoid gate projected from the attention input.
+    pub(crate) fn with_output_gate(mut self, gate: TensorParallelColumnLinear) -> Self {
+        self.gate_proj = Some(gate);
+        self
+    }
+
+    pub(crate) fn require_head_norms(&self) -> Result<()> {
+        if self.full_dim_qk_norm || self.q_norm.is_none() || self.k_norm.is_none() {
+            candle_core::bail!("Expected per-head query and key normalization weights");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_head_norms(mut self, q: NormX, k: NormX) -> Self {
+        self.q_norm = Some(q);
+        self.k_norm = Some(k);
+        self.full_dim_qk_norm = false;
+        self
+    }
+
+    fn query_and_gate(
+        &self,
+        xs: &Tensor,
+        q_raw: Tensor,
+        seq_len: usize,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let local_q_dim = self.num_heads * self.head_dim;
+        if self.attn_output_gate {
+            let q_dim = q_raw.dim(1)?;
+            if q_dim != local_q_dim * 2 {
+                candle_core::bail!(
+                    "q_proj output dim mismatch for gated attention, expected {}, got {}",
+                    local_q_dim * 2,
+                    q_dim
+                );
+            }
+            let q_gate = q_raw.reshape((seq_len, self.num_heads, self.head_dim * 2))?;
+            let q = q_gate.narrow(2, 0, self.head_dim)?;
+            let gate = q_gate.narrow(2, self.head_dim, self.head_dim)?;
+            Ok((
+                q.reshape((seq_len, local_q_dim))?,
+                Some(gate.reshape((seq_len, local_q_dim))?),
+            ))
+        } else {
+            Ok((
+                q_raw,
+                self.gate_proj
+                    .as_ref()
+                    .map(|proj| proj.forward(xs))
+                    .transpose()?,
+            ))
+        }
     }
 
     /// Promote Q/K to F32 when needed and apply per-token or per-head RMSNorm before RoPE.
@@ -923,27 +968,7 @@ impl Attention {
             }
         };
 
-        let local_q_dim = self.num_heads * self.head_dim;
-        let (q_linear, gate) = if self.attn_output_gate {
-            let q_dim = q_raw.dim(1)?;
-            if q_dim != local_q_dim * 2 {
-                candle_core::bail!(
-                    "q_proj output dim mismatch for gated attention, expected {}, got {}",
-                    local_q_dim * 2,
-                    q_dim
-                );
-            }
-            let q_gate = q_raw.reshape((seq_len, self.num_heads, self.head_dim * 2))?;
-            let q = q_gate.narrow(2, 0, self.head_dim)?;
-            let gate = q_gate.narrow(2, self.head_dim, self.head_dim)?;
-            (
-                q.reshape((seq_len, local_q_dim))?,
-                Some(gate.reshape((seq_len, local_q_dim))?),
-            )
-        } else {
-            (q_raw, None)
-        };
-
+        let (q_linear, gate) = self.query_and_gate(xs, q_raw, seq_len)?;
         let q = q_linear.reshape((seq_len, self.num_heads, self.head_dim))?;
         let k = k.reshape((seq_len, self.num_kv_heads, self.head_dim))?;
         let v = v.reshape((seq_len, self.num_kv_heads, self.head_dim))?;
@@ -1111,19 +1136,7 @@ impl Attention {
         };
 
         // Handle attn_output_gate (Qwen3.5 uses gated attention: Q proj outputs Q + gate)
-        let local_q_dim = self.num_heads * self.head_dim;
-        let (q_linear, gate) = if self.attn_output_gate {
-            let q_gate = q_raw.reshape((seq_len, self.num_heads, self.head_dim * 2))?;
-            let q = q_gate.narrow(2, 0, self.head_dim)?;
-            let gate = q_gate.narrow(2, self.head_dim, self.head_dim)?;
-            (
-                q.reshape((seq_len, local_q_dim))?,
-                Some(gate.reshape((seq_len, local_q_dim))?),
-            )
-        } else {
-            (q_raw, None)
-        };
-
+        let (q_linear, gate) = self.query_and_gate(xs, q_raw, seq_len)?;
         let q = q_linear.reshape((seq_len, self.num_heads, self.head_dim))?;
         let k = k.reshape((seq_len, self.num_kv_heads, self.head_dim))?;
         let v = v.reshape((seq_len, self.num_kv_heads, self.head_dim))?;

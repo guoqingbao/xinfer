@@ -290,32 +290,26 @@ pub fn rms_norm_sharded(
     is_gemma: bool,
     shard: Shard,
 ) -> Result<NormX> {
-    let (weight, dtype) = match &vb.0 {
-        Either::Left(vb) => {
-            let ws = vb.get_with_hints(size, "weight", shard)?;
-            if ws.dtype() != dtype {
-                (ws.to_dtype(dtype)?, dtype)
-            } else {
-                (ws, dtype)
-            }
-        }
-        Either::Right(vb) => (vb.get(size, "weight")?.dequantize(vb.device())?, DType::F32),
+    let weight = match &vb.0 {
+        Either::Left(vb) => vb.get_with_hints(size, "weight", shard)?.to_dtype(dtype)?,
+        Either::Right(vb) => vb.get(size, "weight")?.dequantize(vb.device())?,
     };
 
     let weight = if is_gemma { (weight + 1.0)? } else { weight };
-    let fused_weight = if weight.dtype() == DType::F32 {
-        Some(weight.clone())
-    } else {
-        None
-    };
-    Ok(NormX {
+    Ok(rms_norm_from_weight(weight, eps))
+}
+
+pub(crate) fn rms_norm_from_weight(weight: Tensor, eps: f64) -> NormX {
+    let dtype = weight.dtype();
+    let fused_weight = (dtype == DType::F32).then(|| weight.clone());
+    NormX {
         norm: Either::Left(RmsNorm::new(weight, eps)),
         v4_weight: None,
         v4_eps: eps as f32,
         dtype,
         fused_weight,
         eps: eps as f32,
-    })
+    }
 }
 
 pub fn layer_norm(

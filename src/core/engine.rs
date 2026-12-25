@@ -205,6 +205,11 @@ impl LLMEngine {
         }
         let (model_type, default_chat_template, is_rope_i) =
             crate::utils::get_arch_rope(&tokenizer, arch.clone())?;
+        let is_rope_i = if matches!(model_type, ModelType::MuseGlimmer) {
+            is_gguf
+        } else {
+            is_rope_i
+        };
         log_info!("Use ROPE interleaved {is_rope_i}");
 
         let is_pd_server = if let Some(p_cfg) = &econfig.pd_config {
@@ -823,7 +828,14 @@ impl LLMEngine {
         }
 
         if *request_type == RequestType::Stream {
-            self.stream_decoders.insert(seq_id, Default::default());
+            self.stream_decoders.insert(
+                seq_id,
+                super::StreamDecoder {
+                    recipient: matches!(self.model_type, ModelType::MuseGlimmer)
+                        .then(Default::default),
+                    ..Default::default()
+                },
+            );
         }
         self.active_requests.insert(seq_id);
         self.work_ready.notify_one();
@@ -1878,9 +1890,8 @@ impl LLMEngine {
                                 stop_sequence,
                             )) => {
                                 let decoded_len = decoded_ids.len();
-                                let decode_output = tokenizer
-                                    .decode(&decoded_ids, true)
-                                    .map_err(|e| candle_core::Error::msg(e.to_string()))?;
+                                let decode_output =
+                                    crate::utils::muse_chat::decode(&tokenizer, &decoded_ids)?;
 
                                 output = Some(GenerationOutput {
                                     seq_id,
