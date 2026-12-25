@@ -164,7 +164,7 @@ XINFER_MOE_OFFLOAD=0.2 xinfer \
 * ✅ Qwen3.5/3.6/3.8 Dense/MoE 系列（27B、35B、122B、397B、多模态）
 * ✅ Qwen3.8-Next 系列
 * ✅ Qwen4（Dense/MoE系列、27B、35B, QSA 注意力和 PLE）
-* ✅ [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)（文本和图像，支持 Safetensors 和 [GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)）。使用 GGUF 处理图像时需要配套的 `mmproj` 文件。
+* ✅ Muse-Glimmer-1.5-30B（文本和图像，支持 Safetensors 和 GGUF）
 * ✅ Mistral v1、v2
 * ✅ Mistral-3-VL Reasoning（3B、8B、14B、多模态）
 * ✅ GLM4（0414 版本）
@@ -325,7 +325,7 @@ xinfer --m unsloth/Qwen3.5-27B-GGUF --f Qwen3.5-27B-Q4_K_M.gguf
 xinfer --d 0,1 --m /path/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf
 
 # Muse Glimmer 文本推理（单卡 CUDA）
-xinfer --m /path/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf --dtype f16 --max-model-len 4096
+xinfer --m /path/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
 
 # 本地 GGUF 文件夹
 xinfer --d 0,1,2,3 --m /path/to/Qwen3.5-122B-A10B-GGUF/Q3_K_M
