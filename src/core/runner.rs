@@ -555,10 +555,8 @@ impl ModelRunner {
             use interprocess::TryClone;
             send_local(
                 &mut vec![s.try_clone()?],
-                &MessageType::InitAck(true),
-                false,
-            )?;
-            let msg = receive_local(&mut s.try_clone()?, true)?;
+                &MessageType::InitAck(true))?;
+            let msg = receive_local(&mut s.try_clone()?)?;
             if let MessageType::UsableMemoryLeft(ecfg) = msg {
                 *econfig = ecfg.clone(); // Update Engine config
             }
