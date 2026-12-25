@@ -129,8 +129,6 @@ XINFER_MOE_OFFLOAD=0.2 xinfer \
 | **Gemma4-26B-A4B** | NVFP4 | **26B (MoE)** | **137.23** tokens/s (**RTX 5090**), **88.50** tokens/s (**Hopper, Software FP4**) |
 | **MiniMax-M2.5** | NVFP4 | **229B (MoE)** | **64.50** tokens/s (**Hopper, Software FP4, TP=2**) |
 
-Muse Glimmer 使用 FP16 KV 缓存，单请求生成 512 个 token。输入 1,024 个 token 时，预填充速度为 **3,864.15 tokens/s**，解码速度为 **61.80 tokens/s**。输入 2,560 个 token 时，分别为 **4,413.79** 和 **61.84 tokens/s**。以上均为预热后三次测试的中位数。
-
 <details>
 <summary><b>Apple Silicon (M4)</b></summary>
 

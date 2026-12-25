@@ -130,8 +130,6 @@ Add `--kvcache-dtype` to compress KV cache and extend context length:
 | **Gemma4-26B-A4B** | NVFP4 | **26B (MoE)** | **137.23** tokens/s (**RTX 5090**), **88.50** tokens/s (**Hopper, Software FP4**) |
 | **MiniMax-M2.5** | NVFP4 | **229B (MoE)** | **64.50** tokens/s (**Hopper, Software FP4, TP=2**) |
 
-With an FP16 KV cache, Muse Glimmer processed a 1,024-token prompt at **3,864.15 tokens/s** and decoded at **61.80 tokens/s**. At 2,560 input tokens, prefill reached **4,413.79 tokens/s** and decode reached **61.84 tokens/s**. Each rate is the median of three single-request runs after warmup, with 512 generated tokens per run.
-
 <details>
 <summary><b>Apple Silicon (M4)</b></summary>
 
