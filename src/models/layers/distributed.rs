@@ -1930,3 +1930,43 @@ impl VocabParallelLinear {
         Ok(logits)
     }
 }
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn gated_swiglu_preserves_projection_and_row_bias() -> Result<()> {
+    use super::linear::Linear as Dense;
+    let Ok(dev) = candle_core::Device::new_cuda(0) else {
+        return Ok(());
+    };
+    if attention_rs::cuda_utils::sm_version(dev.as_cuda_device()?).unwrap_or(0) < 80 {
+        return Ok(());
+    }
+    let zeros = |shape| Tensor::zeros(shape, DType::BF16, &dev);
+    let x = zeros((1, 64))?;
+    let gate = TensorParallelColumnLinear::new(Linear::Linear(Dense::new(zeros((32, 64))?, None)));
+    let router = Linear::Linear(Dense::new(zeros((1, 64))?, None));
+    let mut down = TensorParallelRowLinear {
+        linear: Linear::Linear(Dense::new(zeros((64, 32))?, None)),
+        #[cfg(feature = "nccl")]
+        all_reduce: None,
+        bias: None,
+        dtype: DType::BF16,
+    };
+    let run = |row: &TensorParallelRowLinear,
+               gate: &TensorParallelColumnLinear,
+               router: &Linear| { row.try_gated_swiglu(&x, gate, gate, router) };
+    assert!(run(&down, &gate, &router)?.is_some());
+    let biased_router = Linear::Linear(Dense::new(
+        zeros((1, 64))?,
+        Some(Tensor::ones(1, DType::BF16, &dev)?),
+    ));
+    assert!(run(&down, &gate, &biased_router)?.is_none());
+    let biased_gate = TensorParallelColumnLinear::new(Linear::Linear(Dense::new(
+        zeros((32, 64))?,
+        Some(Tensor::ones(32, DType::BF16, &dev)?),
+    )));
+    assert!(run(&down, &biased_gate, &router)?.is_none());
+    down.bias = Some(Tensor::ones(64, DType::BF16, &dev)?);
+    assert!(run(&down, &gate, &router)?.is_none());
+    Ok(())
+}
