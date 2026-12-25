@@ -75,7 +75,7 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument(
         "--single", action="store_true",
-        help="Alternate short and 1K Qwen4 prompts with 96 greedy output tokens",
+        help="Measure one request at a time with a roughly 1K prompt and 512 greedy output tokens",
     )
     args = parser.parse_args()
     if args.runs < 1:
@@ -85,7 +85,7 @@ def main():
     response.raise_for_status()
     model = response.json()["data"][0]["id"]
     if args.single:
-        cases = [(1, 96, 0, repeats) for repeats in (5, 100)]
+        cases = [(1, 512, 0, 100)]
         warmups = cases
     else:
         warmups = [(1, 8, 0), (8, 8, 0.8), (1, 2, 0, 200)]

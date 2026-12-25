@@ -1,35 +1,43 @@
 # Performance Benchmarks
 
-This document contains detailed performance benchmarks for xInfer across different hardware platforms.
-
 ## 🚀 CUDA Performance
 
-> Tested on **V100-32G**, **A100-40G**, **Hopper-80G** and **RTX 5090**
+### Single-request prefill and decode
 
-### Qwen4 single-request performance
+Each full model ran separately on one 80 GB Hopper PCIe GPU with CUDA 13.0.
+The release build used xInfer `580e7f5` and attention.rs `e29cf75`.
+Each request generated **512 tokens** with greedy decoding and prefix caching
+disabled. Input counts vary because each model applies its own chat template
+and tokenizer.
 
-One 80 GB PCIe GPU with compute capability 9.0 ran both formats separately
-using CUDA 13.0, BF16 activations, CUDA graphs and default precision. The
-baseline used xInfer `e996a59` and attention.rs `eddc50f`. The updated build
-used xInfer `a0f0897` and attention.rs `eaee31a`. Each value is the median
-of three requests after one warmup per prompt length, with prefix caching
-disabled and 96 greedy output tokens. Prefill and decode rates are from the server logs.
+| Model | Weight format | Input tokens | Prefill (tok/s) | Decode (tok/s) |
+|---|---|---:|---:|---:|
+| Qwen4-35B-A3B | FP8 | 1,024 | 8,982.46 | 119.74 |
+| Qwen4-35B-A3B | GGUF UD-Q4_K_XL | 1,024 | 5,361.26 | 118.24 |
+| Qwen3.8-27B | FP8 | 1,024 | 5,851.43 | 52.37 |
+| Qwen3.8-27B | GGUF Q4_K_M | 1,024 | 2,994.15 | 68.88 |
+| Qwen3.6-35B-A3B | FP8 | 1,024 | 11,906.98 | 151.84 |
+| Qwen3.5-35B-A3B | GGUF Q3_K_M | 1,024 | 3,953.67 | 135.31 |
+| GLM-4.7-Flash | NVFP4 | 1,019 | 1,662.32 | 103.00 |
+| Gemma-4-26B-A4B-it | NVFP4 | 1,029 | 1,628.16 | 88.50 |
+| Gemma-4-31B-it | ISQ Q4K | 1,029 | 2,715.04 | 41.60 |
+| Ministral-3-3B-Reasoning-2512 | ISQ Q4K | 1,141 | 21,129.63 | 257.93 |
 
-| Qwen4-35B-A3B | Input tokens | Prefill before (tok/s) | Prefill after (tok/s) | Decode before (tok/s) | Decode after (tok/s) |
-|---|---:|---:|---:|---:|---:|
-| UD-Q4_K_XL | 74 | 902 | 1,254 | 90.14 | 122.92 |
-| UD-Q4_K_XL | 1024 | 2,977 | 5,361 | 89.05 | 120.75 |
-| FP8 | 74 | 1,682 | 1,682 | 91.08 | 122.45 |
-| FP8 | 1024 | 7,111 | 9,062 | 89.64 | 121.06 |
+Prefill and decode rates are separate medians over three requests after
+one warmup. The NVFP4 models used software FP4 on Hopper.
+The [per-request CSV](../bench/xinfer-512-server-runs.csv)
+contains the prompt lengths and both rates for all 33 runs, including the
+[12-layer DeepSeek diagnostic](#deepseek-v4-flash-memory-and-measurement).
 
-Both versions returned the expected numbers for 24 multiplication prompts
-and eight passcode retrieval prompts per format. The retrieval prompts
+Both Qwen4 formats also returned the expected numbers for 24 multiplication
+prompts and eight passcode retrieval prompts each. The retrieval prompts
 covered 2,009 to 3,039 tokens. The check ignored surrounding whitespace,
-Markdown emphasis and thousands separators. Formatting differed between
-builds. These checks do not measure general model accuracy.
+Markdown emphasis and thousands separators.
 
-To reproduce, set `MODEL` to the first UD-Q4_K_XL GGUF shard or the FP8
-checkpoint directory and start the server.
+#### Reproduce the measurements
+
+Set `MODEL` to the checkpoint directory or the first GGUF shard. For the
+two ISQ rows, use the BF16 checkpoint and add `--isq q4k` to the server command.
 
 ```bash
 cargo build --release --locked --features cuda,nccl,flashinfer,cutlass
@@ -37,30 +45,43 @@ target/release/xinfer --m "$MODEL" --d 0 --max-model-len 4096 \
   --disable-prefix-cache --server 127.0.0.1:9906
 ```
 
-Run `python3 bench/bench_batch.py --single --runs 3` in another terminal.
-The client includes streaming overhead. Its decode rate counts tokens
-after the first visible token. Use the per-sequence `Prompt` and `Decoded`
-lines in the server log to compare with the table.
+Run the [streaming benchmark](../bench/bench_batch.py) from this revision
+in another terminal with Python and `requests` installed. The earlier script
+at `580e7f5` used shorter outputs.
+
+```bash
+no_proxy=127.0.0.1 python3 bench/bench_batch.py --single --runs 3
+```
+
+Skip the warmup and take the median of the three `Prompt` rates and the
+three `Decoded` rates in the server log separately. The client reports
+streaming latency and counts decode tokens after the first visible token,
+so its rates can differ from the table.
 
 ### DeepSeek V4 Flash memory and measurement
 
-On two 80 GB devices the full checkpoint leaves little room for KV pages. Start with
-one sequence, a 1,024-token prefill chunk and a fraction of the remaining
-memory. Check the reported GPU block count and token capacity before
-increasing the request length or concurrency.
+The single-GPU diagnostic used the first 12 of 43 layers with their original
+compression ratios. Its rates apply only to this reduced checkpoint.
+Full-model throughput remains unverified.
+
+| Model | Weight format | Input tokens | Prefill (tok/s) | Decode (tok/s) |
+|---|---|---:|---:|---:|
+| DeepSeek-V4-Flash (12/43 layers, diagnostic) | MXFP4 experts | 1,018 | 2,526.05 | 127.52 |
+
+The diagnostic used the same 512-token benchmark with `--kv-fraction 0.15`,
+`--prefill-chunk-size 1024` and `--max-num-seqs 1`. Omit `--max-model-len`
+when setting `--kv-fraction`.
+
+For the full checkpoint on two 80 GB GPUs, start with one sequence and
+check the reported KV block count and token capacity before increasing
+the request length or concurrency. The following command starts the server
+for a separate two-GPU run.
 
 ```bash
-MODEL=/data/DeepSeek-V4-Flash
-PROMPT="Write a detailed history of computer programming, beginning with Ada Lovelace."
-target/release/xinfer --m "$MODEL" --d 0,1 --max-num-seqs 1 \
+target/release/xinfer --m /data/DeepSeek-V4-Flash --d 0,1 --max-num-seqs 1 \
   --kv-fraction 0.55 --prefill-chunk-size 1024 --disable-prefix-cache \
-  --temperature 0 --max-tokens 64 --prompts "$PROMPT"
+  --server 127.0.0.1:9906
 ```
-
-For a repeatable comparison, keep the checkpoint, prompt, device count,
-precision and output length fixed. Report the prompt and decode token
-counts with their separate rates. Reduced-layer profiles are useful for
-identifying slow kernels and cannot establish full-model throughput.
 
 ### Qwen4 FP8 batch throughput
 
@@ -131,24 +152,23 @@ target/release/xinfer --m /data/Qwen4-35B-A3B-FP8 --d 1 --max-model-len 4096 \
     --temperature 0 --max-tokens 96
 ```
 
-### Single Request Decoding Speed
+### Other single-request decode results
 
-| Model | Format | Size | Hardware | Decoding Speed |
-|-------|--------|------|----------|----------------|
-| Ministral-3-3B (**Multimodal**) | ISQ (BF16→Q4K) | 3B | A100| **193.67** tokens/s |
-| Qwen3-VL-8B-Instruct (**Multimodal**) | Q8_0 | 8B | A100| **112.51** tokens/s |
-| Llama-3.1-8B | ISQ (BF16→Q4K) | 8B | A100| **133.10** tokens/s |
-| DeepSeek-R1-0528-Qwen3-8B | Q4_K_M | 8B | A100| **139.25** tokens/s |
-| GLM-4-9B-0414 | Q4_K_M | 9B | A100| **77.48** tokens/s |
-| QwQ-32B | Q4_K_M | 32B | A100| **46.02** tokens/s |
-| **Qwen3-30B-A3B** | NVFP4 | **30B (MoE)** | RTX 5090 | **197.29** tokens/s|
+These earlier measurements used different hardware or workloads. The
+512-token protocol above applies only to the runs listed in the CSV.
+
+| Model | Format | Size | Hardware | Decode speed |
+|---|---|---|---|---:|
+| Qwen3-VL-8B-Instruct (**Multimodal**) | Q8_0 | 8B | A100 | **112.51** tokens/s |
+| Llama-3.1-8B | ISQ (BF16→Q4K) | 8B | A100 | **133.10** tokens/s |
+| DeepSeek-R1-0528-Qwen3-8B | Q4_K_M | 8B | A100 | **139.25** tokens/s |
+| GLM-4-9B-0414 | Q4_K_M | 9B | A100 | **77.48** tokens/s |
+| QwQ-32B | Q4_K_M | 32B | A100 | **46.02** tokens/s |
+| **Qwen3-30B-A3B** | NVFP4 | **30B (MoE)** | RTX 5090 | **197.29** tokens/s |
 | **Qwen3-30B-A3B** | NVFP4 | **30B (MoE)** | V100 | **72.86** tokens/s (**Software FP4**) |
 | **Qwen3.5-27B** (**Multimodal**) | Q4_K_M | **27B (Dense)** | Hopper | **49.33** tokens/s |
-| **Qwen3.5-27B/Qwen3.6-27B** | FP8 | **27B (Dense)** | Hopper | **45** tokens/s|
-| **Qwen3.6-35B-A3B** (**Multimodal**) | FP8 | **35B (MoE)** | Hopper | **110** tokens/s |
-| **GLM4.7 Flash** | NVFP4 | **30B (MoE)** | Hopper | **79** tokens/s (**Software FP4**) |
-| **Gemma4-31B** | ISQ (BF16→Q4K) | **31B (Dense)** | Hopper| **47** tokens/s |
-| **Gemma4-26B-A4B** | NVFP4 | **26B (MoE)** | RTX 5090 | **137.23** tokens/s|
+| **Qwen3.5-27B/Qwen3.6-27B** | FP8 | **27B (Dense)** | Hopper | **45** tokens/s |
+| **Gemma4-26B-A4B** | NVFP4 | **26B (MoE)** | RTX 5090 | **137.23** tokens/s |
 | **MiniMax-M2.5** | NVFP4 | **229B (MoE)** | Hopper | **64.50** tokens/s (**Software FP4, TP=2**) |
 
 ### V100 + NVFP4 + TurboQuant (First-Ever)
