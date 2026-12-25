@@ -37,7 +37,11 @@ pub struct Sequence {
     pub token_ids: Vec<u32>,
     pub output_ids: Vec<u32>,
     pub block_table: Vec<u32>,
+    /// Prefill cursor, including chunks computed by this request.
     pub num_cached_tokens: usize,
+    /// Tokens actually reused at allocation, before any chunked prefill.
+    #[serde(default)]
+    pub prefix_hit_tokens: usize,
     pub mamba_prefix_hash: Option<u64>,
     #[serde(skip)]
     pub mamba_prefix_warmup_tokens: Option<usize>,
@@ -176,6 +180,7 @@ impl Sequence {
             output_ids: Vec::new(),
             block_table: Vec::new(),
             num_cached_tokens: 0,
+            prefix_hit_tokens: 0,
             mamba_prefix_hash: None,
             mamba_prefix_warmup_tokens: None,
             // DeepSeek V4: non-final prefill chunks end on native-token boundaries.

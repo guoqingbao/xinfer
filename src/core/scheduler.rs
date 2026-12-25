@@ -835,12 +835,12 @@ impl Scheduler {
                 if is_pd_server {
                     self.print_free_blocks();
                 }
-                finished_counts.push((seq.id, seq.num_cached_tokens));
+                finished_counts.push((seq.id, seq.prefix_hit_tokens));
             }
         }
         for seq in &self.waiting {
             if seq.status == SequenceStatus::Finished {
-                finished_counts.push((seq.id, seq.num_cached_tokens));
+                finished_counts.push((seq.id, seq.prefix_hit_tokens));
             }
         }
         for (seq_id, num_cached_tokens) in finished_counts {
@@ -1321,6 +1321,7 @@ impl Scheduler {
                     success = ret;
                     if success {
                         seq.num_cached_tokens = num_cached_tokens;
+                        seq.prefix_hit_tokens = num_cached_tokens;
                         // Update sequence and move to running
                         // The first token is generated on PD server,
                         // it has been transfered to client, but haven't been send to user
@@ -1397,7 +1398,7 @@ impl Scheduler {
             .chain(self.cached.iter())
             .chain(self.transferred.iter())
             .find(|s| s.id == seq_id)
-            .map(|s| s.num_cached_tokens)
+            .map(|s| s.prefix_hit_tokens)
             .or_else(|| self.finished_cached_tokens.get(&seq_id).copied())
     }
 
