@@ -4,9 +4,11 @@ use crate::models::layers::VarBuilderX;
 use crate::utils::config::QuantConfig;
 use crate::utils::should_skip_fp8_for_module;
 use crate::utils::should_skip_quant_for_module;
+
 #[cfg(feature = "cuda")]
-use attention_rs::gguf_linear::gguf_matmul;
-use attention_rs::gguf_linear::is_native_gguf_dtype;
+use attention_rs::gguf_linear::{
+    gguf_matmul, gguf_prefill, has_gguf_prefill, is_native_gguf_dtype, try_gguf_fp8_prefill,
+};
 use candle_core::quantized::GgmlDType;
 use candle_core::{
     quantized::{QMatMul, QTensor},
@@ -498,6 +500,17 @@ impl QLinear {
     }
 }
 
+#[cfg(feature = "cuda")]
+fn gguf_fp8_prefill() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        matches!(
+            std::env::var("XINFER_GGUF_FP8_PREFILL").as_deref(),
+            Ok("1" | "true")
+        )
+    });
+    *ENABLED
+}
+
 impl Module for QLinear {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         if let Some(wna16) = &self.wna16 {
@@ -508,21 +521,33 @@ impl Module for QLinear {
             } else {
                 x.to_owned()
             };
-            let logical_rows = xs.elem_count() / xs.dim(candle_core::D::Minus1)?;
+            #[cfg(feature = "cuda")]
+            let rows = xs.elem_count() / xs.dim(candle_core::D::Minus1)?;
             let xs = match inner {
-                // Use the packed GGUF kernel for decode-sized CUDA batches.
-                // Metal continues through Candle's quantized matmul.
-                QMatMul::QTensor(weight)
-                    if is_native_gguf_dtype(weight.dtype()) && logical_rows <= 32 =>
+                #[cfg(feature = "cuda")]
+                QMatMul::QTensor(w)
+                    if xs.device().is_cuda()
+                        && rows > 32
+                        && linear_is_prefill()
+                        && has_gguf_prefill(w.dtype()) =>
                 {
-                    #[cfg(feature = "cuda")]
-                    {
-                        gguf_matmul(&xs, weight)?
+                    let fast = if gguf_fp8_prefill() {
+                        try_gguf_fp8_prefill(&xs, w)?
+                    } else {
+                        None
+                    };
+                    match fast {
+                        Some(out) => out,
+                        None => gguf_prefill(&xs, w)?,
                     }
-                    #[cfg(not(feature = "cuda"))]
-                    {
-                        QMatMul::forward(inner, &xs)?
-                    }
+                }
+                #[cfg(feature = "cuda")]
+                QMatMul::QTensor(w)
+                    if xs.device().is_cuda()
+                        && ((rows <= 32 && is_native_gguf_dtype(w.dtype()))
+                            || w.dtype() == GgmlDType::IQ3_S) =>
+                {
+                    gguf_matmul(&xs, w)?
                 }
                 _ => QMatMul::forward(inner, &xs)?,
             };
