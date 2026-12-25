@@ -1663,7 +1663,39 @@ pub fn init_config_tokenizer(
     if !is_gguf {
         let config_path = model_pathes.get_config_filename();
         let mut config: Config = if let Ok(cfg) = is_multi_model(&config_path) {
-            if cfg.text_config.is_some() && cfg.vision_config.is_some() {
+            if matches!(
+                cfg.architectures
+                    .as_deref()
+                    .and_then(ModelType::from_architectures),
+                Some(ModelType::HyV4Flash)
+            ) {
+                if !matches!(
+                    econfig.kvcache_dtype,
+                    crate::utils::config::KvCacheDtype::Auto
+                ) {
+                    candle_core::bail!("Hy4 Flash requires an unquantized latent cache");
+                }
+                let raw =
+                    std::fs::read_to_string(&config_path).map_err(candle_core::Error::wrap)?;
+                let root: serde_json::Value =
+                    serde_json::from_str(&raw).map_err(candle_core::Error::wrap)?;
+                let mut text = cfg.text_config.unwrap_or_else(|| root.clone());
+                // Hy4 has separate rotary parameters for each attention type.
+                if let Some(obj) = text.as_object_mut() {
+                    obj.remove("rope_parameters");
+                }
+                let mut config: Config =
+                    serde_json::from_value(text.clone()).map_err(candle_core::Error::wrap)?;
+                let mut moe: MoEConfig =
+                    serde_json::from_value(text).map_err(candle_core::Error::wrap)?;
+                moe.scoring_func = Some("sigmoid".into());
+                config.moe_cfg = Some(moe);
+                config.architectures = cfg.architectures;
+                config.is_multi_model = Some(cfg.vision_config.is_some());
+                merge_multimodal_top_level_config(&mut config, &root)?;
+                config.extra_config_json = Some(raw);
+                config
+            } else if cfg.text_config.is_some() && cfg.vision_config.is_some() {
                 crate::log_warn!("Multimodel model {:?} detected!", cfg.architectures);
                 let raw_config = std::fs::read(&config_path).map_err(candle_core::Error::wrap)?;
                 let raw_config_json: serde_json::Value =
@@ -2401,6 +2433,9 @@ pub fn is_no_cuda_graph_supprt(architectures: String) -> bool {
         "phi3",
         "phi4",
         "DeepseekV4ForCausalLM",
+        "HYV4FlashForCausalLM",
+        "HYV4FlashForConditionalGeneration",
+        "hy_v4_flash",
     ];
 
     #[cfg(not(feature = "flashinfer"))]
@@ -2584,6 +2619,10 @@ pub fn get_arch_rope(
         "Phi3ForCausalLM" | "Phi4ForCausalLM" | "phi3" | "phi4" => {
             (ModelType::Phi4, "<|user|>\n{}<|assistant|>".to_string())
         }
+        "HYV4FlashForConditionalGeneration" | "HYV4FlashForCausalLM" | "hy_v4_flash" => (
+            ModelType::HyV4Flash,
+            "<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>{}<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>".to_string(),
+        ),
         "MuseGlimmerForConditionalGeneration" | "MuseGlimmerForCausalLM" | "muse-glimmer" => (
             ModelType::MuseGlimmer,
             "<|begin_of_text|><|start|>user<|message|>{}<|eot|><|start|>assistant".to_string(),

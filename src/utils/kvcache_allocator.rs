@@ -554,11 +554,13 @@ impl KVCacheAllocator {
             econfig.kvcache_dtype
         };
 
-        let per_layer_cache_config = match gemma4_per_layer_cache_config(config) {
+        let per_layer_cache_config = match crate::models::hy_v4_flash::cache_layout(config)
+            .or_else(|| gemma4_per_layer_cache_config(config))
+        {
             Some(configs) if configs.len() == num_kv_layers => Some(configs),
             Some(_) => {
                 crate::log_warn!(
-                    "Ignoring Gemma4 heterogeneous KV cache config because it does not match num_kv_layers={}.",
+                    "Ignoring per-layer KV cache config because it does not match num_kv_layers={}.",
                     num_kv_layers
                 );
                 None

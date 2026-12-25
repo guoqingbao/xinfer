@@ -1,5 +1,6 @@
 use crate::models::gemma3::Gemma3ForConditionalGeneration;
 use crate::models::gemma4::Gemma4ForCausalLM;
+use crate::models::hy_v4_flash::HyV4FlashForConditionalGeneration;
 use crate::models::muse_glimmer::MuseGlimmerForConditionalGeneration;
 // src/core/runner.rs
 use crate::models::layers::distributed::Comm;
@@ -189,6 +190,7 @@ pub enum Model {
     GLM5(Arc<DeepSeekForCausalLM>),
     Mistral3VL(Arc<Mistral3ForConditionalGeneration>),
     Gemma3(Arc<Gemma3ForConditionalGeneration>),
+    HyV4Flash(Arc<HyV4FlashForConditionalGeneration>),
     MuseGlimmer(Arc<MuseGlimmerForConditionalGeneration>),
     Gemma4(Arc<Gemma4ForCausalLM>),
     Qwen3VL(Arc<Qwen3VLForConditionalGeneration>),
@@ -471,6 +473,7 @@ impl ModelRunner {
                 GLM5 => DeepSeekForCausalLM,
                 Mistral3VL => Mistral3ForConditionalGeneration,
                 Gemma3 => Gemma3ForConditionalGeneration,
+                HyV4Flash => HyV4FlashForConditionalGeneration,
                 MuseGlimmer => MuseGlimmerForConditionalGeneration,
                 Gemma4 => Gemma4ForCausalLM,
                 Qwen3VL => Qwen3VLForConditionalGeneration,
@@ -499,6 +502,7 @@ impl ModelRunner {
                 GLM5 => EmbedInputs,
                 Mistral3VL => NoneArg,
                 Gemma3 => NoneArg,
+                HyV4Flash => NoneArg,
                 MuseGlimmer => NoneArg,
                 Gemma4 => EmbedInputs,
                 Qwen3VL => NoneArg,
@@ -528,6 +532,7 @@ impl ModelRunner {
                     GLM5 => EmbedInputs,
                     Mistral3VL => NoneArg,
                     Gemma3 => NoneArg,
+                    HyV4Flash => NoneArg,
                     MuseGlimmer => NoneArg,
                     Gemma4 => EmbedInputs,
                     Qwen3VL => NoneArg,
@@ -764,8 +769,8 @@ impl ModelRunner {
             || (config.kvcache_dtype.is_fp8_keys() && !attention_rs::has_flashinfer_fp8_e4m3())
             || has_heterogeneous_head_dim
             || !flashinfer_gqa_supported
-            // V4 never consumes FlashInfer attention; skip its MLA workspace.
-            || matches!(model_type, ModelType::DeepSeekV4);
+            // These models implement their own attention and cache layouts.
+            || matches!(model_type, ModelType::DeepSeekV4 | ModelType::HyV4Flash);
         #[cfg(feature = "flashinfer")]
         let flashinfer_kv_params = if skip_flashinfer_init {
             None
@@ -1300,6 +1305,7 @@ impl ModelRunner {
                     GLM5 => false,
                     Mistral3VL => images,
                     Gemma3 => images,
+                    HyV4Flash => images,
                     MuseGlimmer => images,
                     Gemma4 => false,
                     Qwen3VL => images,
@@ -1367,6 +1373,7 @@ impl ModelRunner {
                 Phi4 => false,
                 GLM4 => false,
                 Gemma3 => None,
+                HyV4Flash => None,
                 MuseGlimmer => None,
                 Gemma4 => false,
                 MiniMax => false,
@@ -1645,13 +1652,16 @@ impl ModelRunner {
         let sequence_ids_vec = seqs.iter().map(|s| s.id()).collect::<Vec<_>>();
         let mamba_slot_mapping = self.prepare_mamba_slot_mapping(&sequence_ids_vec, true)?;
         let sequence_ids = Some(sequence_ids_vec);
-        // Host block tables for V4 hybrid pages (CPU, prepared here — no D2H in forward).
-        let block_tables_host =
-            matches!(self.model, Model::DeepSeekV4(_) | Model::Qwen4(_)).then(|| {
-                seqs.iter()
-                    .map(|s| s.block_table().to_vec())
-                    .collect::<Vec<_>>()
-            });
+        // Keep host block tables for models that address pages directly.
+        let block_tables_host = matches!(
+            self.model,
+            Model::DeepSeekV4(_) | Model::Qwen4(_) | Model::HyV4Flash(_)
+        )
+        .then(|| {
+            seqs.iter()
+                .map(|s| s.block_table().to_vec())
+                .collect::<Vec<_>>()
+        });
 
         let input_metadata = InputMetadata {
             is_prefill: true,
@@ -1856,8 +1866,11 @@ impl ModelRunner {
             mamba_slot_mapping,
             slot_mapping,
             block_tables: Some(block_tables),
-            block_tables_host: matches!(self.model, Model::DeepSeekV4(_) | Model::Qwen4(_))
-                .then(|| active_block_tables.iter().map(|bt| bt.to_vec()).collect()),
+            block_tables_host: matches!(
+                self.model,
+                Model::DeepSeekV4(_) | Model::Qwen4(_) | Model::HyV4Flash(_)
+            )
+            .then(|| active_block_tables.iter().map(|bt| bt.to_vec()).collect()),
             context_lens_host: Some(context_lens_host),
             context_lens: Some(context_lens),
             cu_seqlens_q: None,
@@ -2023,6 +2036,7 @@ impl ModelRunner {
             Model::GLM5(model) => model.get_vocab_size(),
             Model::Mistral3VL(model) => model.get_vocab_size(),
             Model::Gemma3(model) => model.get_vocab_size(),
+            Model::HyV4Flash(model) => model.get_vocab_size(),
             Model::MuseGlimmer(model) => model.get_vocab_size(),
             Model::Gemma4(model) => model.get_vocab_size(),
             Model::Qwen3VL(model) => model.get_vocab_size(),

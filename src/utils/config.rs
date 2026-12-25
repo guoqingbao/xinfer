@@ -973,6 +973,7 @@ pub enum ModelType {
     Gemma,
     Gemma3,
     Gemma4,
+    HyV4Flash,
     MuseGlimmer,
     Phi,
     Phi4,
@@ -1009,6 +1010,9 @@ impl ModelType {
             "LlamaForCausalLM" => Some(ModelType::LLaMa),
             "GemmaForCausalLM" => Some(ModelType::Gemma),
             "Gemma3ForConditionalGeneration" => Some(ModelType::Gemma3),
+            "HYV4FlashForConditionalGeneration" | "HYV4FlashForCausalLM" | "hy_v4_flash" => {
+                Some(ModelType::HyV4Flash)
+            }
             "MuseGlimmerForConditionalGeneration" | "MuseGlimmerForCausalLM" | "muse-glimmer" => {
                 Some(ModelType::MuseGlimmer)
             }

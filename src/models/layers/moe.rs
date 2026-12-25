@@ -324,6 +324,7 @@ fn resolve_packed_gate_up_layout(cfg: &Config) -> Result<PackedGateUpLayout> {
             | "Gemma4ForCausalLM"
             | "HYV4FlashForCausalLM"
             | "HYV4FlashForConditionalGeneration"
+            | "hy_v4_flash"
     ) {
         return Ok(PackedGateUpLayout::InterPacked);
     }
@@ -365,6 +366,7 @@ fn resolve_packed_down_layout(cfg: &Config) -> PackedDownLayout {
             | "Gemma4ForCausalLM"
             | "HYV4FlashForCausalLM"
             | "HYV4FlashForConditionalGeneration"
+            | "hy_v4_flash"
     ) {
         PackedDownLayout::HiddenInter
     } else {

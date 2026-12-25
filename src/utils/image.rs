@@ -36,6 +36,13 @@ pub fn compute_tokens_per_image(
         return Vec::new();
     }
     match cfg.model_type {
+        ModelType::HyV4Flash => {
+            let stride = cfg.patch_size * cfg.spatial_merge_size;
+            image_sizes
+                .iter()
+                .map(|&(h, w)| (h / stride) * (w / stride + 1))
+                .collect()
+        }
         ModelType::Gemma3 => {
             if let Some(tokens) = cfg.mm_tokens_per_image {
                 return vec![tokens; image_sizes.len()];
@@ -447,6 +454,9 @@ impl ImageProcessTrait for ImageProcessor {
         prompt: &mut String,
         images: &Vec<DynamicImage>,
     ) -> Result<(Tensor, Vec<(usize, usize)>)> {
+        if matches!(self.cfg.model_type, ModelType::HyV4Flash) {
+            return crate::models::hy_v4_flash::vision::process_images(&self.cfg, prompt, images);
+        }
         if matches!(self.cfg.model_type, ModelType::MuseGlimmer) {
             return crate::models::muse_glimmer::vision::process_images(&self.cfg, prompt, images);
         }
@@ -515,6 +525,7 @@ pub fn get_image_config(
     config: &Config,
 ) -> Result<Option<ImageProcessConfig>> {
     let img_cfg = match model_type {
+        ModelType::HyV4Flash => return crate::models::hy_v4_flash::vision::image_config(config),
         ModelType::MuseGlimmer => return crate::models::muse_glimmer::vision::image_config(config),
         ModelType::Mistral3VL => {
             use crate::models::mistral3_vl::Mistral3Config;
