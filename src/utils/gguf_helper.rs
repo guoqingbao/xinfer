@@ -438,13 +438,15 @@ pub fn get_gguf_info<R: std::io::Seek + std::io::Read>(
     //token type other than 1 treated as special token
     let mut num_special_tokens = 0;
     if token_types.len() == props.tokens.len() {
-        for i in 0..props.tokens.len() {
-            if token_types[i] != 1i32 {
-                let tk = props.tokens[i].clone();
-                tokenizer.add_special_tokens(&[AddedToken::from(tk.to_string(), true)]);
-                num_special_tokens += 1;
-            }
-        }
+        let special: Vec<_> = props
+            .tokens
+            .iter()
+            .zip(&token_types)
+            .filter(|(_, ty)| **ty != 1)
+            .map(|(tk, _)| AddedToken::from(tk.clone(), true))
+            .collect();
+        num_special_tokens = special.len();
+        tokenizer.add_special_tokens(&special);
     }
 
     crate::log_info!(
@@ -522,6 +524,9 @@ fn bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
     let PropsGGUF { eos, bos, unk, .. } = *p;
 
     let mut bpe = BpeBuilder::new().vocab_and_merges(vocab, merges);
+    if p.pre.as_deref() == Some("inkling2") {
+        bpe = bpe.ignore_merges(true);
+    }
     if let Some(unk) = unk {
         bpe = bpe.unk_token(p.tokens[unk as usize].to_string());
     };
@@ -622,6 +627,11 @@ fn gemma4_bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
 
 fn bpe_pre_tokenizer_regex(pre: Option<&str>) -> &'static str {
     match pre {
+        Some("inkling2") => concat!(
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+            r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+            r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        ),
         Some("qwen35" | "qwen4") => {
             "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
         }

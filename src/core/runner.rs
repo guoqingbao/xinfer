@@ -1,5 +1,6 @@
 use crate::models::gemma3::Gemma3ForConditionalGeneration;
 use crate::models::gemma4::Gemma4ForCausalLM;
+use crate::models::muse_glimmer::MuseGlimmerForConditionalGeneration;
 // src/core/runner.rs
 use crate::models::layers::distributed::Comm;
 use crate::models::layers::linear::set_linear_is_prefill;
@@ -188,6 +189,7 @@ pub enum Model {
     GLM5(Arc<DeepSeekForCausalLM>),
     Mistral3VL(Arc<Mistral3ForConditionalGeneration>),
     Gemma3(Arc<Gemma3ForConditionalGeneration>),
+    MuseGlimmer(Arc<MuseGlimmerForConditionalGeneration>),
     Gemma4(Arc<Gemma4ForCausalLM>),
     Qwen3VL(Arc<Qwen3VLForConditionalGeneration>),
     MiniMax(Arc<MiniMaxForCausalLM>),
@@ -469,6 +471,7 @@ impl ModelRunner {
                 GLM5 => DeepSeekForCausalLM,
                 Mistral3VL => Mistral3ForConditionalGeneration,
                 Gemma3 => Gemma3ForConditionalGeneration,
+                MuseGlimmer => MuseGlimmerForConditionalGeneration,
                 Gemma4 => Gemma4ForCausalLM,
                 Qwen3VL => Qwen3VLForConditionalGeneration,
                 MiniMax => MiniMaxForCausalLM,
@@ -496,6 +499,7 @@ impl ModelRunner {
                 GLM5 => EmbedInputs,
                 Mistral3VL => NoneArg,
                 Gemma3 => NoneArg,
+                MuseGlimmer => NoneArg,
                 Gemma4 => EmbedInputs,
                 Qwen3VL => NoneArg,
                 MiniMax => EmbedInputs,
@@ -524,6 +528,7 @@ impl ModelRunner {
                     GLM5 => EmbedInputs,
                     Mistral3VL => NoneArg,
                     Gemma3 => NoneArg,
+                    MuseGlimmer => NoneArg,
                     Gemma4 => EmbedInputs,
                     Qwen3VL => NoneArg,
                     MiniMax => EmbedInputs,
@@ -1295,6 +1300,7 @@ impl ModelRunner {
                     GLM5 => false,
                     Mistral3VL => images,
                     Gemma3 => images,
+                    MuseGlimmer => images,
                     Gemma4 => false,
                     Qwen3VL => images,
                     MiniMax => false,
@@ -1361,6 +1367,7 @@ impl ModelRunner {
                 Phi4 => false,
                 GLM4 => false,
                 Gemma3 => None,
+                MuseGlimmer => None,
                 Gemma4 => false,
                 MiniMax => false,
             },
@@ -2016,6 +2023,7 @@ impl ModelRunner {
             Model::GLM5(model) => model.get_vocab_size(),
             Model::Mistral3VL(model) => model.get_vocab_size(),
             Model::Gemma3(model) => model.get_vocab_size(),
+            Model::MuseGlimmer(model) => model.get_vocab_size(),
             Model::Gemma4(model) => model.get_vocab_size(),
             Model::Qwen3VL(model) => model.get_vocab_size(),
             Model::MiniMax(model) => model.get_vocab_size(),

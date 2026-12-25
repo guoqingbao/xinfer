@@ -136,7 +136,14 @@ fn normalize_template_source(source: &str) -> String {
         )
         .expect("valid tojson ensure_ascii regex")
     });
-    regex.replace_all(source, "|${ws}tojson").into_owned()
+    let normalized = regex.replace_all(source, "|${ws}tojson");
+    // Generation spans only mark assistant text for training. Preserve the
+    // template's whitespace controls when converting them to comments.
+    static GENERATION: OnceLock<Regex> = OnceLock::new();
+    let tags =
+        GENERATION.get_or_init(|| Regex::new(r"\{%(-?)\s*(?:end)?generation\s*(-?)%\}").unwrap());
+    tags.replace_all(&normalized, "{#${1} generation ${2}#}")
+        .into_owned()
 }
 
 #[derive(Clone, Debug)]
@@ -452,11 +459,23 @@ impl ChatTemplate {
             .get_template("xinfer")
             .map_err(ApplyChatTemplateError::GetTemplateError)?;
 
-        let render_messages = self.escaped_messages_for_render();
+        let mut render_messages = self.escaped_messages_for_render();
+        // Muse's template escapes all special tokens in plain text, including
+        // the image markers already expanded by the image processor.
+        let mut restore = Vec::new();
+        if self.preserve_tokens.iter().any(|t| t == "<|patch|>") {
+            for message in render_messages.iter_mut().filter(|m| m.num_images > 0) {
+                for marker in &self.preserve_tokens {
+                    let key = uuid::Uuid::new_v4().simple().to_string();
+                    message.content = message.content.replace(marker, &key);
+                    restore.push((key, marker));
+                }
+            }
+        }
         if log {
             tracing::info!("messages {:?}", render_messages);
         }
-        template
+        let mut rendered = template
             .render(context! {
               messages => render_messages,
               add_generation_prompt => add_generation_prompt,
@@ -470,7 +489,11 @@ impl ChatTemplate {
                   .unwrap_or(Value::from("medium")),
               tools => tools,
             })
-            .map_err(ApplyChatTemplateError::RenderTemplateError)
+            .map_err(ApplyChatTemplateError::RenderTemplateError)?;
+        for (key, marker) in restore {
+            rendered = rendered.replace(&key, marker);
+        }
+        Ok(rendered)
     }
 
     pub fn apply_chat_template(
