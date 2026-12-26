@@ -1,0 +1,252 @@
+use super::*;
+const MIB: u64 = 1 << 20;
+
+#[derive(Serialize, Default, Debug)]
+pub(super) struct Gpu {
+    id: usize,
+    total: u64,
+    free: u64,
+    reclaim: u64,
+    active: bool,
+}
+
+#[derive(Default)]
+pub(in crate::agent) struct Snapshot {
+    gpus: Vec<Gpu>,
+    processes: HashMap<usize, HashMap<String, u64>>,
+}
+
+// Use the driver's logical order, including CUDA_VISIBLE_DEVICES remapping.
+// Querying UUIDs doesn't create contexts on idle GPUs.
+#[cfg(feature = "cuda")]
+fn ordinals() -> HashMap<String, usize> {
+    use candle_core::cuda_backend::cudarc::driver::sys;
+    let mut map = HashMap::new();
+    let mut count = 0;
+    // SAFETY: CUDA writes only to the initialized output parameters below.
+    unsafe {
+        let lib = sys::lib();
+        if lib.cuInit(0).result().is_err() || lib.cuDeviceGetCount(&mut count).result().is_err() {
+            return map;
+        }
+        for i in 0..count {
+            let mut dev = 0;
+            let mut uuid = sys::CUuuid { bytes: [0; 16] };
+            if lib.cuDeviceGet(&mut dev, i).result().is_ok()
+                && lib.cuDeviceGetUuid_v2(&mut uuid, dev).result().is_ok()
+            {
+                map.insert(
+                    format!(
+                        "GPU-{}",
+                        uuid::Uuid::from_bytes(uuid.bytes.map(|b| b as u8))
+                    ),
+                    i as usize,
+                );
+            }
+        }
+    }
+    map
+}
+#[cfg(not(feature = "cuda"))]
+fn ordinals() -> HashMap<String, usize> {
+    HashMap::new()
+}
+
+pub(in crate::agent) async fn snapshot() -> Snapshot {
+    let ids = ordinals();
+    if ids.is_empty() {
+        return Snapshot::default();
+    }
+    let (cards, processes) = tokio::join!(
+        metrics::smi("--query-gpu=uuid,memory.total,memory.free"),
+        metrics::smi("--query-compute-apps=gpu_uuid,pid,used_gpu_memory")
+    );
+    let mut s = Snapshot::default();
+    for row in cards {
+        if let [uuid, total, free] = row.as_slice() {
+            if let (Some(&id), Ok(total), Ok(free)) =
+                (ids.get(uuid), total.parse::<u64>(), free.parse::<u64>())
+            {
+                s.gpus.push(Gpu {
+                    id,
+                    total: total * MIB,
+                    free: free * MIB,
+                    ..Default::default()
+                })
+            }
+        }
+    }
+    for row in processes {
+        if let [uuid, pid, used] = row.as_slice() {
+            if let (Some(&id), Ok(used)) = (ids.get(uuid), used.parse::<u64>()) {
+                s.processes
+                    .entry(id)
+                    .or_default()
+                    .insert(pid.clone(), used * MIB);
+            }
+        }
+    }
+    s
+}
+pub(super) type Ownership = HashMap<usize, (HashSet<String>, u64)>;
+pub(super) fn ownership(before: Snapshot, after: Snapshot, ranks: &[usize]) -> Ownership {
+    // NVML can report host PIDs inside containers. Capture new allocations
+    // once, bound by the actual free-memory delta on this launch's devices.
+    let mut owned = Ownership::new();
+    for g in after.gpus {
+        if !ranks.contains(&g.id) {
+            continue;
+        }
+        let Some(old) = before.gpus.iter().find(|x| x.id == g.id) else {
+            continue;
+        };
+        let new: HashSet<_> = after
+            .processes
+            .get(&g.id)
+            .into_iter()
+            .flatten()
+            .filter(|(pid, _)| {
+                !before
+                    .processes
+                    .get(&g.id)
+                    .is_some_and(|p| p.contains_key(*pid))
+            })
+            .map(|(pid, _)| pid.clone())
+            .collect();
+        if new.len() <= 2 {
+            owned.insert(g.id, (new, old.free.saturating_sub(g.free)));
+        }
+    }
+    owned
+}
+pub(super) fn available(s: Snapshot, inv: &Inventory) -> Vec<Gpu> {
+    let mut gpus = s.gpus;
+    for g in &mut gpus {
+        g.active = inv.ranks.contains(&g.id);
+        if let Some((pids, cap)) = inv.owned.get(&g.id) {
+            g.reclaim = s
+                .processes
+                .get(&g.id)
+                .into_iter()
+                .flatten()
+                .filter(|(pid, _)| pids.contains(*pid))
+                .map(|(_, bytes)| bytes)
+                .sum::<u64>()
+                .min(*cap)
+                .min(g.total.saturating_sub(g.free));
+        }
+    }
+    gpus.sort_by_key(|g| g.id);
+    gpus
+}
+
+// Equal tensor-parallel shards must fit individually. Reserve at least 2 GiB
+// per rank, or 10% of its weights, for context, workspace and a small KV pool.
+pub(super) fn plan(m: &Model, gpus: &[Gpu], live: bool) -> Option<Vec<usize>> {
+    if m.gpu_bytes == 0 {
+        return None;
+    }
+    for n in 1..=gpus.len() {
+        if n > 1
+            && (!cfg!(feature = "nccl") || !n.is_power_of_two() || m.heads == 0 || m.heads % n != 0)
+        {
+            continue;
+        }
+        let shard = m.gpu_bytes.div_ceil(n as u64);
+        let needed = shard.saturating_add((shard / 10).max(2048 * MIB));
+        let mut choices: Vec<_> = gpus
+            .iter()
+            .filter(|g| {
+                let budget = if live { g.free + g.reclaim } else { g.total };
+                budget >= needed
+            })
+            .collect();
+        if choices.len() >= n {
+            choices.sort_by_key(|g| (!g.active, g.id));
+            return Some(choices[..n].iter().map(|g| g.id).collect());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const GIB: u64 = 1024 * MIB;
+    fn gpu(id: usize, free: u64, reclaim: u64) -> Gpu {
+        Gpu {
+            id,
+            total: 80 * GIB,
+            free: free * GIB,
+            reclaim: reclaim * GIB,
+            active: reclaim > 0,
+        }
+    }
+    fn model(gib: u64) -> Model {
+        Model {
+            gpu_bytes: gib * GIB,
+            heads: 16,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn capacity_and_live_placement_are_independent() {
+        let cards = [gpu(0, 10, 55), gpu(1, 20, 0)];
+        assert_eq!(plan(&model(55), &cards, true), Some(vec![0]));
+        assert_eq!(plan(&model(64), &cards, false), Some(vec![0]));
+        assert_eq!(plan(&model(64), &cards, true), None);
+        assert_eq!(
+            plan(&model(18), &[gpu(0, 2, 0), gpu(1, 28, 0)], true),
+            Some(vec![1])
+        );
+        assert_eq!(plan(&model(0), &cards, false), None);
+        assert_eq!(plan(&model(160), &cards, false), None);
+    }
+    #[cfg(feature = "nccl")]
+    #[test]
+    fn balanced_shards_must_each_fit() {
+        let cards = [gpu(0, 79, 0), gpu(1, 40, 0)];
+        assert_eq!(plan(&model(100), &cards, false), Some(vec![0, 1]));
+        assert_eq!(plan(&model(100), &cards, true), None);
+        let cards = [gpu(0, 79, 0), gpu(1, 40, 25)];
+        assert_eq!(plan(&model(100), &cards, true), Some(vec![1, 0]));
+        let mut m = model(100);
+        m.heads = 15;
+        assert_eq!(plan(&m, &cards, false), None);
+    }
+    #[test]
+    fn never_reclaim_existing_or_later_processes() {
+        let snapshot = |free, values: &[(&str, u64)]| Snapshot {
+            gpus: vec![gpu(0, free, 0), gpu(1, 5, 0)],
+            processes: HashMap::from([(
+                0,
+                values
+                    .iter()
+                    .map(|(pid, n)| (pid.to_string(), n * GIB))
+                    .collect(),
+            )]),
+        };
+        let inv = Inventory {
+            current: None,
+            repo: None,
+            scan: Default::default(),
+            ranks: vec![0],
+            single_node: true,
+            owned: ownership(
+                snapshot(65, &[("old", 14)]),
+                snapshot(20, &[("old", 14), ("runner", 50)]),
+                &[0],
+            ),
+        };
+        let cards = available(
+            snapshot(8, &[("old", 14), ("runner", 50), ("new", 12)]),
+            &inv,
+        );
+        assert_eq!(cards[0].reclaim, 45 * GIB);
+        assert_eq!(cards[1].reclaim, 0);
+        assert_eq!(
+            available(snapshot(30, &[("old", 14), ("new", 30)]), &inv)[0].reclaim,
+            0
+        );
+    }
+}

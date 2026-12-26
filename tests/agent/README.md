@@ -19,7 +19,7 @@ export XINFER_AGENT_URL
 tools="$(mktemp -d)"
 npm install --prefix "$tools" playwright
 "$tools/node_modules/.bin/playwright" install chromium
-NODE_PATH="$tools/node_modules" node tests/agent/history.cjs  # Isolated browser fixtures for history and logs
+NODE_PATH="$tools/node_modules" node tests/agent/history.cjs  # Isolated browser fixtures for settings, history and logs
 NODE_PATH="$tools/node_modules" node tests/agent/browser.cjs
 AGENT_PROJECT=ledger-app python3 tests/agent/parallel.py
 unset XINFER_AGENT_URL

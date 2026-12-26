@@ -18,8 +18,14 @@ use xinfer::utils::config::GenerationConfig;
 use xinfer::utils::config::{EngineConfig, SamplingParams};
 use xinfer::utils::get_dtype;
 
+fn main() -> Result<()> {
+    #[cfg(unix)]
+    xinfer::agent::control::supervise().map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     // When invoked as `xinfer runner --sock ... --uuid ...`, run the GPU worker subprocess.
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && args[1] == "runner" {
@@ -287,6 +293,7 @@ async fn main() -> Result<()> {
     if let Some(workspace) = workspace {
         workspace
             .start(engine.clone())
+            .await
             .map_err(candle_core::Error::wrap)?;
     }
     if let Some(addr) = server_addr {

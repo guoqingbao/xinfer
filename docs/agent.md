@@ -8,7 +8,7 @@ Start xInfer with a trusted project directory and a separate history directory. 
   --server 127.0.0.1:8000
 ```
 
-Open the highlighted **Agent UI** link immediately below the Chat UI link. The default listener prints the LAN link first and the loopback link second. Both include the same required access token in the URL fragment (`#token=…`). The browser removes its secret fragment from the address bar and stores the bearer token in session storage. A restart generates a new URL. Protect terminal output and service logs. Anyone with the URL can change permissions and run commands as the service account.
+Open the highlighted **Agent UI** link immediately below the Chat UI link. The default listener prints the LAN link first and the loopback link second. Both include the same required access token in the URL fragment (`#token=…`). The browser removes its secret fragment from the address bar and stores the bearer token in session storage. Starting a new CLI process generates a new URL. Restarts and model switches from Settings retain the current token. Protect terminal output and service logs. Anyone with the URL can change permissions and run commands as the service account.
 
 | Port | Role | Access |
 | --- | --- | --- |
@@ -21,6 +21,18 @@ The agent uses HTTP. Limit access to trusted networks. Use `--agent-bind 127.0.0
 
 The agent calls the model API from the server. The Chat shortcut opens port + 1 on the browser's current host. Chat makes API requests from the browser, so remote chat also requires a reachable inference API. To enable that on a trusted network, replace `--server 127.0.0.1:8000` with `--server <LAN-IP>:8000`. The agent token covers only the agent routes. Agent mode requires TCP. Standalone `--ui-server` works as before.
 
+## Managing the server
+
+Open **Settings → Inference server** to restart or stop the native Unix CLI. Confirm the action after active requests and agent turns finish. Restart reloads the current model and retains the API address, workspace, history and login. Executor sharing ends at shutdown. **Stop** closes all three listeners. Start xInfer from the terminal to bring them back.
+
+**Model library** scans the local Hugging Face hub cache, including cached snapshots and their linked files. The search path follows `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, then `HF_HOME/hub`, with the usual default of `~/.cache/huggingface/hub` on Linux. Choose **Add model cache folder** for a trusted absolute path on the server. The library checks the folder and its immediate subfolders. Add a deeper directory directly if needed. Removing a folder only removes its saved scan location. Use **Rescan models** after changing files or GPU workloads.
+
+Expand **Model details** to check the architecture, disk size, path and planned CUDA devices. The support check uses architecture, quantization, build features and required files. It cannot verify every tensor or tokenizer without loading the model. Model discovery never downloads weights.
+
+* **Fits on** uses installed capacity on CUDA-visible GPUs, estimated GPU weights and a reserve of 10% of each shard or 2 GiB per GPU, whichever is larger. Qwen4 safetensors estimates exclude CPU-backed n-gram tables. NCCL builds can split weights across compatible GPUs.
+* **Ready to switch** also checks free memory plus the estimated allocation released by the current instance. The planner tracks GPU processes that appear during loading and caps the estimate at the startup memory change. Other processes starting during that interval can affect the estimate. Actual memory needs depend on context size, KV cache, CUDA graphs and runtime buffers.
+* **Switch** is available for eligible local models on a single-node CUDA server with NVIDIA telemetry. The server checks placement again on confirmation. A switch resets model-specific options such as the previous draft model, in-place quantization and KV dtype. If the replacement exits before becoming ready, the CLI attempts to restore the previous launch once. Check terminal output if startup fails.
+
 ## Activity log
 
 Open **Logs** to see the most recent 150 matching events. The chart counts only the events currently displayed. Search the recorded message or select an event type. Expand a row to inspect and copy the original record. API timings measure time to response headers. Inference rows show time to first token and decode speed.
@@ -28,6 +40,8 @@ Open **Logs** to see the most recent 150 matching events. The chart counts only 
 Use **Pause** to freeze the list. Loading **Older events** also pauses live updates. **Resume** returns to the latest matching page.
 
 ## Sessions and actions
+
+The session footer shows live decoding speed in tokens per second. It samples the active request over roughly one second, including reasoning and tool-call tokens. Prefill, tool execution and approval waits are excluded. During a turn, the footer keeps the most recent speed visible for five seconds between decoding steps. Longer pauses show **—** until decoding resumes. **Last** shows the average for the most recent completed model response in this session.
 
 1. Choose Local or a paired executor and a project directory beneath that executor's root. Both stay fixed for that session. Start another session to change them. Use separate working copies for simultaneous edits.
 2. Session settings provide Engineer, Reviewer and Planner prompts. Edit the prompt or session name between turns. The permission selector controls actual capabilities independently of prompt wording.

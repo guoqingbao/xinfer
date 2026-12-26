@@ -1,0 +1,253 @@
+.modelLine,
+.modelSearch,
+.modelEntry,
+.modelPath,
+.modelNow,
+.modelTitle,
+.gpuKey,
+.modelFacts {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.modelLine,
+.modelSearch,
+.modelEntry {
+  justify-content: space-between;
+}
+.modelLine,
+.modelSearch,
+.modelTitle,
+.modelFacts {
+  flex-wrap: wrap;
+}
+.modelNow {
+  min-width: 0;
+  flex: 1 1 240px;
+  overflow-wrap: anywhere;
+}
+.modelNow > svg {
+  height: 42px;
+  width: 42px;
+  padding: 10px;
+  color: var(--accent);
+  background: var(--light);
+  border-radius: 13px;
+  flex: none;
+}
+.modelNow b {
+  display: block;
+  font-size: 15px;
+}
+.modelServer small,
+.library small,
+.modelInfo,
+.modelEntry details,
+.gpuKey,
+.capacity span,
+.settings h3 small {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.capacity {
+  margin-top: 16px;
+  border-top: 1px solid var(--border);
+  padding-top: 15px;
+}
+.capacity strong {
+  font-size: 13px;
+}
+.gpuList {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr));
+  gap: 14px 20px;
+  margin: 13px 0 11px;
+  font-size: 12px;
+}
+.gpuCapacity {
+  height: 8px;
+  display: flex;
+  gap: 0;
+  background: var(--border);
+  border-radius: 5px;
+  margin-top: 6px;
+  overflow: hidden;
+}
+.gpuCapacity i {
+  background: var(--accent);
+  transition: width 0.5s;
+}
+.gpuCapacity i + i {
+  background: var(--secret);
+}
+.gpuKey {
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.gpuKey span::before {
+  content: '';
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  margin-right: 6px;
+  background: var(--accent);
+}
+.gpuKey span:nth-child(2)::before {
+  background: var(--secret);
+}
+.gpuKey span:last-child::before {
+  background: var(--border);
+}
+.modelPath {
+  min-height: 31px;
+}
+.modelPath small,
+.modelPath svg,
+.modelEntry button {
+  flex: none;
+}
+.modelPath svg {
+  color: var(--muted);
+}
+.modelPath code,
+.library input {
+  flex: 1;
+  min-width: 0;
+}
+.library form {
+  margin-top: 10px;
+}
+.modelSearch {
+  margin: 13px 0 9px;
+}
+.modelSearch > div {
+  flex: 1 1 200px;
+  position: relative;
+}
+.modelSearch > div svg {
+  position: absolute;
+  top: 11px;
+  left: 11px;
+  color: var(--muted);
+}
+.settings .modelSearch input[type='search'] {
+  width: 100%;
+  padding-left: 35px;
+  background: var(--soft);
+}
+.modelSearch button {
+  border: 1px solid var(--border);
+  padding: 8px 12px;
+}
+.modelSearch button[aria-pressed='true'],
+.modelBadge.valid {
+  color: var(--accent);
+  background: var(--light);
+}
+.modelInfo {
+  margin-bottom: 15px;
+}
+.modelResults {
+  max-height: min(54vh, 540px);
+  overflow: auto;
+  scrollbar-gutter: stable;
+  border-top: 1px solid var(--border);
+}
+.modelEntry {
+  padding: 16px 10px 14px 0;
+  overflow-wrap: anywhere;
+}
+.modelEntry + .modelEntry {
+  border-top: 1px solid var(--border);
+}
+.modelEntry > div {
+  min-width: 0;
+}
+.modelTitle,
+.modelFacts {
+  gap: 5px 9px;
+}
+.modelTitle b {
+  font-size: 14px;
+  font-weight: 600;
+}
+.modelBadge {
+  font-size: 11px;
+  border-radius: 6px;
+  padding: 2px 7px;
+  background: var(--hover);
+  color: var(--muted);
+  font-weight: 500;
+}
+.modelBadge.liveModel {
+  background: var(--violet);
+  color: var(--fg);
+}
+.modelFacts {
+  font-size: 12px;
+  margin: 5px 0 2px;
+  color: var(--muted);
+}
+.modelFacts b {
+  font-weight: 550;
+  color: var(--fg);
+}
+.modelFacts span::before {
+  content: '·';
+  margin-right: 9px;
+}
+.modelEntry small {
+  color: var(--red);
+  display: block;
+}
+.modelEntry details summary {
+  display: list-item;
+  width: fit-content;
+  border-radius: 4px;
+}
+.modelEntry details[open] {
+  margin-top: 6px;
+}
+@media (max-width: 600px) {
+  .settings .modelServer,
+  .settings .library {
+    padding: 15px;
+  }
+  .modelEntry {
+    flex-direction: column;
+    align-items: start;
+    padding-right: 0;
+  }
+  .modelEntry button {
+    width: 100%;
+  }
+  .modelNow {
+    flex-basis: 100%;
+  }
+  .gpuKey {
+    gap: 6px 10px;
+  }
+  .modelSearch > div {
+    flex-basis: 100%;
+  }
+}
+.modelNow small,
+.modelEntry small {
+  padding: 0;
+  background: none;
+}
+.modelEntry details summary::before {
+  content: '›';
+  display: inline-block;
+  margin-right: 6px;
+  font-size: 14px;
+  transition: transform 0.16s;
+}
+.modelEntry details[open] summary::before {
+  transform: rotate(90deg);
+}
+.modelEntry details summary {
+  display: block;
+}

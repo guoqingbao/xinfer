@@ -2,11 +2,47 @@
 use super::*;
 use axum::middleware::Next;
 use rusqlite::params;
+use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     mpsc,
 };
 use sysinfo::{ProcessesToUpdate, System};
+
+// The stream can coalesce token deltas or buffer a whole tool call. Sample
+// the engine's sequence counter on session polls, never the number of chunks.
+pub(super) struct Decode {
+    pub id: usize,
+    samples: VecDeque<(usize, usize)>,
+}
+impl Decode {
+    pub fn new(id: usize) -> Self {
+        Self {
+            id,
+            samples: VecDeque::from([(1, 0)]),
+        }
+    }
+
+    pub fn sample(&mut self, tokens: usize, ms: usize) -> Option<f64> {
+        // Keep the point just before the last second. Coalesce polls from
+        // multiple tabs and discard old samples after a long polling gap.
+        if self
+            .samples
+            .back()
+            .is_some_and(|&(n, t)| tokens < n || ms < t || ms - t > 2000)
+        {
+            self.samples.clear();
+        }
+        while self.samples.get(1).is_some_and(|&(_, t)| ms - t >= 1000) {
+            self.samples.pop_front();
+        }
+        if self.samples.back().is_none_or(|&(_, t)| ms - t >= 100) {
+            self.samples.push_back((tokens, ms));
+        }
+        let &(n, t) = self.samples.front()?;
+        (ms - t >= 100 && tokens > 1).then(|| (tokens - n) as f64 * 1000.0 / (ms - t) as f64)
+    }
+}
 
 enum Record {
     Log(i64, String, String),
@@ -22,6 +58,11 @@ enum Record {
 }
 #[derive(Clone)]
 pub(crate) struct Recorder {
+    // None closes admission before lifecycle changes.
+    pub(super) requests: Arc<Mutex<Option<usize>>>,
+    // The engine drops live sequence counters before the final SSE chunk.
+    // Keep a bounded handoff for short completions between browser polls.
+    recent: Arc<Mutex<VecDeque<(usize, f64)>>>,
     tx: mpsc::SyncSender<Record>,
     pub dropped: Arc<AtomicU64>,
 }
@@ -38,7 +79,12 @@ impl Recorder {
                 }
             }
         });
-        Self { tx, dropped }
+        Self {
+            tx,
+            recent: Default::default(),
+            dropped,
+            requests: Arc::new(Mutex::new(Some(0))),
+        }
     }
     fn send(&self, r: Record) {
         if self.tx.try_send(r).is_err() {
@@ -48,6 +94,15 @@ impl Recorder {
     pub fn log(&self, kind: &str, text: String) {
         self.send(Record::Log(now(), kind.into(), text));
     }
+    pub(super) fn final_rate(&self, id: usize) -> Option<f64> {
+        self.recent
+            .lock()
+            .iter()
+            .rev()
+            .find(|(seq, _)| *seq == id)
+            .map(|(_, rate)| *rate)
+    }
+
     pub fn completed(
         &self,
         id: usize,
@@ -57,6 +112,13 @@ impl Recorder {
         prefill: usize,
         decode: usize,
     ) {
+        if output > 1 && decode > 0 {
+            let mut recent = self.recent.lock();
+            if recent.len() >= 256 {
+                recent.pop_front();
+            }
+            recent.push_back((id, (output - 1) as f64 * 1000.0 / decode as f64));
+        }
         self.send(Record::Completion {
             ts: now(),
             id,
@@ -110,6 +172,22 @@ pub(crate) async fn observe_api(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
+    struct RequestGuard(Arc<Mutex<Option<usize>>>);
+    impl Drop for RequestGuard {
+        fn drop(&mut self) {
+            if let Some(n) = self.0.lock().as_mut() {
+                *n -= 1
+            }
+        }
+    }
+    {
+        let mut requests = rec.requests.lock();
+        let Some(n) = requests.as_mut() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        *n += 1;
+    }
+    let _guard = RequestGuard(rec.requests.clone());
     let start = std::time::Instant::now();
     let path = format!(
         "{} {}",
@@ -211,7 +289,7 @@ pub(super) async fn logs(State(app): State<App>, Query(q): Query<LogQuery>) -> R
     }
     Ok(Json(json!(out)))
 }
-async fn smi(query: &str) -> Vec<Vec<String>> {
+pub(super) async fn smi(query: &str) -> Vec<Vec<String>> {
     let mut c = tokio::process::Command::new("nvidia-smi");
     c.args([query, "--format=csv,noheader,nounits"])
         .kill_on_drop(true);
@@ -257,6 +335,34 @@ pub(super) async fn monitor(slot: Arc<RwLock<Value>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decode_rates_follow_each_sequence_and_exclude_prefill() {
+        let mut first = Decode::new(1);
+        let mut second = Decode::new(2);
+        assert_eq!(first.sample(1, 0), None);
+        assert_eq!(first.sample(21, 500), Some(40.0));
+        assert_eq!(second.sample(51, 500), Some(100.0));
+        assert_eq!(first.sample(41, 1000), Some(40.0));
+        assert_eq!(first.sample(101, 1500), Some(80.0));
+        assert_eq!(first.sample(101, 2500), Some(0.0));
+        assert_eq!(first.sample(201, 5000), None);
+        assert_eq!(first.sample(221, 5500), Some(40.0));
+        assert_eq!(second.sample(101, 1000), Some(100.0));
+    }
+
+    #[test]
+    fn final_rate_survives_short_streams() -> Result<()> {
+        let db = Arc::new(Store::open(Path::new(":memory:"))?);
+        let rec = Recorder::start(db, "test".into());
+        rec.completed(12, 100, 11, 0, 3000, 200);
+        rec.completed(13, 10, 6, 0, 50, 1000);
+        rec.completed(14, 10, 1, 0, 100, 0);
+        assert_eq!(rec.final_rate(12), Some(50.0));
+        assert_eq!(rec.final_rate(13), Some(5.0));
+        assert_eq!(rec.final_rate(14), None);
+        Ok(())
+    }
+
     #[test]
     fn calendar_buckets_keep_models_separate() -> Result<()> {
         let db = Store::open(Path::new(":memory:"))?;

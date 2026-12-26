@@ -156,18 +156,8 @@ fn gguf_value_u32(v: &candle_core::quantized::gguf_file::Value) -> Option<u32> {
         .or_else(|| v.to_i32().ok().and_then(|x| u32::try_from(x).ok()))
 }
 
-pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
-    ct: &candle_core::quantized::gguf_file::Content,
-    _reader: &mut R,
-) -> Result<Config> {
-    let md_get = |s: &str| match ct.metadata.get(s) {
-        None => candle_core::bail!("cannot find {s} in metadata"),
-        Some(v) => Ok(v),
-    };
-    let arch = md_get("general.architecture")?.to_string()?;
-
-    let head_count = md_get(format!("{arch}.attention.head_count").as_str())?.to_u32()? as usize;
-    let canonical_arch = match arch.as_str() {
+pub(crate) fn canonical_gguf_arch(arch: &str) -> String {
+    match arch {
         "qwen4exp" => "Qwen4ExpForCausalLM".to_string(),
         "qwen35" => "Qwen3_5ForConditionalGeneration".to_string(),
         "qwen35moe" => "Qwen3_5MoeForConditionalGeneration".to_string(),
@@ -179,8 +169,22 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
         "mistral3" => "Mistral3ForConditionalGeneration".to_string(),
         "glm-dsa" => "GlmMoeDsaForCausalLM".to_string(),
         "deepseek2" => "DeepseekV3ForCausalLM".to_string(),
-        _ => arch.clone(),
+        _ => arch.to_owned(),
+    }
+}
+
+pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
+    ct: &candle_core::quantized::gguf_file::Content,
+    _reader: &mut R,
+) -> Result<Config> {
+    let md_get = |s: &str| match ct.metadata.get(s) {
+        None => candle_core::bail!("cannot find {s} in metadata"),
+        Some(v) => Ok(v),
     };
+    let arch = md_get("general.architecture")?.to_string()?;
+
+    let head_count = md_get(format!("{arch}.attention.head_count").as_str())?.to_u32()? as usize;
+    let canonical_arch = canonical_gguf_arch(arch);
 
     let head_count_kv =
         md_get(format!("{arch}.attention.head_count_kv").as_str())?.to_u32()? as usize;

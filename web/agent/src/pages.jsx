@@ -1,3 +1,4 @@
+import { ServerSettings } from './models'
 import React, { useState, useEffect } from 'react'
 import {
   Activity,
@@ -346,6 +347,7 @@ export function Settings({ db, refresh, notify, theme, setTheme, lang, setLang }
     <main className="page">
       <div className="wrap settings">
         <h1>{t('Settings', '设置')}</h1>
+        <ServerSettings db={db} notify={notify} />
         <h3>{t('Appearance', '外观')}</h3>
         <div className="card">
           <div className="row">

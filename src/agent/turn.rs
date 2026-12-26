@@ -43,6 +43,12 @@ pub(super) async fn run(
     let (steer, mut pending) = tokio::sync::mpsc::channel(8);
     let mut session = {
         let mut jobs = app.jobs.lock();
+        ensure!(
+            !app.control
+                .closing
+                .load(std::sync::atomic::Ordering::Acquire),
+            "Server shutting down"
+        );
         ensure!(!jobs.contains_key(&id), "Session already running");
         ensure!(jobs.len() < 16, "Too many active sessions");
         let mut s = app.db.get(&id)?;
@@ -62,6 +68,7 @@ pub(super) async fn run(
                 steer,
                 status: "thinking".into(),
                 partial: String::new(),
+                decode: None,
                 stop: stop.clone(),
                 approval: None,
             },
@@ -333,6 +340,7 @@ async fn turn(
         if let Some(job) = app.jobs.lock().get_mut(&s.id) {
             job.status = "thinking".into();
             job.partial.clear();
+            job.decode = None;
         }
         let mut parts = composition(&app.tokenizer, &messages, &tools, &mut counts)?;
         let mut estimate = parts
@@ -386,12 +394,12 @@ async fn turn(
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let context =
-            json!({"usage":usage,"parts":parts,"limit":app.limit,"step":step,"trimmed":trimmed});
-        app.db.event(&s.id, "context", context)?;
-        if let Some(j) = app.jobs.lock().get_mut(&s.id) {
+        let decode_tps = app.jobs.lock().get_mut(&s.id).and_then(|j| {
             j.partial.clear();
-        }
+            app.rec.final_rate(j.decode.take()?.id)
+        });
+        let context = json!({"usage":usage,"parts":parts,"limit":app.limit,"step":step,"trimmed":trimmed,"decode_tps":decode_tps});
+        app.db.event(&s.id, "context", context)?;
         if calls.is_empty() {
             ensure!(
                 assistant["content"]
@@ -542,6 +550,7 @@ async fn generate(app: &App, id: &str, body: Value) -> Result<(Value, Value, Str
     let mut calls = Vec::new();
     let mut finish = None;
     let mut usage = Value::Null;
+    let mut attached = false;
     while let Some(bytes) = res.chunk().await? {
         queue.extend_from_slice(&bytes);
         ensure!(queue.len() <= 2 * 1024 * 1024, "Inference event too large");
@@ -555,6 +564,20 @@ async fn generate(app: &App, id: &str, body: Value) -> Result<(Value, Value, Str
                 break;
             }
             let chunk: Value = serde_json::from_str(text)?;
+            // The opening role chunk identifies the request before prefill,
+            // including steps that only emit reasoning or a buffered tool call.
+            if !attached {
+                if let Some(seq) = chunk["id"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("seq-"))
+                    .and_then(|s| s.parse().ok())
+                {
+                    if let Some(j) = app.jobs.lock().get_mut(id) {
+                        j.decode = Some(metrics::Decode::new(seq));
+                    }
+                    attached = true;
+                }
+            }
             if chunk["usage"].is_object() {
                 usage = chunk["usage"].clone();
             }

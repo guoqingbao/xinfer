@@ -28,9 +28,24 @@ let sessions = mock.map((title, i) => ({
   executor: 'local',
   updated: Date.now() - 3600 * 1000 * (i + 1),
 }))
+let streaming = { status: 'thinking', decode_tps: 87.25 }
 let deletes = [],
   shouldFail = false
+const changes = []
+const library = {
+  gpus: [{ id: 0, total: 80 * 2 ** 30, free: 12 * 2 ** 30, reclaim: 50 * 2 ** 30 }],
+  hub: '/cache/hub',
+  folders: [],
+  single_node: true,
+  models: [
+    { id: 'a', name: 'Available', supported: true, required: 1, devices: [0] },
+    { id: 'b', name: 'Draft', supported: false, reason: 'Unsupported architecture', devices: [] },
+    { id: 'c', name: 'Busy', supported: true, required: 1, devices: [] },
+  ].map((m) => ({ ...m, format: 'FP8', path: '/cache/' + m.id, gpu_bytes: 32 * 2 ** 30 })),
+}
 let state = {
+  instance: 'test-server',
+  managed: true,
   model: 'Qwen4-35B-A3B-FP8',
   jobs: { session3: 'working' },
   limit: 32768,
@@ -48,6 +63,18 @@ const serve = async (r) => {
     return r.fulfill({ path: 'web/agent/' + (url === '/' ? 'index.html' : 'dist' + url) })
   const done = (json) => r.fulfill({ json })
   if (url === '/api/state') return done({ ...state, sessions })
+  if (url === '/api/models') {
+    if (req.method() === 'POST') {
+      const { path, remove } = req.postDataJSON()
+      library.folders = remove ? [] : [path]
+      return done({ ok: true })
+    }
+    return done(library)
+  }
+  if (url === '/api/server') {
+    changes.push(req.postDataJSON())
+    return done({ accepted: true })
+  }
   if (url === '/api/logs')
     return done(
       logs
@@ -70,6 +97,14 @@ const serve = async (r) => {
       sessions = sessions.filter((e) => e.id !== id)
       return done({})
     }
+    if (id === 'session3') {
+      const events = streaming.events?.filter((e) => e.id > +q.get('after')) || []
+      return done({ ...streaming, events })
+    }
+    if (id === 'session0' && q.get('after') === '0')
+      return done({
+        events: [{ id: 1, kind: 'context', data: { usage: { total_tokens: 4096 }, decode_tps: 61.75 } }],
+      })
     return done({ events: [] })
   }
   return done({})
@@ -95,6 +130,31 @@ const serve = async (r) => {
     }
     const click = async (s) => p.locator(s).first().click()
     const logsOpen = () => p.getByText('Logs', { exact: true }).first().click()
+    await p.getByText('Settings', { exact: true }).first().click()
+    await p.locator('.modelEntry').first().waitFor()
+    assert.equal(await p.locator('.modelEntry button').count(), 1)
+    await p.getByText('62.0 GiB available after unload').waitFor()
+    await p.getByText('Add model cache folder', { exact: true }).click()
+    await p.locator('.library form input').fill('/models')
+    await click('.library form button')
+    await p.getByText('/models', { exact: true }).waitFor()
+    await p.getByRole('button', { name: 'Remove from discovery' }).click()
+    await p.getByText('/models', { exact: true }).waitFor({ state: 'detached' })
+    for (const name of ['Restart', 'Stop', 'Switch']) {
+      await p.getByRole('button', { name, exact: true }).click()
+      await p.locator('dialog').waitFor()
+      await p.getByRole('button', { name: 'Cancel' }).click()
+    }
+    assert.deepEqual(changes, [])
+    await p.getByRole('button', { name: 'Ready to switch' }).click()
+    assert.equal(await p.locator('.modelEntry').count(), 1)
+    await click('.modelEntry button')
+    await click('dialog .primary')
+    await p.locator('.modelServer [role=status]').waitFor()
+    assert.deepEqual(changes, [
+      { action: 'switch', model: 'a', devices: [0], instance: 'test-server', confirmed: true },
+    ])
+    console.log('Model library, eligibility and confirmation checks OK')
     await logsOpen()
     await p.locator('.logEntry').first().waitFor()
     await snap('activity')
@@ -124,7 +184,31 @@ const serve = async (r) => {
     await snap('activitymobile')
     assert.equal(await p.locator('.activityPage').evaluate((e) => e.scrollWidth <= e.clientWidth), true)
     await p.getByRole('button', { name: 'Navigation' }).click()
+    await p.locator('.session').nth(3).click()
+    const speed = p.locator('.decodeSpeed')
+    await p.getByText('87.3 tok/s', { exact: true }).waitFor()
+    streaming = { status: 'working', decode_tps: null }
+    await p.getByTitle('Most recent decoding speed').waitFor()
+    assert.equal(await speed.textContent(), '87.3 tok/s')
+    streaming = { status: 'thinking', decode_tps: 0 }
+    await wait(800)
+    assert.equal(await speed.textContent(), '87.3 tok/s')
+    streaming = {
+      status: 'working',
+      events: [{ id: 2, ts: Date.now(), kind: 'context', data: { decode_tps: 94.5, usage: {} } }],
+    }
+    await p.getByText('94.5 tok/s', { exact: true }).waitFor()
+    await wait(4000)
+    assert.equal(await speed.textContent(), '94.5 tok/s')
+    await p.getByText('— tok/s', { exact: true }).waitFor({ timeout: 2000 })
+    streaming = { status: 'thinking', decode_tps: 88.5 }
+    await p.getByText('88.5 tok/s', { exact: true }).waitFor()
+    console.log('Decode speed hold, timeout and resume OK')
+    await p.getByRole('button', { name: 'Navigation' }).click()
     await p.locator('.session').first().click()
+    await p.getByText('Last 61.8 tok/s', { exact: true }).waitFor()
+    assert.equal(await p.locator('.decodeSpeed.decoding').count(), 0)
+    assert(await p.locator('.beneath').evaluate((el) => el.scrollWidth <= el.clientWidth))
     await p.locator('.composer textarea').fill('Unsaved draft')
     await p.getByRole('button', { name: 'Navigation' }).click()
     const btn = (i) => p.locator('.sessionRow .icon').nth(i)

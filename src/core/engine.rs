@@ -1003,16 +1003,22 @@ impl LLMEngine {
             .cloned()
     }
 
+    /// Output token count and elapsed milliseconds since first token.
+    pub(crate) fn agent_decode_progress(&self, id: usize, now: usize) -> Option<(usize, usize)> {
+        let start = *self.decode_start_times.get(&id)?;
+        Some((*self.decode_length.get(&id)?, now.saturating_sub(start)))
+    }
+
     pub(crate) fn agent_snapshot(&self) -> serde_json::Value {
         let total = self.scheduler.get_total_kv_tokens();
         let remaining = self.get_available_kv_tokens();
         let now = chrono::Utc::now().timestamp_millis() as usize;
         let mut requests = Vec::new();
         for id in &self.active_requests {
-            let tokens = self.decode_length.get(id).copied().unwrap_or_default();
-            let rate = self.decode_start_times.get(id).map(|start| {
-                (tokens.saturating_sub(1) * 1000) as f64 / now.saturating_sub(*start).max(1) as f64
-            });
+            let progress = self.agent_decode_progress(*id, now);
+            let tokens = progress.map_or(0, |(tokens, _)| tokens);
+            let rate =
+                progress.map(|(_, ms)| tokens.saturating_sub(1) as f64 * 1000.0 / ms.max(1) as f64);
             requests.push(serde_json::json!({"id":id,"tokens":tokens,"rate":rate}));
         }
         serde_json::json!({"active":requests, "kv_total":total, "kv_free":remaining,

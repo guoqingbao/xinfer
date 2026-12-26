@@ -31,6 +31,8 @@ macro_rules! ensure {
         if !$check {return Err(anyhow::anyhow!($($arg)+).into())}
     }
 }
+mod catalog;
+pub mod control;
 mod executor;
 pub(crate) mod metrics;
 mod remote;
@@ -78,10 +80,15 @@ struct Job {
     steer: tokio::sync::mpsc::Sender<String>,
     status: String,
     partial: String,
+    decode: Option<metrics::Decode>,
     stop: CancellationToken,
     approval: Option<(String, oneshot::Sender<Decision>)>,
 }
 struct Workspace {
+    instance: String,
+    restored: bool,
+    control: control::Control,
+    inventory: catalog::Inventory,
     db: Arc<Store>,
     engine: Arc<RwLock<LLMEngine>>,
     model: String,
@@ -100,6 +107,7 @@ struct Workspace {
     gate: Arc<AsyncMutex<()>>,
 }
 pub struct Prepared {
+    before: catalog::Snapshot,
     listener: tokio::net::TcpListener,
     api: SocketAddr,
     root: PathBuf,
@@ -165,7 +173,7 @@ pub async fn prepare(
     {
         let conn = db.0.lock();
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY, root TEXT)",
+            "CREATE TABLE IF NOT EXISTS model_folders(path TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY, root TEXT)",
         )?;
         let key = root.to_str().context("Expected a UTF-8 workspace path")?;
         conn.execute("INSERT OR IGNORE INTO workspace VALUES(1,?)", [key])?;
@@ -177,6 +185,7 @@ pub async fn prepare(
         );
     }
     Ok(Prepared {
+        before: catalog::snapshot().await,
         listener,
         api,
         root,
@@ -197,11 +206,13 @@ fn access_addresses(bind: SocketAddr, advertised_ip: std::net::IpAddr) -> Vec<So
 }
 
 impl Prepared {
-    pub fn start(self, engine: Arc<RwLock<LLMEngine>>) -> Result<()> {
+    pub async fn start(self, engine: Arc<RwLock<LLMEngine>>) -> Result<()> {
         let (model, weights) = {
             let e = engine.read();
             (
-                resolve_engine_model_id(&e.econfig).unwrap_or_else(|| e.get_model_info().1),
+                catalog::display_name(&e.econfig)
+                    .or_else(|| resolve_engine_model_id(&e.econfig))
+                    .unwrap_or_else(|| e.get_model_info().1),
                 e.weight_bytes,
             )
         };
@@ -209,7 +220,13 @@ impl Prepared {
         engine.write().telemetry = Some(rec.clone());
         let hardware = Arc::new(RwLock::new(json!({})));
         tokio::spawn(metrics::monitor(hardware.clone()));
+        let after = catalog::snapshot().await;
+        let (secret, restored) = control::credentials();
         let app = Arc::new(Workspace {
+            instance: uuid(),
+            restored,
+            control: Default::default(),
+            inventory: catalog::Inventory::new(self.before, after, &engine.read().econfig),
             limit: engine.read().econfig.max_model_len.unwrap_or(32768),
             tokenizer: engine.read().tokenizer.clone(),
             root: self.root,
@@ -219,7 +236,7 @@ impl Prepared {
             weights,
             rec,
             hardware,
-            secret: token(),
+            secret,
             api: format!("http://{}/v1/chat/completions", self.api),
             chat_port: self.api.port() + 1,
             client: reqwest::Client::builder()
@@ -240,6 +257,7 @@ impl Prepared {
             while tokio::net::TcpStream::connect(chat).await.is_err() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            workspace.control.mark_ready();
             let ip = if address.ip().is_unspecified() {
                 local_ip_address::local_ip().unwrap_or(Ipv4Addr::LOCALHOST.into())
             } else {
@@ -274,6 +292,8 @@ impl Prepared {
 fn routes(app: App) -> Router {
     let private = Router::new()
         .route("/state", get(state))
+        .route("/models", get(catalog::list).post(catalog::folder))
+        .route("/server", post(control::change))
         .route("/sessions", post(create))
         .route("/sessions/{id}", get(events).delete(remove).patch(update))
         .route("/sessions/{id}/run", post(turn::run))
@@ -329,7 +349,7 @@ async fn state(State(app): State<App>) -> Reply {
         .collect();
     Ok(Json(
         json!({"sessions":sessions,"executors":executors,"sharing":share,"jobs":jobs,
-        "presets":turn::presets(),"limit":app.limit,"chat_port":app.chat_port,"model":app.model,"root":app.root}),
+        "instance":app.instance,"restored":app.restored,"managed":app.control.available(),"presets":turn::presets(),"limit":app.limit,"chat_port":app.chat_port,"model":app.model,"root":app.root}),
     ))
 }
 #[derive(Deserialize)]
@@ -383,11 +403,30 @@ struct After {
 }
 async fn events(State(app): State<App>, Param(id): Param<String>, Query(q): Query<After>) -> Reply {
     let events = app.db.events(&id, q.after)?;
-    let jobs = app.jobs.lock();
-    Ok(Json(
-        json!({"events":events,"partial":jobs.get(&id).map(|j|&j.partial),"status":jobs.get(&id).map(|j|&j.status),
-        "approval":jobs.get(&id).and_then(|j|j.approval.as_ref().map(|p|&p.0))}),
-    ))
+    // Never hold the jobs lock while waiting on inference. Steering can
+    // replace the request in between, so match the sequence again below.
+    let seq = app
+        .jobs
+        .lock()
+        .get(&id)
+        .and_then(|j| j.decode.as_ref())
+        .map(|d| d.id);
+    let progress = seq.and_then(|id| app.engine.read().agent_decode_progress(id, now() as usize));
+    let mut jobs = app.jobs.lock();
+    let decode_tps = jobs
+        .get_mut(&id)
+        .and_then(|j| j.decode.as_mut())
+        .filter(|d| Some(d.id) == seq)
+        .and_then(|d| {
+            let (tokens, ms) = progress?;
+            d.sample(tokens, ms)
+        });
+    let job = jobs.get(&id);
+    Ok(Json(json!({
+        "events":events, "decode_tps":decode_tps,
+        "partial":job.map(|j|&j.partial), "status":job.map(|j|&j.status),
+        "approval":job.and_then(|j|j.approval.as_ref().map(|p|&p.0))
+    })))
 }
 #[derive(Deserialize)]
 struct Update {
@@ -516,6 +555,7 @@ async fn git(State(app): State<App>, Param(id): Param<String>, Json(args): Json<
                 steer: tokio::sync::mpsc::channel(1).0,
                 status: "git".into(),
                 partial: String::new(),
+                decode: None,
                 stop: CancellationToken::new(),
                 approval: None,
             },

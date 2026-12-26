@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Activity,
+  Gauge,
   Plus,
   TextSearch,
   Terminal,
@@ -424,6 +425,50 @@ function DeleteSession({ session, busy, close, removed }) {
     </Modal>
   )
 }
+const SPEED_HOLD_MS = 5000
+
+function DecodeSpeed({ job, last }) {
+  const t = useT()
+  const [held, setHeld] = useState(null)
+  const live = job.decode_tps > 0 ? job.decode_tps : null
+  const active = !!job.status
+  const expiry = useRef()
+  // Only a positive sample or a newly completed model step extends the
+  // grace period. Tool and approval polls must not restart the clock.
+  useEffect(() => {
+    if (!active) {
+      clearTimeout(expiry.current)
+      setHeld(null)
+      return
+    }
+    const step = job.events?.findLast((e) => e.kind === 'context' && e.data.decode_tps > 0)
+    const remaining =
+      live != null ? SPEED_HOLD_MS : step ? SPEED_HOLD_MS - Math.max(0, Date.now() - step.ts) : 0
+    if (remaining > 0) {
+      clearTimeout(expiry.current)
+      setHeld(live ?? step.data.decode_tps)
+      expiry.current = setTimeout(() => setHeld(null), remaining)
+    }
+  }, [job, active, live])
+  useEffect(() => () => clearTimeout(expiry.current), [])
+  const rate = active ? (live ?? held) : last
+  const label =
+    live != null
+      ? t('Live decoding speed', '实时解码速度')
+      : rate == null
+        ? t('Waiting for decoded tokens', '等待解码')
+        : active
+          ? t('Most recent decoding speed', '最近的解码速度')
+          : t('Average decoding speed of the last response', '上次回复的平均解码速度')
+  return (
+    <span className={'decodeSpeed' + (active && rate != null ? ' decoding' : '')} title={label}>
+      <Gauge aria-hidden="true" />
+      {!active && rate != null && t('Last ', '上次 ')}
+      {rate == null ? '—' : rate.toFixed(1)} {t('tok/s', '词元/秒')}
+    </span>
+  )
+}
+
 function Agent({ db, session: s, refresh, stats, open, confirmDelete, notify }) {
   const t = useT(),
     [show, setShow] = useState(false),
@@ -493,7 +538,7 @@ function Agent({ db, session: s, refresh, stats, open, confirmDelete, notify }) 
         await refresh()
         open(active)
       } else {
-        setJob({ ...job, status: 'thinking', approval: null })
+        setJob({ ...job, status: 'thinking', approval: null, decode_tps: null })
         refresh()
       }
     } catch (e) {
@@ -652,13 +697,16 @@ function Agent({ db, session: s, refresh, stats, open, confirmDelete, notify }) 
             {opts.cwd === '.' ? (opts.executor === 'local' ? base(db.root) : '.') : base(opts.cwd)}
           </button>
         </div>
-        {ctx ? (
-          <button onClick={() => panel(true)}>
-            {short(ctx.usage?.total_tokens)} / {short(db.limit)} {t('context', '上下文')}
-          </button>
-        ) : (
-          <span className="hint">Shift + Enter {t('for newline', '换行')}</span>
-        )}
+        <div className="sessionMetrics">
+          {id && <DecodeSpeed job={job} last={ctx?.decode_tps} />}
+          {ctx ? (
+            <button onClick={() => panel(true)}>
+              {short(ctx.usage?.total_tokens)} / {short(db.limit)} {t('context', '上下文')}
+            </button>
+          ) : (
+            <span className="hint">Shift + Enter {t('for newline', '换行')}</span>
+          )}
+        </div>
       </div>
     </div>
   )

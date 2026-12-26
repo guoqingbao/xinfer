@@ -50,6 +50,7 @@ lucide-react/dist/esm/Icon.js:
 lucide-react/dist/esm/createLucideIcon.js:
 lucide-react/dist/esm/icons/activity.js:
 lucide-react/dist/esm/icons/arrow-down-left.js:
+lucide-react/dist/esm/icons/arrow-right-left.js:
 lucide-react/dist/esm/icons/arrow-up-right.js:
 lucide-react/dist/esm/icons/arrow-up.js:
 lucide-react/dist/esm/icons/book-open.js:
@@ -71,6 +72,9 @@ lucide-react/dist/esm/icons/file-code-corner.js:
 lucide-react/dist/esm/icons/file-pen-line.js:
 lucide-react/dist/esm/icons/file-text.js:
 lucide-react/dist/esm/icons/folder-open.js:
+lucide-react/dist/esm/icons/folder-plus.js:
+lucide-react/dist/esm/icons/folder.js:
+lucide-react/dist/esm/icons/gauge.js:
 lucide-react/dist/esm/icons/git-branch.js:
 lucide-react/dist/esm/icons/git-commit-horizontal.js:
 lucide-react/dist/esm/icons/globe.js:
@@ -91,7 +95,9 @@ lucide-react/dist/esm/icons/pause.js:
 lucide-react/dist/esm/icons/play.js:
 lucide-react/dist/esm/icons/plug.js:
 lucide-react/dist/esm/icons/plus.js:
+lucide-react/dist/esm/icons/power.js:
 lucide-react/dist/esm/icons/refresh-cw.js:
+lucide-react/dist/esm/icons/rotate-cw.js:
 lucide-react/dist/esm/icons/route.js:
 lucide-react/dist/esm/icons/search.js:
 lucide-react/dist/esm/icons/server.js:
