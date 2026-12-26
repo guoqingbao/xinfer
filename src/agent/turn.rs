@@ -219,6 +219,14 @@ struct Progress {
 }
 
 impl Progress {
+    fn wrap_up(&self) -> bool {
+        self.stalled >= 2
+    }
+
+    fn finish_batch(&mut self, made_progress: bool) {
+        self.stalled = if made_progress { 0 } else { self.stalled + 1 };
+    }
+
     // The same arguments must read the same range. Advancing an implicit
     // cursor here used to turn duplicate requests into fresh tool calls.
     fn duplicate(&self, call: &Call) -> bool {
@@ -340,8 +348,17 @@ Local process lifecycle:
     text
 }
 
-const MAX_STEPS: usize = 48;
-const WRAP_UP:&str="The tool budget is exhausted or the same tool requests are repeating. Do not make further tool calls. Answer the user's latest request now using the results already obtained. Apply their corrections even if earlier messages or summaries disagree. Clearly distinguish what you verified from what remains blocked. Never invent benchmark results or claim an unperformed action. Any managed process will end when you answer. Do not describe it as still available.";
+const WRAP_UP: &str = "Answer the user's latest request in plain text using the evidence already gathered. Tools are unavailable for this response. Do not emit tool calls or tool markup. Distinguish verified results from incomplete work. Apply the user's corrections even if earlier summaries disagree. Any managed process ends with this response.";
+
+// A generated invocation is never a successful answer or permission to run a
+// command. Preserve explanations and fenced examples of tool syntax.
+fn bare_invocation(content: &str) -> bool {
+    let Some(body) = content.trim_start().strip_prefix("<tool_call>") else {
+        return false;
+    };
+    let body = body.trim_start();
+    body.starts_with("<function=") || body.starts_with('{')
+}
 
 async fn turn(
     app: &App,
@@ -359,7 +376,10 @@ async fn turn(
     let mut progress = Progress::default();
     #[cfg(unix)]
     let mut process = executor::TurnProcess::default();
-    for step in 1..=MAX_STEPS + 1 {
+    // This counter is telemetry only. Compaction limits context size, and
+    // steering starts a fresh instruction without ending the active turn.
+    let mut step = 0u64;
+    loop {
         if let Some(text) = instruction.take().or_else(|| pending.try_recv().ok()) {
             let msg = json!({"role":"user","content":text});
             app.db.event(&s.id, "user", msg.clone())?;
@@ -372,12 +392,26 @@ async fn turn(
             job.partial.clear();
             job.decode = None;
         }
-        let wrap_up = progress.stalled >= 2 || step > MAX_STEPS;
+        let wrap_up = progress.wrap_up();
         let (body, compacted) = compact::prepare(app, s, &mut messages, &tools, wrap_up).await?;
         if compacted {
             counts.clear();
+            // Previously visible results may only exist as excerpts now.
+            // Keep the last mutation guard to prevent replaying a side effect.
+            progress.seen.clear();
         }
-        let parts = composition(&app.tokenizer, &messages, &tools, &mut counts)?;
+        // Steering may have arrived during summarization. Never spend a
+        // generation (or run a tool) against the superseded instruction.
+        if let Ok(text) = pending.try_recv() {
+            instruction = Some(text);
+            continue;
+        }
+        let parts = composition(
+            &app.tokenizer,
+            body["messages"].as_array().context("Missing messages")?,
+            if wrap_up { &[] } else { &tools },
+            &mut counts,
+        )?;
         let (mut assistant, usage, finish) = tokio::select! {
             biased;
             Some(text)=pending.recv()=>{instruction=Some(text); continue}
@@ -391,6 +425,7 @@ async fn turn(
             j.partial.clear();
             app.rec.final_rate(j.decode.take()?.id)
         });
+        step += 1;
         let context = json!({"usage":usage,"parts":parts,"limit":app.limit,"step":step,"decode_tps":decode_tps});
         app.db.event(&s.id, "context", context)?;
         if calls.is_empty() {
@@ -398,11 +433,14 @@ async fn turn(
                 finish != "tool_calls",
                 "Missing tool calls in model response"
             );
+            let text = assistant["content"].as_str().unwrap_or_default();
             ensure!(
-                assistant["content"]
-                    .as_str()
-                    .is_some_and(|v| !v.trim().is_empty()),
+                !text.trim().is_empty(),
                 "Model returned no answer ({finish})"
+            );
+            ensure!(
+                !bare_invocation(text),
+                "The model returned an unparsed tool call. No action was taken."
             );
             app.db.event(&s.id, "assistant", assistant)?;
             ensure!(finish != "length", "Output token limit reached");
@@ -414,8 +452,8 @@ async fn turn(
             return Ok(());
         }
         ensure!(
-            !wrap_up && finish == "tool_calls" && calls.len() <= 16,
-            "Incomplete or excessive tool calls"
+            !wrap_up && finish == "tool_calls",
+            "Unexpected or incomplete tool calls"
         );
         let validated = validate_calls(&calls, &tools, &messages)?;
         for (i, call) in validated.iter().enumerate() {
@@ -522,18 +560,14 @@ async fn turn(
             app.db.event(&s.id,"tool",json!({"name":call.name,"path":call.args["path"],"id":id,"output":output,"diff":out.diff,"sources":out.sources,"skipped":duplicate,"error":out.error,"ms":ms}))?;
             messages.push(json!({"role":"tool","tool_call_id":id,"content":output}));
         }
-        progress.stalled = if made_progress {
-            0
-        } else {
-            progress.stalled + 1
-        };
+        progress.finish_batch(made_progress);
     }
-    anyhow::bail!("Final response interrupted. Send your latest instruction again.")
 }
 
 // xInfer normalizes each model's native tool syntax into a complete indexed
 // OpenAI tool delta followed by a finish chunk and an optional usage chunk.
 async fn generate(app: &App, id: Option<&str>, body: Value) -> Result<(Value, Value, String)> {
+    let stream_text = body["tool_choice"] != "none";
     let mut res = app.client.post(&app.api).json(&body).send().await?;
     if !res.status().is_success() {
         anyhow::bail!(
@@ -586,9 +620,20 @@ async fn generate(app: &App, id: Option<&str>, body: Value) -> Result<(Value, Va
             let delta = &choice["delta"];
             if let Some(token) = delta["content"].as_str() {
                 content.push_str(token);
-                if let Some(id) = id {
+                if let Some(id) = id.filter(|_| stream_text) {
                     if let Some(j) = app.jobs.lock().get_mut(id) {
-                        j.partial.push_str(token);
+                        // Hold a possible standalone tool envelope until the
+                        // stream resolves it as a structured call or text.
+                        if !j.partial.is_empty() {
+                            j.partial.push_str(token);
+                        } else {
+                            let start = content.trim_start();
+                            if !start.starts_with("<tool_call>")
+                                && !"<tool_call>".starts_with(start)
+                            {
+                                j.partial.push_str(&content);
+                            }
+                        }
                     }
                 }
             }
@@ -619,6 +664,21 @@ async fn generate(app: &App, id: Option<&str>, body: Value) -> Result<(Value, Va
 mod tests {
     use super::*;
     #[test]
+    fn tool_requests_are_distinct_from_explanations() {
+        assert!(bare_invocation(
+            " \n<tool_call>\n<function=edit_file>\n</function>\n</tool_call>"
+        ));
+        assert!(bare_invocation(
+            "<tool_call>{\"name\":\"read_file\"}</tool_call>"
+        ));
+        assert!(!bare_invocation("Example: <tool_call>{}</tool_call>"));
+        assert!(!bare_invocation(
+            "```xml\n<tool_call><function=edit_file></function></tool_call>\n```"
+        ));
+        assert!(!bare_invocation("Done."));
+    }
+
+    #[test]
     fn reads_are_idempotent_until_an_edit() {
         let mut progress = Progress::default();
         let read = |args| Call {
@@ -648,6 +708,20 @@ mod tests {
         progress.record(&edit);
         assert!(progress.duplicate(&edit));
         assert!(!progress.duplicate(&first));
+    }
+
+    #[test]
+    fn large_batches_validate_every_call_before_execution() {
+        let tools = executor::tools(false, true, false);
+        let mut batch: Vec<_> = (0..24).map(|i| json!({
+            "id":format!("call_{i}"), "function":{"name":"read_file","arguments":{"path":format!("{i}.rs")}}
+        })).collect();
+        assert_eq!(
+            validate_calls(&batch, &tools, &[]).unwrap().len(),
+            batch.len()
+        );
+        batch.last_mut().unwrap()["function"]["arguments"]["path"] = json!(false);
+        assert!(validate_calls(&batch, &tools, &[]).is_err());
     }
 
     #[test]
