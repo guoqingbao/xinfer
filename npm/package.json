@@ -1,7 +1,6 @@
 {
   "name": "xinfer-ai",
   "version": "0.14.10",
-  "assetVersion": "0.14.10",
   "description": "xInfer — a high-performance LLM inference engine in Rust with CUDA/Metal acceleration",
   "license": "MIT",
   "homepage": "https://github.com/guoqingbao/xinfer#readme",
@@ -16,6 +15,7 @@
     "xinfer": "bin/xinfer.js"
   },
   "scripts": {
+    "test": "node --test test/install.test.js",
     "prepack": "node scripts/prepare-package.js",
     "postpack": "node scripts/clean-package.js",
     "postinstall": "node scripts/install.js"

@@ -212,7 +212,12 @@ impl Inspection {
                 let dir = Dir::open_ambient_dir(&cwd, ambient_authority())?;
                 checked(&dir, Path::new(&path))?;
                 args.extend(["--".to_owned(), path]);
-                fixed_command(&cwd, "/usr/bin/ls", args).await?
+                let ls = if cfg!(target_os = "macos") {
+                    "/bin/ls"
+                } else {
+                    "/usr/bin/ls"
+                };
+                fixed_command(&cwd, ls, args).await?
             }
             Source::Find(path, opts) => {
                 let dir = Dir::open_ambient_dir(&cwd, ambient_authority())?;

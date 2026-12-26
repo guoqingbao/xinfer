@@ -78,7 +78,7 @@
         <pre><code><span class="token-comment">$</span> <span class="token-keyword">curl</span> <span class="token-flag">-sSL</span> <span class="token-string">https://guoqingbao.github.io/xinfer/install.sh</span> | <span class="token-keyword">bash</span></code><button class="copy-btn" data-copy-text="curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash">Copy</button></pre>
 
         <h2 id="npm" data-zh="npm 安装" data-en="npm Install">npm 安装</h2>
-        <pre><code><span class="token-keyword">npm</span> install <span class="token-flag">-g</span> <span class="token-string">xinfer-ai</span></code><button class="copy-btn" data-copy-text="npm install -g xinfer-ai">Copy</button></pre>
+        <pre><code><span class="token-keyword">npm</span> install <span class="token-flag">-g</span> <span class="token-string">xinfer-ai</span> <span class="token-flag">--allow-scripts=xinfer-ai</span></code><button class="copy-btn" data-copy-text="npm install -g xinfer-ai --allow-scripts=xinfer-ai">Copy</button></pre>
 
         <h2 id="build-source" data-zh="源码编译" data-en="Build from Source">源码编译</h2>
         <div class="tabs">
@@ -136,14 +136,14 @@ pip install target/wheels/xinfer*.whl --force-reinstall">Copy</button></pre>
           <li class="step-item">
             <h3 data-zh="Rust CLI 启动" data-en="Rust CLI Launch">Rust CLI 启动</h3>
             <pre><code><span class="token-comment"># FP8 模型 + Web UI + TurboQuant</span>
-<span class="token-keyword">xinfer</span> <span class="token-flag">--m</span> <span class="token-string">Qwen/Qwen3.6-27B-FP8</span> <span class="token-flag">--kvcache-dtype</span> <span class="token-value">turbo4</span> <span class="token-flag">--ui-server</span>
+<span class="token-keyword">xinfer</span> <span class="token-flag">--m</span> <span class="token-string">Qwen/Qwen3.6-27B-FP8</span> <span class="token-flag">--kvcache-dtype</span> <span class="token-value">turbo4</span> <span class="token-flag">--agent</span>
 
 <span class="token-comment"># GGUF 模型</span>
-<span class="token-keyword">xinfer</span> <span class="token-flag">--m</span> <span class="token-string">unsloth/Qwen3.5-27B-GGUF</span> <span class="token-flag">--f</span> <span class="token-string">Qwen3.5-27B-Q4_K_M.gguf</span> <span class="token-flag">--ui-server</span></code><button class="copy-btn" data-copy-text="xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --ui-server">Copy</button></pre>
+<span class="token-keyword">xinfer</span> <span class="token-flag">--m</span> <span class="token-string">unsloth/Qwen3.5-27B-GGUF</span> <span class="token-flag">--f</span> <span class="token-string">Qwen3.5-27B-Q4_K_M.gguf</span> <span class="token-flag">--agent</span></code><button class="copy-btn" data-copy-text="xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --agent">Copy</button></pre>
           </li>
           <li class="step-item">
             <h3 data-zh="Python 启动" data-en="Python Launch">Python 启动</h3>
-            <pre><code><span class="token-keyword">python3</span> <span class="token-flag">-m</span> <span class="token-string">xinfer.server</span> <span class="token-flag">--m</span> <span class="token-string">Qwen/Qwen3.6-27B-FP8</span> <span class="token-flag">--kvcache-dtype</span> <span class="token-value">turbo4</span> <span class="token-flag">--ui-server</span></code><button class="copy-btn" data-copy-text="python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --ui-server">Copy</button></pre>
+            <pre><code><span class="token-keyword">python3</span> <span class="token-flag">-m</span> <span class="token-string">xinfer.server</span> <span class="token-flag">--m</span> <span class="token-string">Qwen/Qwen3.6-27B-FP8</span> <span class="token-flag">--kvcache-dtype</span> <span class="token-value">turbo4</span> <span class="token-flag">--agent</span></code><button class="copy-btn" data-copy-text="python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --agent">Copy</button></pre>
           </li>
         </ol>
 

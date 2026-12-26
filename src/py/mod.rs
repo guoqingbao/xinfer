@@ -2,7 +2,7 @@ use crate::core::engine::LLMEngine;
 use crate::core::engine::StreamItem;
 use crate::core::engine::GLOBAL_RT;
 use crate::core::GenerationOutput;
-use crate::server::run_server;
+use crate::server::{ensure_server_bindings_available, resolve_server_addr, run_server};
 use crate::transfer::{PdConfig, PdMethod, PdRole};
 use crate::utils::chat_template::Message;
 use crate::utils::config::ReasoningEffort;
@@ -13,6 +13,8 @@ use parking_lot::RwLock;
 use pyo3::exceptions::PyStopIteration;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -28,7 +30,15 @@ pub struct Engine {
 impl Engine {
     #[new]
     #[pyo3(text_signature = "(econfig, dtype)")]
-    pub fn new(econfig: EngineConfig, dtype: String) -> PyResult<Self> {
+    pub fn new(mut econfig: EngineConfig, dtype: String) -> PyResult<Self> {
+        if econfig.server_mode == Some(true) {
+            crate::server::normalize_model_source(
+                &mut econfig.model_id,
+                &mut econfig.weight_path,
+                &mut econfig.weight_file,
+            )
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        }
         let dtype_parsed = match dtype.as_str() {
             "f16" | "bf16" | "f32" => get_dtype(Some(dtype)),
             _ => {
@@ -44,26 +54,60 @@ impl Engine {
         }
     }
 
-    #[pyo3(
-        name = "start_server",
-        text_signature = "($self, port, with_ui_server)"
-    )]
-    pub fn start_server(&self, port: usize, with_ui_server: bool) -> PyResult<()> {
+    #[pyo3(signature = (port, with_ui_server, *, host=None, agent=false,
+        agent_bind=None, agent_root=None, agent_data=None))]
+    pub fn start_server(
+        &self,
+        port: usize,
+        with_ui_server: bool,
+        host: Option<&str>,
+        agent: bool,
+        agent_bind: Option<&str>,
+        agent_root: Option<PathBuf>,
+        agent_data: Option<PathBuf>,
+    ) -> PyResult<()> {
+        if !agent && (agent_bind.is_some() || agent_root.is_some() || agent_data.is_some()) {
+            return Err(PyValueError::new_err("Agent options require agent=True"));
+        }
+        if agent
+            && matches!(
+                self.econfig.pd_config.as_ref().map(|pd| &pd.role),
+                Some(PdRole::Server)
+            )
+        {
+            return Err(PyValueError::new_err(
+                "Agent mode conflicts with PD server mode",
+            ));
+        }
+        let host = host.unwrap_or(if agent { "127.0.0.1" } else { "0.0.0.0" });
+        let addr = resolve_server_addr(host, Some(port), 8000)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let with_ui_server = with_ui_server || agent;
         GLOBAL_RT.block_on(async move {
+            if agent {
+                let bind = agent_bind
+                    .unwrap_or("0.0.0.0")
+                    .parse::<Ipv4Addr>()
+                    .map_err(|_| PyValueError::new_err("agent_bind must be an IPv4 address"))?;
+                ensure_server_bindings_available(&addr, true)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let workspace = crate::agent::prepare(&addr, bind, agent_root, agent_data)
+                    .await
+                    .map_err(|e| PyValueError::new_err(format!("Agent setup failed: {e:#}")))?;
+                workspace
+                    .start(self.engine.clone())
+                    .await
+                    .map_err(|e| PyValueError::new_err(format!("Agent start failed: {e:#}")))?;
+            }
             run_server(
                 self.engine.clone(),
                 self.econfig.clone(),
-                crate::server::ServerAddr::Tcp(
-                    (std::net::Ipv4Addr::UNSPECIFIED, port as u16).into(),
-                ),
+                addr,
                 with_ui_server,
             )
             .await
-            .map_err(|e| PyValueError::new_err(format!("Server error: {e:?}")))?;
-            Ok::<(), PyErr>(())
-        })?;
-
-        Ok(())
+            .map_err(|e| PyValueError::new_err(format!("Server error: {e:?}")))
+        })
     }
 
     #[pyo3(

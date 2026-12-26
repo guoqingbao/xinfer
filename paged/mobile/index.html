@@ -277,7 +277,7 @@ footer{padding:56px 0 28px;border-top:1px solid var(--c-border);position:relativ
         </div>
       </div>
       <div class="hero-alt">
-        <code>npm install -g xinfer-ai</code>
+        <code>npm install -g xinfer-ai --allow-scripts=xinfer-ai</code>
       </div>
       <div class="hero-btns">
         <a href="#install" class="bp" data-i="hero.cta1">Get Started</a>
@@ -405,9 +405,9 @@ footer{padding:56px 0 28px;border-top:1px solid var(--c-border);position:relativ
       </div>
     </div>
     <div id="tn" class="tpanel rv">
-      <div class="cb" data-cp="npm install -g xinfer-ai">
+      <div class="cb" data-cp="npm install -g xinfer-ai --allow-scripts=xinfer-ai">
         <div class="cb-h"><div class="cb-dots"><i></i><i></i><i></i></div><span class="cb-t">bash</span><button class="cpb" data-i="cp">Copy</button></div>
-        <div class="cb-b"><pre><span class="t-c">npm install</span> <span class="t-f">-g</span> <span class="t-s">xinfer-ai</span></pre></div>
+        <div class="cb-b"><pre><span class="t-c">npm install</span> <span class="t-f">-g</span> <span class="t-s">xinfer-ai</span> <span class="t-f">--allow-scripts=xinfer-ai</span></pre></div>
       </div>
     </div>
     <div id="tb" class="tpanel rv">
@@ -450,13 +450,13 @@ footer{padding:56px 0 28px;border-top:1px solid var(--c-border);position:relativ
     <div class="cb rv">
       <div class="cb-h"><div class="cb-dots"><i></i><i></i><i></i></div><span class="cb-t">bash</span><button class="cpb" data-i="cp">Copy</button></div>
       <div class="cb-b"><pre><span class="t-x" data-i="i.e1"># HuggingFace model with Web UI</span>
-<span class="t-c">xinfer</span> <span class="t-f">--m</span> <span class="t-s">Qwen/Qwen3.6-27B-FP8</span> <span class="t-f">--kvcache-dtype</span> <span class="t-s">turbo4</span> <span class="t-f">--ui-server</span>
+<span class="t-c">xinfer</span> <span class="t-f">--m</span> <span class="t-s">Qwen/Qwen3.6-27B-FP8</span> <span class="t-f">--kvcache-dtype</span> <span class="t-s">turbo4</span> <span class="t-f">--agent</span>
 
 <span class="t-x" data-i="i.e2"># Multi-GPU with local model</span>
-<span class="t-c">xinfer</span> <span class="t-f">--w</span> <span class="t-s">/path/to/model</span> <span class="t-f">--d</span> <span class="t-s">0,1</span> <span class="t-f">--ui-server</span>
+<span class="t-c">xinfer</span> <span class="t-f">--w</span> <span class="t-s">/path/to/model</span> <span class="t-f">--d</span> <span class="t-s">0,1</span> <span class="t-f">--agent</span>
 
 <span class="t-x" data-i="i.e3"># Python mode</span>
-<span class="t-c">python3</span> <span class="t-f">-m</span> <span class="t-s">xinfer.server</span> <span class="t-f">--m</span> <span class="t-s">Qwen/Qwen3.6-27B-FP8</span> <span class="t-f">--ui-server</span></pre></div>
+<span class="t-c">python3</span> <span class="t-f">-m</span> <span class="t-s">xinfer.server</span> <span class="t-f">--m</span> <span class="t-s">Qwen/Qwen3.6-27B-FP8</span> <span class="t-f">--agent</span></pre></div>
     </div>
   </div>
 </section>

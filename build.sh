@@ -143,7 +143,7 @@ mkdir -p "$DEST_DIR"
 if [[ "$IS_METAL" == true ]]; then
   echo "Metal feature detected. Skipping xinfer binary copy for python package."
 else
-  # CI builds the CLI on a separate runner with the same CUDA target.
+  # Reuse the CUDA CLI that CI just built for this target.
   if [[ -n "${XINFER_PREBUILT_BIN:-}" ]]; then
     XINFER_BINARY="$XINFER_PREBUILT_BIN"
     if [[ ! -s "$XINFER_BINARY" ]]; then

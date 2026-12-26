@@ -2,13 +2,15 @@ import argparse
 import multiprocessing as mp
 import os
 import signal
+import socket
 import sys
-import warnings
+import time
+from ipaddress import IPv4Address
 from xinfer import Engine, EngineConfig, GenerationConfig, PdConfig, PdMethod, PdRole
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Run Chat Server")
-    parser.add_argument("--host", type=str, default="0.0.0.0")
+    parser.add_argument("--host", help="API host (default 127.0.0.1 with --agent, otherwise 0.0.0.0)")
     parser.add_argument(
         "--port",
         "--p",
@@ -40,7 +42,11 @@ def parse_args():
     parser.add_argument("--pd-client", action="store_true")
     parser.add_argument("--pd-url", help="Url like `192.168.1.100:8888` \
         used for TCP/IP communication between PD server and client", type=str, default=None)
-    parser.add_argument("--ui-server", action="store_true")
+    parser.add_argument("--ui-server", action="store_true", help="Start Chat UI on API port + 1")
+    parser.add_argument("--agent", action="store_true", help="Start Chat UI and the agent workspace on API port + 2")
+    parser.add_argument("--agent-bind", type=IPv4Address, help="Workspace IPv4 address (default 0.0.0.0)")
+    parser.add_argument("--agent-root", help="Initial project directory (default current directory)")
+    parser.add_argument("--agent-data", help="Workspace data directory outside the project")
     parser.add_argument("--mcp_config", type=str, default=None)
     parser.add_argument("--mcp_command", type=str, default=None)
     parser.add_argument("--mcp_args", type=str, default=None)
@@ -63,9 +69,13 @@ def parse_args():
         help="external DFlash/DFlash2 draft model (HuggingFace id or local path)",
     )
 
-    args = parser.parse_args()
-    if args.pd_server and args.ui_server:
-        raise ValueError("PD Server cannot run with UI Server enabled!")
+    args = parser.parse_args(argv)
+    if args.pd_server and (args.ui_server or args.agent):
+        parser.error("--pd-server cannot be combined with --ui-server or --agent")
+    if not args.agent and any(v is not None for v in (args.agent_bind, args.agent_root, args.agent_data)):
+        parser.error("--agent-bind, --agent-root and --agent-data require --agent")
+    if args.agent and args.port is not None and not 1 <= args.port <= 65533:
+        parser.error("--agent requires an API port between 1 and 65533")
     if args.enforce_parser is not None:
         enforce_parser = args.enforce_parser.strip()
         if enforce_parser == "":
@@ -94,7 +104,12 @@ def parse_args():
             args.enforce_parser = enforce_parser
     return args
 
-def run_server(args):
+def run_server(args, control=None):
+    if control is not None:
+        from xinfer.xinfer import _AgentSupervisor
+        with control:
+            _AgentSupervisor.connect(control.fileno())
+
     # Build and run the engine in a child process so the parent can handle Ctrl+C.
     max_num_seqs = 1 if sys.platform == "darwin" else args.max_num_seqs
 
@@ -150,19 +165,20 @@ def run_server(args):
 
     engine = Engine(cfg, args.dtype)
 
-    # max_kvcache_tokens = max_model_len * max_num_seqs
-    # if args.max_model_len is None:
-    #     warnings.warn(f"Warning: max_model_len is not given, default to {max_model_len}, max kvcache tokens {max_kvcache_tokens}.")
-    
     port = args.port if args.port is not None else (7000 if args.pd_server else 8000)
-    engine.start_server(port, args.ui_server) # this will block
+    engine.start_server(
+        port, args.ui_server, host=args.host, agent=args.agent,
+        agent_bind=str(args.agent_bind) if args.agent_bind is not None else None,
+        agent_root=args.agent_root, agent_data=args.agent_data,
+    )
 
 
-def main():
-    args = parse_args()
+def _run_worker(args, control=None):
     ctx = mp.get_context("spawn")
-    server_proc = ctx.Process(target=run_server, args=(args,))
+    server_proc = ctx.Process(target=run_server, args=(args, control))
     server_proc.start()
+    if control is not None:
+        control.close()
 
     def _shutdown(signum, frame):
         if server_proc.is_alive():
@@ -184,7 +200,28 @@ def main():
     except KeyboardInterrupt:
         _shutdown(signal.SIGINT, None)
 
-    sys.exit(server_proc.exitcode or 0)
+    return server_proc.exitcode or 0
+
+
+def main():
+    args = parse_args()
+    if not args.agent or os.name != "posix":
+        sys.exit(_run_worker(args))
+
+    # Keep multiprocessing's spawn and signal handling. The native supervisor
+    # owns the private login, model arguments and one-shot rollback policy.
+    from xinfer.xinfer import _AgentSupervisor
+    supervisor = _AgentSupervisor(sys.argv[1:])
+    while True:
+        parent, child = socket.socketpair()
+        with parent, child:
+            supervisor.login(parent.fileno())
+            status = _run_worker(args, child)
+            argv = supervisor.next_args(parent.fileno())
+        if argv is None:
+            sys.exit(status)
+        args = parse_args(argv)
+        time.sleep(2)  # Allow GPU runners to release resources before reloading.
 
 
 if __name__ == "__main__":

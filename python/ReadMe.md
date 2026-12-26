@@ -1,3 +1,13 @@
+### Agent workspace
+
+From a trusted project directory, start the API, Chat UI and agent workspace with the installed wheel.
+
+```bash
+python3 -m xinfer.server --m Qwen/Qwen3-8B --agent
+```
+
+Open the Agent UI link printed in the terminal and keep it private. To run the Python API server alone, omit `--agent`. See the [agent guide](../docs/agent.md) for port and workspace settings.
+
 #### How to reproduce?
 **xInfer**
 ```shell

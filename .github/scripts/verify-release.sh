@@ -38,6 +38,10 @@ done
 require_package "Metal tar" "xinfer-$VERSION-darwin-arm64-metal.tar.gz"
 require_package "Metal wheel" wheels/"xinfer-$VERSION"-cp*macosx*_arm64.whl
 
+for wheel in wheels/*.whl; do
+  unzip -Z1 "$wheel" xinfer/server.py >/dev/null
+done
+
 packages=(*.tar.gz *.deb wheels/*.whl)
 if (( ${#packages[@]} != 26 )); then
   echo "Unexpected release files: ${packages[*]}" >&2

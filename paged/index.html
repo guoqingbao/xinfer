@@ -352,11 +352,11 @@
       <li class="step-item reveal">
         <h3 data-zh="安装 xInfer" data-en="Install xInfer">安装 xInfer</h3>
         <pre><code><span class="token-comment">$</span> <span class="token-keyword">curl</span> <span class="token-flag">-sSL</span> <span class="token-string">https://guoqingbao.github.io/xinfer/install.sh</span> | <span class="token-keyword">bash</span>
-<span class="token-comment"># Or, npm install -g xinfer-ai</span></code><button class="copy-btn" data-copy-text="curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash">Copy</button></pre>
+<span class="token-comment"># Or, npm install -g xinfer-ai --allow-scripts=xinfer-ai</span></code><button class="copy-btn" data-copy-text="curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash">Copy</button></pre>
       </li>
       <li class="step-item reveal">
         <h3 data-zh="启动模型 + Web UI" data-en="Launch Model + Web UI">启动模型 + Web UI</h3>
-        <pre><code><span class="token-comment">$</span> <span class="token-keyword">xinfer</span> <span class="token-flag">--m</span> <span class="token-string">Qwen/Qwen3.6-27B-FP8</span> <span class="token-flag">--kvcache-dtype</span> <span class="token-value">turbo4</span> <span class="token-flag">--ui-server</span></code><button class="copy-btn" data-copy-text="xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --ui-server">Copy</button></pre>
+        <pre><code><span class="token-comment">$</span> <span class="token-keyword">xinfer</span> <span class="token-flag">--m</span> <span class="token-string">Qwen/Qwen3.6-27B-FP8</span> <span class="token-flag">--kvcache-dtype</span> <span class="token-value">turbo4</span> <span class="token-flag">--agent</span></code><button class="copy-btn" data-copy-text="xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --agent">Copy</button></pre>
       </li>
       <li class="step-item reveal">
         <h3 data-zh="调用 API" data-en="Call the API">调用 API</h3>

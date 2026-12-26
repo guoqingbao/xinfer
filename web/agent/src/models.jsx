@@ -19,7 +19,7 @@ import './models.css'
 const memory = (n) => (n ? size(n) : '0 GiB')
 const gpuIds = (ids) => 'GPU ' + ids.join(', ')
 
-function Capacity({ gpus }) {
+function Capacity({ gpus, metal }) {
   const t = useT()
   const total = gpus.reduce((n, g) => n + g.total, 0),
     available = gpus.reduce((n, g) => n + g.free + g.reclaim, 0)
@@ -34,8 +34,10 @@ function Capacity({ gpus }) {
       <div className="modelLine">
         <strong>
           <Cpu />
-          {gpus.length} {t(gpus.length === 1 ? 'GPU' : 'GPUs', 'GPU')} · {memory(total)}{' '}
-          {t('total', '总容量')}
+          {metal
+            ? t('Metal memory budget', 'Metal 内存预算')
+            : `${gpus.length} ${t(gpus.length === 1 ? 'GPU' : 'GPUs', 'GPU')}`}{' '}
+          · {memory(total)}
         </strong>
         <span>
           {memory(available)} {t('available after unload', '卸载后可用')}
@@ -252,7 +254,7 @@ export function ServerSettings({ db, notify }) {
             )}
           </div>
         ) : null}
-        {data && <Capacity gpus={data.gpus} />}
+        {data && <Capacity gpus={data.gpus} metal={data.metal} />}
       </section>
       <div className="row">
         <h3>

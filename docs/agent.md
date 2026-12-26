@@ -8,6 +8,8 @@ Start xInfer from a trusted project directory or specify one with `--agent-root`
   --server 127.0.0.1:8000
 ```
 
+With the Python wheel, run `python3 -m xinfer.server --m /path/to/model --agent`. Python starts the workspace and Chat UI on the same engine as the API. Omit `--agent` for the API alone or use `--ui-server` for chat and the API. On macOS and Linux, both the native CLI and `python3 -m xinfer.server --agent` support restart, stop and model switching from Settings. Calling `Engine.start_server` directly leaves process management to the embedding application.
+
 Open the highlighted **Agent UI** link immediately below the Chat UI link. The default listener prints the LAN link first and the loopback link second. Both include the same 16-character access token in the URL fragment (`#token=…`). The browser removes its secret fragment from the address bar and stores the bearer token in session storage. Starting a new CLI process generates a new URL. Restarts and model switches from Settings retain the current token. Protect terminal output and service logs. Anyone with the URL can change permissions and run commands as the service account.
 
 | Port | Role | Access |
@@ -23,15 +25,15 @@ The agent calls the model API from the server. The Chat shortcut opens port + 1 
 
 ## Managing the server
 
-Open **Settings → Inference server** to restart or stop the native Unix CLI. Confirm the action after active requests and agent turns finish. Restart reloads the current model and retains the API address, workspace, history and login. Executor sharing ends at shutdown. **Stop** closes all three listeners. Start xInfer from the terminal to bring them back.
+Open **Settings → Inference server** to restart or stop the server. Confirm the action after active requests and agent turns finish. Restart reloads the current model and retains the API address, workspace, history and login. Executor sharing ends at shutdown. **Stop** closes all three listeners. Start xInfer from the terminal to bring them back.
 
-**Model library** scans the local Hugging Face hub cache, including cached snapshots and their linked files. The search path follows `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, then `HF_HOME/hub`, with the usual default of `~/.cache/huggingface/hub` on Linux. Choose **Add model cache folder** for a trusted absolute path on the server. The library checks the folder and its immediate subfolders. Add a deeper directory directly if needed. Removing a folder only removes its saved scan location. Use **Rescan models** after changing files or GPU workloads.
+**Model library** scans the local Hugging Face hub cache, including cached snapshots and their linked files. The search path follows `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, then `HF_HOME/hub`, with the usual default of `~/.cache/huggingface/hub` on Linux and macOS. Choose **Add model cache folder** for a trusted absolute path on the server. The library checks the folder and its immediate subfolders. Add a deeper directory directly if needed. Removing a folder only removes its saved scan location. Use **Rescan models** after changing files or GPU workloads.
 
-Expand **Model details** to check the architecture, disk size, path and planned CUDA devices. The support check uses architecture, quantization, build features and required files. It cannot verify every tensor or tokenizer without loading the model. Model discovery never downloads weights.
+Expand **Model details** to check the architecture, disk size, path and planned GPU placement. The support check uses architecture, quantization, build features and required files. It cannot verify every tensor or tokenizer without loading the model. Model discovery never downloads weights.
 
-* **Fits on** uses installed capacity on CUDA-visible GPUs, estimated GPU weights and a reserve of 10% of each shard or 2 GiB per GPU, whichever is larger. Qwen4 safetensors estimates exclude CPU-backed n-gram tables. NCCL builds can split weights across compatible GPUs.
-* **Ready to switch** also checks free memory plus the estimated allocation released by the current instance. The planner tracks GPU processes that appear during loading and caps the estimate at the startup memory change. Other processes starting during that interval can affect the estimate. Actual memory needs depend on context size, KV cache, CUDA graphs and runtime buffers.
-* **Switch** is available for eligible local models on a single-node CUDA server with NVIDIA telemetry. The server checks placement again on confirmation. A switch resets model-specific options such as the previous draft model, in-place quantization and KV dtype. If the replacement exits before becoming ready, the CLI attempts to restore the previous launch once. Check terminal output if startup fails.
+* **Fits on** compares estimated GPU weights against CUDA device capacity or the Metal recommended working set. It includes a reserve of 10% of each shard or 2 GiB per GPU, whichever is larger. Qwen4 safetensors estimates exclude CPU-backed n-gram tables. NCCL builds can split weights across compatible GPUs.
+* **Ready to switch** also checks free memory plus the estimated allocation released by the current instance. On Macs with unified memory, the planner caps free space by available system memory and counts only this worker’s Metal allocations as reclaimable. On CUDA, the planner tracks GPU processes that appear during loading and caps the estimate at the startup memory change. Other processes starting during that interval can affect the estimate. Actual memory needs depend on context size, KV cache, CUDA graphs and runtime buffers.
+* **Switch** is available for eligible local models on a single-node server with Metal memory reporting or NVIDIA telemetry. The server checks placement again on confirmation. A switch resets model-specific options such as the previous draft model, in-place quantization and KV dtype. If the replacement exits before becoming ready, the supervisor attempts to restore the previous launch once. Check terminal output if startup fails.
 
 ## Activity log
 

@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Existing release tag to rebuild, for example v0.14.10"
+        description: "Rebuild the selected ref for this release tag (vX.Y.Z)"
         required: true
-        default: "v0.14.10"
+        type: string
   push:
     tags:
       - "v*.*.*"
@@ -21,28 +21,24 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Validate that all package versions match the tag
+  # Validate the native release tag
   # ---------------------------------------------------------------------------
   validate:
     name: validate-version
+    # Manual rebuilds can use a later fix with the same Cargo version.
+    if: github.event_name == 'workflow_dispatch' || (github.ref_type == 'tag' && github.event.created)
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v6
-      - name: Validate package versions
+      - name: Validate Cargo version
         id: version
         env:
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-          npm_version="$(node -p "require('./npm/package.json').version")"
-          npm_asset="$(node -p "require('./npm/package.json').assetVersion")"
-          if [ "$cargo_version" != "$npm_version" ] || [ "$cargo_version" != "$npm_asset" ]; then
-            echo "Cargo version ($cargo_version), npm version ($npm_version) and assetVersion ($npm_asset) must match" >&2
-            exit 1
-          fi
           expected_tag="v${cargo_version}"
           release_tag="$RELEASE_TAG"
           if [ "$release_tag" != "$expected_tag" ]; then
@@ -55,13 +51,12 @@ jobs:
       - name: Check lockfile and shared tokenizer before starting the build matrix
         run: cargo tree --locked -i tokenizers
 
-  # Each SM and package runs on a fresh standard runner. Pull the image
-  # after reclaiming disk space so large CUDA layers fit on the host.
-  cuda-binary:
-    name: cuda-sm${{ matrix.sm }}-binary
+  # Build both packages in one container per SM so maturin can reuse Cargo's target directory.
+  cuda:
+    name: cuda-sm${{ matrix.sm }}
     needs: validate
     runs-on: ${{ matrix.sm == '121' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    strategy: &cuda_targets
+    strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
@@ -87,8 +82,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - &cuda_build
-        name: Build in CUDA container
+      - name: Build CLI, Debian package and Python wheel
         env:
           IMAGE: ${{ matrix.image }}
           CUDA_COMPUTE_CAP: ${{ matrix.sm }}
@@ -101,58 +95,33 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
             -e CUDA_COMPUTE_CAP -e VERSION -e CARGO_BUILD_JOBS -e RAYON_NUM_THREADS \
             -e CUDAFORGE_THREADS -e CMAKE_BUILD_PARALLEL_LEVEL \
-            "$IMAGE" bash .github/scripts/package-cuda.sh "$GITHUB_JOB"
+            "$IMAGE" bash .github/scripts/package-cuda.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: xinfer-build-cuda-sm${{ matrix.sm }}-binary
-          path: dist/
-          if-no-files-found: error
-          compression-level: 0
-
-  cuda-wheel:
-    name: cuda-sm${{ matrix.sm }}-wheel
-    needs: [validate, cuda-binary]
-    runs-on: ${{ matrix.sm == '121' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    strategy: *cuda_targets
-    steps:
-      - *checkout
-      - uses: actions/download-artifact@v8
-        with:
-          name: xinfer-build-cuda-sm${{ matrix.sm }}-binary
-          path: prebuilt
-      - *cuda_build
-      - uses: actions/upload-artifact@v7
-        with:
-          name: xinfer-build-cuda-sm${{ matrix.sm }}-wheel
+          name: xinfer-build-cuda-sm${{ matrix.sm }}
           path: dist/
           if-no-files-found: error
           compression-level: 0
 
   metal:
-    name: metal-darwin-arm64-${{ matrix.package }}
+    name: metal-darwin-arm64
     runs-on: macos-latest
     needs: validate
     env:
       # BF16 kernels require macOS 14+ / Metal 3.1.
       MACOSX_DEPLOYMENT_TARGET: "14.0"
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [binary, wheel]
     steps:
       - *checkout
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
       - name: Build and package binary
-        if: matrix.package == 'binary'
         run: |
-          cargo build --release --target aarch64-apple-darwin --bin xinfer --features metal
+          # Use the same native target directory as maturin.
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+          cargo build --release --bin xinfer --features metal
           mkdir -p dist
           tar -czf "dist/xinfer-${{ needs.validate.outputs.version }}-darwin-arm64-metal.tar.gz" \
-            -C target/aarch64-apple-darwin/release xinfer
+            -C target/release xinfer
       - name: Build and collect Python wheel
-        if: matrix.package == 'wheel'
         run: |
           python3 -m venv "$RUNNER_TEMP/wheel-env"
           source "$RUNNER_TEMP/wheel-env/bin/activate"
@@ -160,9 +129,14 @@ jobs:
           ./build.sh --release --features metal,python
           mkdir -p dist/wheels
           cp target/wheels/*.whl dist/wheels/
+      - name: Check installed Python agent entry point
+        run: |
+          source "$RUNNER_TEMP/wheel-env/bin/activate"
+          python -m pip install --no-deps target/wheels/*.whl
+          python tests/agent/python_server.py
       - uses: actions/upload-artifact@v7
         with:
-          name: xinfer-build-darwin-arm64-metal-${{ matrix.package }}
+          name: xinfer-build-darwin-arm64-metal
           path: dist/
           if-no-files-found: error
           compression-level: 0
@@ -173,7 +147,7 @@ jobs:
   checksums:
     name: checksums
     runs-on: ubuntu-latest
-    needs: [validate, cuda-binary, cuda-wheel, metal]
+    needs: [validate, cuda, metal]
     permissions:
       contents: write
     steps:
@@ -406,20 +380,26 @@ jobs:
             fi
           fi
 
-          print_binary_hints() {
+          print_install_hints() {
+            local cli="${1:-xinfer}"
+            local api_args="--server 127.0.0.1:8000"
+            if [ "$cli" != xinfer ]; then api_args=""; fi
             echo ""
             echo "============================================"
-            echo " xInfer binary installed"
+            echo " xInfer installed"
             echo "============================================"
             echo ""
-            echo " HuggingFace model:"
-            echo "   xinfer --m Qwen/Qwen3-8B --ui-server"
+            echo " Run from a trusted project directory on a trusted network."
+            echo " Open the Agent UI link printed in the terminal and keep it private."
             echo ""
-            echo " Local model path:"
-            echo "   xinfer --w /path/to/model --ui-server"
+            echo " Hugging Face model"
+            echo "   ${cli} --m Qwen/Qwen3-8B --agent"
             echo ""
-            echo " API server (no UI):"
-            echo "   xinfer --m Qwen/Qwen3-8B --server"
+            echo " Local model"
+            echo "   ${cli} --m /path/to/model --agent"
+            echo ""
+            echo " API only"
+            echo "   ${cli} --m Qwen/Qwen3-8B${api_args:+ $api_args}"
             echo "============================================"
           }
 
@@ -446,7 +426,7 @@ jobs:
               return 1
             fi
             rm -rf "$tmp"
-            print_binary_hints
+            print_install_hints
           }
 
           install_tarball() {
@@ -477,7 +457,7 @@ jobs:
               ${SUDO} cp -a "${tmp}/lib/"* "${lib_dir}/"
             fi
             rm -rf "$tmp"
-            print_binary_hints
+            print_install_hints
           }
 
           install_pip() {
@@ -498,20 +478,7 @@ jobs:
               echo "  Try: ${SUDO:+sudo }${PIP} install xinfer --index-url ${INDEX_BASE}/${platform}/" >&2
               return 1
             fi
-            echo ""
-            echo "============================================"
-            echo " xInfer installed via Python package"
-            echo "============================================"
-            echo ""
-            echo " HuggingFace model:"
-            echo "   python3 -m xinfer.server --m Qwen/Qwen3-8B --ui-server"
-            echo ""
-            echo " Local model path:"
-            echo "   python3 -m xinfer.server --w /path/to/model --ui-server"
-            echo ""
-            echo " API server (no UI):"
-            echo "   python3 -m xinfer.server --m Qwen/Qwen3-8B --server"
-            echo "============================================"
+            print_install_hints "python3 -m xinfer.server"
           }
 
           if [ "$PLATFORM" = "metal" ]; then
@@ -580,48 +547,3 @@ jobs:
           path: site
       - uses: actions/deploy-pages@v4
         id: deploy
-
-  # ---------------------------------------------------------------------------
-  # Publish npm package
-  # ---------------------------------------------------------------------------
-  publish-npm:
-    name: publish-npm
-    runs-on: ubuntu-latest
-    needs: [validate, checksums]
-    permissions:
-      contents: read
-      id-token: write
-    environment: xInfer
-    env:
-      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-      - name: Check npm package version
-        id: npm_version
-        run: |
-          VERSION="${{ needs.validate.outputs.version }}"
-          PACKAGE_NAME="$(node -p "require('./npm/package.json').name")"
-          LATEST_VERSION="$(npm view "$PACKAGE_NAME" version 2>/dev/null || true)"
-          if npm view "${PACKAGE_NAME}@${VERSION}" version >/dev/null 2>&1; then
-            echo "${PACKAGE_NAME}@${VERSION} already exists on npm; skipping publish."
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "${PACKAGE_NAME}@${VERSION} does not exist on npm; publishing is allowed."
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-          echo "latest=${LATEST_VERSION:-unknown}" >> "$GITHUB_OUTPUT"
-      - name: Skip when NPM_TOKEN is not configured
-        if: env.NODE_AUTH_TOKEN == ''
-        run: echo "NPM_TOKEN is not configured; skipping npm publish."
-      - name: Skip when npm version already exists
-        if: env.NODE_AUTH_TOKEN != '' && steps.npm_version.outputs.exists == 'true'
-        run: echo "npm latest is ${{ steps.npm_version.outputs.latest }}; version ${{ needs.validate.outputs.version }} already exists."
-      - name: Publish npm package
-        if: env.NODE_AUTH_TOKEN != '' && steps.npm_version.outputs.exists != 'true'
-        run: |
-          npm install -g npm@12
-          npm stage publish ./npm --access public --provenance

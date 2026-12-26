@@ -1,0 +1,48 @@
+name: Publish npm wrapper
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: publish-npm
+
+jobs:
+  stage:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    environment: xInfer
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: npm
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm install -g npm@12
+      - run: npm test
+      - name: Check published wrapper versions
+        id: check
+        run: |
+          package="$(node -p "require('./package.json').name")"
+          version="$(node -p "require('./package.json').version")"
+          # A registry lookup failure must not be treated as an unpublished version.
+          versions="$(npm view "$package" versions --json)"
+          published="$(node -p 'JSON.parse(process.argv[1]).includes(process.argv[2])' "$versions" "$version")"
+          if [ "$published" = true ]; then
+            echo "$package@$version is already published. Skipping."
+          else
+            echo "stage=true" >> "$GITHUB_OUTPUT"
+          fi
+      # Configure this workflow as a trusted publisher on npmjs.com.
+      - name: Stage wrapper with OIDC for maintainer approval
+        if: steps.check.outputs.stage == 'true'
+        run: npm stage publish --access public --provenance
