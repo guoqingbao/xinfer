@@ -1,0 +1,174 @@
+//! Model management lives on the authenticated agent listener only.
+use super::*;
+use crate::utils::config::EngineConfig;
+use std::{collections::HashSet, fs};
+mod discover;
+mod gpu;
+use gpu::Gpu;
+pub(super) use gpu::{snapshot, Snapshot};
+
+pub(super) struct Inventory {
+    scan: AsyncMutex<()>,
+    current: Option<PathBuf>,
+    repo: Option<String>,
+    ranks: Vec<usize>,
+    single_node: bool,
+    owned: gpu::Ownership,
+}
+impl Inventory {
+    pub fn new(before: Snapshot, after: Snapshot, c: &EngineConfig) -> Self {
+        let ranks = c.device_ids.clone().unwrap_or_else(|| vec![0]);
+        Self {
+            scan: Default::default(),
+            current: c
+                .weight_file
+                .as_ref()
+                .or(c.weight_path.as_ref())
+                .and_then(|p| fs::canonicalize(p).ok()),
+            repo: c.model_id.clone(),
+            owned: gpu::ownership(before, after, &ranks),
+            ranks,
+            single_node: c.num_nodes == 1,
+        }
+    }
+}
+
+#[derive(Serialize, Default)]
+pub(super) struct Model {
+    pub id: String,
+    pub path: PathBuf,
+    name: String,
+    arch: String,
+    format: String,
+    bytes: u64,
+    gpu_bytes: u64,
+    #[serde(skip)]
+    heads: usize,
+    supported: bool,
+    reason: Option<String>,
+    current: bool,
+    required: Option<usize>,
+    pub devices: Vec<usize>,
+}
+
+#[derive(Serialize)]
+pub(super) struct Catalog {
+    hub: PathBuf,
+    folders: Vec<PathBuf>,
+    gpus: Vec<Gpu>,
+    pub models: Vec<Model>,
+    truncated: bool,
+    single_node: bool,
+}
+pub(super) fn display_name(config: &EngineConfig) -> Option<String> {
+    let p = Path::new(config.weight_path.as_ref()?);
+    if p.parent()?.file_name()? == "snapshots" {
+        discover::repo(p)
+    } else {
+        None
+    }
+}
+fn hub() -> PathBuf {
+    std::env::var_os("HF_HUB_CACHE")
+        .or_else(|| std::env::var_os("HUGGINGFACE_HUB_CACHE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HF_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| dirs::cache_dir().unwrap_or_default().join("huggingface"))
+                .join("hub")
+        })
+}
+
+pub(super) async fn catalog(app: &App) -> Result<Catalog> {
+    let inv = &app.inventory;
+    let _guard = inv.scan.try_lock().context("Scan in progress")?;
+    let folders: Vec<PathBuf> = {
+        let db = app.db.0.lock();
+        let mut stmt = db.prepare("SELECT path FROM model_folders ORDER BY path")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let hub = hub();
+    let roots = std::iter::once(hub.clone())
+        .chain(folders.clone())
+        .collect();
+    let (mut models, truncated) =
+        tokio::task::spawn_blocking(move || discover::scan(roots)).await?;
+    let gpus = gpu::available(snapshot().await, inv);
+    for model in &mut models {
+        model.current = inv
+            .current
+            .as_ref()
+            .is_some_and(|p| model.path.canonicalize().ok().as_ref() == Some(p))
+            || inv.repo.as_ref().is_some_and(|repo| model.name == *repo);
+        model.required = gpu::plan(model, &gpus, false).map(|v| v.len());
+        if inv.single_node && model.supported && !model.current && app.control.available() {
+            model.devices = gpu::plan(model, &gpus, true).unwrap_or_default();
+        }
+    }
+    models.sort_by_key(|m| {
+        (
+            !m.current,
+            m.devices.is_empty(),
+            !m.supported,
+            m.name.to_lowercase(),
+        )
+    });
+    Ok(Catalog {
+        hub,
+        folders,
+        models,
+        gpus,
+        truncated,
+        single_node: inv.single_node,
+    })
+}
+pub(super) async fn list(State(app): State<App>) -> Result<Json<Catalog>, Fault> {
+    Ok(Json(catalog(&app).await?))
+}
+#[derive(Deserialize)]
+pub(super) struct Folder {
+    path: String,
+    #[serde(default)]
+    remove: bool,
+}
+pub(super) async fn folder(State(app): State<App>, Json(req): Json<Folder>) -> Reply {
+    if req.remove {
+        app.db
+            .0
+            .lock()
+            .execute("DELETE FROM model_folders WHERE path=?", [req.path])?;
+    } else {
+        let path = PathBuf::from(req.path.trim());
+        ensure!(
+            path.is_absolute(),
+            "Enter an absolute folder path on the server"
+        );
+        let path = path.canonicalize().context("Cannot open folder")?;
+        ensure!(
+            path.is_dir()
+                && path.parent().is_some()
+                && !["/proc", "/sys", "/dev"]
+                    .iter()
+                    .any(|s| path.starts_with(s)),
+            "Choose a model directory"
+        );
+        let db = app.db.0.lock();
+        ensure!(
+            db.query_row("SELECT COUNT(*) FROM model_folders", [], |r| r
+                .get::<_, usize>(0))?
+                < 32,
+            "Too many folders"
+        );
+        ensure!(
+            hub().canonicalize().as_ref().ok() != Some(&path),
+            "Hugging Face cache is already scanned"
+        );
+        db.execute(
+            "INSERT OR IGNORE INTO model_folders VALUES (?)",
+            [path.to_str().context("Invalid folder name")?],
+        )?;
+    }
+    Ok(Json(json!({"ok":true})))
+}

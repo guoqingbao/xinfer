@@ -14,7 +14,7 @@
 | **⚡** | Fast | Native Flash Attention, FlashInfer, CUDA Graphs, continuous batching, prefix caching, PD disaggregation. Up to **197 tok/s** decode for `30B+` models on consumer GPUs |
 | **🪶** | Tiny footprint | Core scheduling + attention logic in **< 5 000 lines** of Rust |
 | **🌍** | Cross-platform | CUDA (Linux/Windows), Metal (macOS). Same binary, same API |
-| **🏭** | Production-ready | OpenAI/Anthropic-compatible APIs, built-in ChatGPT-style Web UI, MCP tool calling, structured outputs, embedding + tokenizer endpoints, multi-token prediction (MTP) |
+| **🏭** | Production-ready | OpenAI/Anthropic-compatible APIs, coding agent, chat and server monitoring, MCP tool calling, structured outputs, embedding + tokenizer endpoints, multi-token prediction (MTP) |
 | **🗜️** | Aggressive KV compression | TurboQuant (`2–4 bit` KV cache) extends context up to **4.3×** with minimal quality loss. Run `30B+` MoE models with **millions of context** on single 24/32 GB GPUs |
 | **🔥** | V100 + NVFP4 | First-ever NVFP4 + low-bit KV cache on V100 — no hardware FP4 needed, coherent output on legacy GPUs |
 | **🐍** | Lightweight Python bindings | Optional PyO3 wheel when you need a Python entry point |
@@ -45,20 +45,22 @@ npm install -g xinfer-ai --force
 
 ### ▶️ Run
 
+Run these native CLI examples from a trusted project directory or specify one with `--agent-root`. [`--agent`](docs/agent.md) starts the inference API, chat and the coding workspace. Open the highlighted **Agent UI** link below Chat UI in the terminal. The workspace listens on all IPv4 interfaces by default. Keep the link private because its token grants permission to run commands as your OS user. Add `--agent-bind 127.0.0.1` to restrict the workspace to this machine.
+
 **Using HuggingFace Model ID:**
 ```bash
-xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --ui-server
+xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --agent
 ```
 
 **Using local model path:**
 ```bash
-xinfer --m /home/Qwen3.6-35B-A3B --d 0,1 --ui-server
+xinfer --m /home/Qwen3.6-35B-A3B --d 0,1 --agent
 ```
 
-**Python usage:**
+**Python API server** (use the native CLI for the agent workspace)
 ```bash
 # python3 -m xinfer.chat
-python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --ui-server
+python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4
 ```
 
 **Speculative decoding (MTP & DFlash2)**
@@ -66,13 +68,13 @@ python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --ui-se
 Built-in MTP (model must include MTP heads):
 
 ```bash
-xinfer --m Qwen/Qwen3.5-35B-A3B --d 0,1 --ui-server --num-speculative-tokens 3
+xinfer --m Qwen/Qwen3.5-35B-A3B --d 0,1 --agent --num-speculative-tokens 3
 ```
 
 External DFlash2 draft model:
 
 ```bash
-xinfer --m Qwen/Qwen3.8-... --d 0,1 --ui-server \
+xinfer --m Qwen/Qwen3.8-... --d 0,1 --agent \
   --draft-model <dflash2-draft-id-or-path> --num-speculative-tokens 7
 ```
 
@@ -84,12 +86,10 @@ MoE expert offloading is supported on CUDA only. Run a large MoE model with expe
 
 ```bash
 XINFER_MOE_OFFLOAD=0.2 xinfer \
-  --m Qwen/Qwen3.5-35B-A3B-FP8 --d 0,1 --ui-server
+  --m Qwen/Qwen3.5-35B-A3B-FP8 --d 0,1 --agent
 ```
 
 See the [MoE expert offloading guide](docs/moe_offload.md) for configuration and TP details.
-
-> **Tip:** Open `http://IP:8001` for the built-in chat UI, or use `http://IP:8000/v1/` as your API `Base URL`.
 
 ---
 
@@ -214,7 +214,7 @@ xinfer --m Qwen/Qwen3.6-35B-A3B-FP8 --kvcache-dtype fp8
 xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4
 
 # 26B Gemma4 (local model, occupy more kvcache with --kv-fraction)
-xinfer --w /data/gemma-4-26B-A4B-it --ui-server --port 9000 --kv-fraction 0.8
+xinfer --m /data/gemma-4-26B-A4B-it --agent --port 9000 --kv-fraction 0.8
 
 # 30B MoE GGUF + turbo4
 xinfer --m unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF \
@@ -236,33 +236,35 @@ xinfer --m /path/to/model.gguf --kvcache-dtype q8_0
 
 ### Running Models
 
-> **Tip:** By default, xInfer starts an OpenAI-compatible API server at `http://localhost:8000`. Add `--ui-server` to also launch the built-in ChatGPT-style Web UI at `http://localhost:8001`.
+With `--agent`, the inference API defaults to `http://127.0.0.1:8000/v1/`, Chat UI uses port 8001 and Agent UI uses port 8002. Changing `--port` moves the two UIs to the next two ports. The workspace token protects Agent UI only. Secure the chat listener separately.
+
+Use the workspace to review Git changes, pair remote executors and inspect inference statistics and logs. In **Settings**, restart or stop the server, browse the Hugging Face cache, add local model cache folders and switch models based on GPU capacity and availability. See the [workspace guide](docs/agent.md).
 
 ```bash
-# FP8 model (sm90+ with cutlass) + web UI
-xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server
+# FP8 model (SM90+ with CUTLASS) and agent workspace
+xinfer --m Qwen/Qwen3.6-27B-FP8 --agent
 
 # Qwen4-35B-A3B-FP8 (text inference; PLE defaults to host RAM, about 19.1 GiB)
 # Allow up to four active requests to be batched together
-xinfer --m /data/Qwen4-35B-A3B-FP8 --ui-server --max-num-seqs 4
+xinfer --m /data/Qwen4-35B-A3B-FP8 --agent --max-num-seqs 4
 
 xinfer --m unsloth/Qwen4-35B-A3B-GGUF --f UD-Q4_K_M
 
 # Optional: avoid eagerly copying the PLE table into RAM; accessed pages use OS page cache
-XINFER_QWEN4_PLE_STORAGE=mmap xinfer --m /data/Qwen4-35B-A3B-FP8 --ui-server
+XINFER_QWEN4_PLE_STORAGE=mmap xinfer --m /data/Qwen4-35B-A3B-FP8 --agent
 
 # Unquantized Safetensors (multi-GPU)
 xinfer --d 0,1 --m Qwen/Qwen3-30B-A3B-Instruct-2507 --kvcache-dtype fp8
 
 # Tencent Hy4.1 Flash (BF16, text and images). Adjust the GPU list to your setup.
 # Keep the default KV cache type and omit --isq. Engram tables are memory-mapped from the checkpoint.
-xinfer --d 0,1,2,3,4,5,6,7 --m /path/Hy4.1-flash --ui-server
+xinfer --d 0,1,2,3,4,5,6,7 --m /path/Hy4.1-flash --agent
 
 # ISQ on-the-fly quantization
 xinfer --m Qwen/Qwen3.6-35B-A3B --isq q4k
 
 # DeepSeek V4 Flash (2-bit ISQ MoE, ~46 GB weights/GPU on 2× TP)
-xinfer --d 0,1 --m /path/DeepSeek-V4-Flash --isq w2 --kv-fraction 0.7 --ui-server
+xinfer --d 0,1 --m /path/DeepSeek-V4-Flash --isq w2 --kv-fraction 0.7 --agent
 
 # NVFP4 model
 xinfer --m unsloth/Qwen3.6-27B-NVFP4
@@ -372,16 +374,16 @@ xinfer --m unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF \
 # Upload images via built-in Chat UI or send image_url in API requests
 
 # Qwen3.6 35B MoE (FP8, multimodal)
-xinfer --m Qwen/Qwen3.6-35B-A3B-FP8 --ui-server
+xinfer --m Qwen/Qwen3.6-35B-A3B-FP8 --agent
 
 # Qwen3-VL 8B (GGUF)
-xinfer --m unsloth/Qwen3-VL-8B-Instruct-GGUF --f Qwen3-VL-8B-Instruct-Q8_0.gguf --ui-server
+xinfer --m unsloth/Qwen3-VL-8B-Instruct-GGUF --f Qwen3-VL-8B-Instruct-Q8_0.gguf --agent
 
 # Gemma4 26B MoE (NVFP4, multimodal)
-xinfer --m unsloth/gemma-4-26b-a4b-it-NVFP4 --ui-server
+xinfer --m unsloth/gemma-4-26b-a4b-it-NVFP4 --agent
 
 # Mistral-3 VL 3B (BF16, multimodal)
-xinfer --m mistralai/Ministral-3-3B --ui-server
+xinfer --m mistralai/Ministral-3-3B --agent
 ```
 
 </details>
@@ -443,7 +445,7 @@ Distribute inference across multiple machines using TCP-based NCCL bootstrap. No
 ```bash
 # Node 0 (master, 192.168.1.100): scheduler + API
 xinfer --d 0,1,2,3 --m /data/DeepSeek-R1/ \
-  --num-nodes 2 --node-rank 0 --master-addr 192.168.1.100 --ui-server
+  --num-nodes 2 --node-rank 0 --master-addr 192.168.1.100 --agent
 
 # Node 1 (worker, 192.168.1.101): forward-only daemon
 xinfer --d 0,1,2,3 --m /data/DeepSeek-R1/ \
@@ -470,7 +472,7 @@ Split prefill (prompt processing) and decode (token generation) across GPUs or m
 xinfer --d 0,1 --m Qwen/Qwen3-30B-A3B-Instruct-2507 --pd-server
 
 # PD Client (decode GPU + API)
-xinfer --d 2,3 --m /path/Qwen3-30B-A3B-Instruct-2507 --isq q4k --ui-server --port 8000 --pd-client
+xinfer --d 2,3 --m /path/Qwen3-30B-A3B-Instruct-2507 --isq q4k --agent --port 8000 --pd-client
 ```
 
 **Multinode** (tcp mode)
@@ -479,7 +481,7 @@ xinfer --d 2,3 --m /path/Qwen3-30B-A3B-Instruct-2507 --isq q4k --ui-server --por
 target/release/xinfer --d 0,1 --m Qwen/... --pd-server --pd-url tcp://0.0.0.0:8100
 
 # Client machine
-target/release/xinfer --d 0,1 --m /path/... --pd-client --pd-url tcp://192.168.1.100:8100 --ui-server --port 8000
+target/release/xinfer --d 0,1 --m /path/... --pd-client --pd-url tcp://192.168.1.100:8100 --agent --port 8000
 ```
 
 > Metal/macOS requires `--pd-url` (no LocalIPC support).
@@ -496,7 +498,7 @@ target/release/xinfer --d 0,1 --m Qwen/... --pd-server --pd-url file:///sockets
 
 # Client container
 docker run --gpus '"device=2,3"' -v /tmp/pd-sockets:/sockets ...
-target/release/xinfer --d 0,1 --m /path/... --pd-client --pd-url file:///sockets --ui-server --port 8000
+target/release/xinfer --d 0,1 --m /path/... --pd-client --pd-url file:///sockets --agent --port 8000
 ```
 
 </details>
@@ -507,7 +509,7 @@ target/release/xinfer --d 0,1 --m /path/... --pd-client --pd-url file:///sockets
 
 ```bash
 xinfer --m unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF \
-  --f Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf --ui-server --mcp-config ./mcp.json
+  --f Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf --agent --mcp-config ./mcp.json
 ```
 
 [MCP documentation →](docs/mcp_tool_calling.md)
@@ -520,7 +522,7 @@ Constraint-based generation via llguidance — JSON Schema, regex, Lark grammars
 
 ```bash
 # Enable structured outputs and tool grammar
-xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server --enable-tool-grammar
+xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 ```
 
 [Structured outputs documentation →](docs/guided_decoding.md)
@@ -558,7 +560,11 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server --enable-tool-grammar
 | `--w` | Legacy alias for local Safetensors directory; prefer `--m <local_dir>` |
 | `--f` | Local GGUF file when used alone; remote GGUF filename when paired with `--m <model_id>` |
 | `--d` | Device IDs (e.g. `--d 0,1`) |
-| `--ui-server` | API server + built-in ChatGPT-style web UI |
+| `--agent` | Start the inference API, Chat UI and token-protected agent workspace |
+| `--agent-root` | Initial workspace and optional shared executor root. Defaults to the current directory |
+| `--agent-bind` | Workspace IPv4 bind address. Defaults to `0.0.0.0` |
+| `--agent-data` | Separate profile outside all projects. By default, the Workspaces sidebar remembers folders and sessions across ports |
+| `--ui-server` | Start the API and Chat UI only |
 | `--server` | API server. Bare: `0.0.0.0:8000`; or `host[:port]`, `file:///path`, `socket:///path`, `unix:///path` |
 | `--i` | Interactive CLI chat |
 | `--isq` | On-the-fly quantization: `q2k`, `q3k`, `q4k`, `q5k`, `q6k`, `q8_0`, `w2` / `moe_w2` |
@@ -596,12 +602,12 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server --enable-tool-grammar
 
 **Example (Blackwell with high-precision NVFP4 decode):**
 ```bash
-XINFER_NVFP4_FORCE_LUT=1 xinfer --m nvidia/Qwen3-30B-A3B-FP4 --ui-server
+XINFER_NVFP4_FORCE_LUT=1 xinfer --m nvidia/Qwen3-30B-A3B-FP4 --agent
 ```
 
 **Example (Hopper with faster GDN prefill):**
 ```bash
-SM90_LOWER_PRECISION_GDN_PREFILL=1 xinfer --m Qwen/Qwen3.5-35B-A3B-FP8 --ui-server
+SM90_LOWER_PRECISION_GDN_PREFILL=1 xinfer --m Qwen/Qwen3.5-35B-A3B-FP8 --agent
 ```
 
 ---
@@ -633,7 +639,7 @@ SM90_LOWER_PRECISION_GDN_PREFILL=1 xinfer --m Qwen/Qwen3.5-35B-A3B-FP8 --ui-serv
 * [x] CPU KV Cache Offloading
 * [x] Prefill-decode Disaggregation (CUDA)
 * [x] Prefill-decode Disaggregation (Metal)
-* [x] Built-in ChatGPT-like Web Server
+* [x] Built-in coding workspace, chat and inference dashboard
 * [x] Embedding API
 * [x] Tokenize/Detokenize API
 * [x] MCP Integration & Tool Calling

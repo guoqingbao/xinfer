@@ -104,6 +104,8 @@ pub struct LLMEngine {
     seq_prefilled_reasoning_end: HashMap<usize, String>,
     seq_prompt_replays: HashMap<usize, Vec<u32>>,
     last_check_throughput_time: usize,
+    pub(crate) telemetry: Option<crate::agent::metrics::Recorder>,
+    pub(crate) weight_bytes: u64,
     active_requests: HashSet<usize>,
     cancelled_sequences: Vec<usize>,
     work_ready: Arc<tokio::sync::Notify>,
@@ -142,6 +144,12 @@ impl LLMEngine {
     pub fn new(econfig: &EngineConfig, dtype: DType) -> Result<Arc<RwLock<Self>>> {
         let (model_pathes, is_gguf, mut config, config_tokenizer, tokenizer, mut generation_cfg) =
             init_config_tokenizer(econfig)?;
+        let weight_bytes = model_pathes
+            .get_weight_filenames()
+            .iter()
+            .filter_map(|path| path.metadata().ok())
+            .map(|m| m.len())
+            .sum();
         let llg_factory = match build_llg_factory(tokenizer.clone(), config.vocab_size) {
             Ok(f) => Some(f),
             Err(e) => {
@@ -612,6 +620,8 @@ impl LLMEngine {
             seq_prefilled_reasoning_end: HashMap::new(),
             seq_prompt_replays: HashMap::new(),
             last_check_throughput_time: 0,
+            telemetry: None,
+            weight_bytes,
             active_requests: HashSet::new(),
             cancelled_sequences: Vec::new(),
             work_ready: Arc::new(tokio::sync::Notify::new()),
@@ -991,6 +1001,28 @@ impl LLMEngine {
             .iter()
             .find(|candidate| prompt_token_ids.ends_with(candidate.as_slice()))
             .cloned()
+    }
+
+    /// Output token count and elapsed milliseconds since first token.
+    pub(crate) fn agent_decode_progress(&self, id: usize, now: usize) -> Option<(usize, usize)> {
+        let start = *self.decode_start_times.get(&id)?;
+        Some((*self.decode_length.get(&id)?, now.saturating_sub(start)))
+    }
+
+    pub(crate) fn agent_snapshot(&self) -> serde_json::Value {
+        let total = self.scheduler.get_total_kv_tokens();
+        let remaining = self.get_available_kv_tokens();
+        let now = chrono::Utc::now().timestamp_millis() as usize;
+        let mut requests = Vec::new();
+        for id in &self.active_requests {
+            let progress = self.agent_decode_progress(*id, now);
+            let tokens = progress.map_or(0, |(tokens, _)| tokens);
+            let rate =
+                progress.map(|(_, ms)| tokens.saturating_sub(1) as f64 * 1000.0 / ms.max(1) as f64);
+            requests.push(serde_json::json!({"id":id,"tokens":tokens,"rate":rate}));
+        }
+        serde_json::json!({"active":requests, "kv_total":total, "kv_free":remaining,
+            "kv_used":total.saturating_sub(remaining),"prefix":self.get_num_cached_tokens()})
     }
 
     pub fn get_available_kv_tokens(&self) -> usize {
@@ -1436,6 +1468,16 @@ impl LLMEngine {
                                 decode_finish_time
                             };
 
+                            if let Some(recorder) = &self.telemetry {
+                                recorder.completed(
+                                    seq_id,
+                                    s.len().saturating_sub(s.output_len()),
+                                    s.output_len(),
+                                    s.prefix_hit_tokens,
+                                    decode_start_time.saturating_sub(prompt_start_time),
+                                    decode_finish_time.saturating_sub(decode_start_time),
+                                );
+                            }
                             // Limit and tool-call termination may append tokens in
                             // this very step. EOS and stop markers append nothing.
                             let previous = self.decode_length.get(&seq_id).copied().unwrap_or(0);

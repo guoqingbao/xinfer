@@ -852,6 +852,46 @@ You are MiniMax.
     }
 
     #[test]
+    fn qwen4_fallback_preserves_chat_and_renders_tool_history() {
+        let mut template = build_template(&crate::utils::qwen4_fallback_template(), false);
+        let mut original = build_template(crate::utils::QWEN_THINKING_CHAT_TEMPLATE, false);
+        let mut messages = vec![Message {
+            role: "user".into(),
+            content: "Inspect".into(),
+            num_images: 0,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }];
+        original.set_messages(&messages);
+        template.set_messages(&messages);
+        assert_eq!(
+            original.apply_chat_template(&vec![], false).unwrap(),
+            template.apply_chat_template(&vec![], false).unwrap()
+        );
+        messages.push(Message {
+            role:"assistant".into(),content:String::new(),num_images:0,
+            tool_calls:Some(vec![serde_json::json!({"id":"a","type":"function","function":{"name":"read_file","arguments":{"path":"lib.rs"}}})]),
+            tool_call_id:None,reasoning_content:None,
+        });
+        messages.push(Message {
+            role: "tool".into(),
+            content: "hello".into(),
+            num_images: 0,
+            tool_calls: None,
+            tool_call_id: Some("a".into()),
+            reasoning_content: None,
+        });
+        template.set_messages(&messages);
+        let tool = crate::tools::function_tool("read_file", "Read source").build();
+        let prompt = template.apply_chat_template(&vec![tool], false).unwrap();
+        assert!(prompt.contains("Read source"));
+        assert!(prompt.contains("<function=read_file>"));
+        assert!(prompt.contains("<parameter=path>\nlib.rs\n</parameter>"));
+        assert!(prompt.contains("<|im_start|>tool\nhello"));
+    }
+
+    #[test]
     fn reasoning_content_extracted_with_tool_calls() {
         let mut template = build_template(THINKING_TEMPLATE, true);
         template.set_escape_tokens(Vec::new());

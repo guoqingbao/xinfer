@@ -841,6 +841,22 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub ui_server: bool, //Start the web chat
 
+    /// Start the token-protected agent workspace and statistics UI (API port + 2) and chat (API port + 1)
+    #[arg(long, conflicts_with_all = ["pd_server", "interactive", "batch"])]
+    pub agent: bool,
+
+    /// Agent workspace IPv4 bind address. Use 127.0.0.1 for local access only.
+    #[arg(long, requires = "agent", default_value = "0.0.0.0")]
+    pub agent_bind: Ipv4Addr,
+
+    /// Initial local workspace and root for optional executor sharing (default current directory)
+    #[arg(long, requires = "agent")]
+    pub agent_root: Option<std::path::PathBuf>,
+
+    /// Separate agent profile for workspaces, history and metrics (outside all project folders)
+    #[arg(long, requires = "agent")]
+    pub agent_data: Option<std::path::PathBuf>,
+
     /// MCP server command to spawn for tool discovery and calls
     #[arg(long, default_value = None)]
     pub mcp_command: Option<String>,
@@ -1551,6 +1567,7 @@ pub async fn run_server(
         None
     };
 
+    let telemetry = engine.read().telemetry.clone();
     let server_data = ServerData {
         engine,
         econfig,
@@ -1604,6 +1621,15 @@ pub async fn run_server(
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024)) // 100MB body size limit
         .layer(cors)
         .with_state(Arc::new(server_data));
+
+    let app = if let Some(telemetry) = telemetry {
+        app.layer(axum::middleware::from_fn_with_state(
+            telemetry,
+            crate::agent::metrics::observe_api,
+        ))
+    } else {
+        app
+    };
 
     // ── PD server ───────────────────────────────────────────────────────
     if is_pd_server {
@@ -2110,6 +2136,25 @@ mod tests {
                 .and_then(|v| v.as_u64()),
             Some(192),
             "reasoning_tokens should round-trip under completion_tokens_details, got: {value}",
+        );
+    }
+
+    #[test]
+    fn agent_listens_on_all_interfaces_unless_overridden() {
+        let args = Args::try_parse_from(["xinfer", "--m", "test", "--agent"]).unwrap();
+        assert_eq!(args.agent_bind, Ipv4Addr::UNSPECIFIED);
+        let local = Args::try_parse_from([
+            "xinfer",
+            "--m",
+            "test",
+            "--agent",
+            "--agent-bind",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(local.agent_bind, Ipv4Addr::LOCALHOST);
+        assert!(
+            Args::try_parse_from(["xinfer", "--m", "test", "--agent-bind", "127.0.0.1"]).is_err()
         );
     }
 

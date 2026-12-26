@@ -14,7 +14,7 @@
 | **⚡** | 极致性能 | 原生 Flash Attention、FlashInfer、CUDA Graphs、持续批处理、前缀缓存、PD 分离。消费级 GPU 上 `30B+` 模型解码速度高达 **197 tok/s** |
 | **🪶** | 极简内核 | 核心调度 + 注意力逻辑仅 **< 5000 行** Rust 代码 |
 | **🌍** | 跨平台 | CUDA（Linux/Windows）、Metal（macOS），统一二进制，统一 API |
-| **🏭** | 生产就绪 | OpenAI/Anthropic 兼容 API、内置 ChatGPT 风格 Web UI、MCP 工具调用、结构化输出、Embedding + 分词器端点、MTP |
+| **🏭** | 生产就绪 | OpenAI/Anthropic 兼容 API、内置编程智能体、聊天和服务监控、MCP 工具调用、结构化输出、Embedding + 分词器端点、MTP |
 | **🗜️** | 极致 KV 压缩 | TurboQuant（`2–4 位` KV 缓存）以极小的质量损失将上下文扩展至 **4.3 倍**。单卡 24/32 GB GPU 即可运行 `30B+` MoE 模型并支持**百万级上下文** |
 | **🔥** | V100 + NVFP4 | 业界首创：V100 上运行 NVFP4 + 低位 KV 缓存推理 — 无需硬件 FP4，旧 GPU 重获新生 |
 | **🐍** | 轻量 Python 绑定 | 需要 Python 入口时可选 PyO3 wheel 包 |
@@ -45,19 +45,21 @@ install.sh 和 npm 会自动检测 GPU 的 CUDA 计算能力并下载对应的�
 
 ### ▶️ 运行
 
+在可信项目目录中运行以下原生 CLI 示例，或用 `--agent-root` 指定项目路径。[`--agent`](docs/agent.md) 同时启动推理 API、聊天界面和智能体工作区。打开终端中 Chat UI 下方高亮显示的 **Agent UI** 链接。工作区默认监听所有 IPv4 接口，持有链接中令牌的用户可使用当前系统账户执行命令。请妥善保管链接。如需仅允许本机访问工作区，请添加 `--agent-bind 127.0.0.1`。
+
 **使用 HuggingFace 模型 ID：**
 ```bash
-xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --ui-server
+xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --agent
 ```
 
 **使用本地模型路径：**
 ```bash
-xinfer --m /home/Qwen3.6-35B-A3B --d 0,1 --ui-server
+xinfer --m /home/Qwen3.6-35B-A3B --d 0,1 --agent
 ```
 
-**Python 使用方式：**
+**Python API 服务**（智能体工作区请使用原生 CLI）
 ```bash
-python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --ui-server
+python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4
 ```
 
 **推测解码（MTP 与 DFlash2）**
@@ -65,13 +67,13 @@ python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --ui-se
 内置 MTP（目标模型需包含 MTP 层）：
 
 ```bash
-xinfer --m Qwen/Qwen3.5-35B-A3B --d 0,1 --ui-server --num-speculative-tokens 3
+xinfer --m Qwen/Qwen3.5-35B-A3B --d 0,1 --agent --num-speculative-tokens 3
 ```
 
 外部 DFlash2 草稿模型：
 
 ```bash
-xinfer --m Qwen/Qwen3.8-... --d 0,1 --ui-server \
+xinfer --m Qwen/Qwen3.8-... --d 0,1 --agent \
   --draft-model <dflash2-草稿-id或路径> --num-speculative-tokens 7
 ```
 
@@ -83,12 +85,10 @@ MoE 专家卸载仅支持 CUDA。将大型 MoE 模型的专家权重卸载到主
 
 ```bash
 XINFER_MOE_OFFLOAD=0.2 xinfer \
-  --m Qwen/Qwen3.5-35B-A3B-FP8 --d 0,1 --ui-server
+  --m Qwen/Qwen3.5-35B-A3B-FP8 --d 0,1 --agent
 ```
 
 配置选项和 TP 详情请参阅 [MoE 专家卸载指南](docs/moe_offload.md)。
-
-> **提示：** 浏览器打开 `http://IP:8001` 即可使用内置对话界面，或使用 `http://IP:8000/v1/` 作为 API 服务 `Base URL`。
 
 ---
 
@@ -213,7 +213,7 @@ xinfer --m Qwen/Qwen3.6-35B-A3B-FP8 --kvcache-dtype fp8
 xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4
 
 # 26B Gemma4 (本地模型, 使用`--kv-fraction`选项增加kvcache占用)
-xinfer --w /data/gemma-4-26B-A4B-it --ui-server --port 9000 --kv-fraction 0.8
+xinfer --m /data/gemma-4-26B-A4B-it --agent --port 9000 --kv-fraction 0.8
 
 # 30B MoE GGUF + turbo4
 xinfer --m unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF \
@@ -232,33 +232,35 @@ xinfer --m unsloth/Qwen3.5-4B-GGUF --f Qwen3.5-4B-Q4_K_M.gguf
 
 ### 运行模型
 
-> **提示：** 默认启动 OpenAI 兼容 API 服务（`http://localhost:8000`）。添加 `--ui-server` 可同时启动内置 ChatGPT 风格 Web UI（`http://localhost:8001`）。
+使用 `--agent` 时，推理 API 默认位于 `http://127.0.0.1:8000/v1/`，Chat UI 使用端口 8001，Agent UI 使用端口 8002。可用 `--port` 修改 API 端口，两个界面分别使用其后的两个端口。聊天界面有独立的访问设置，工作区令牌仅保护 Agent UI。
+
+在智能体工作区中可以审查 Git 变更、连接远程执行器、查看推理统计和日志。在**设置**中可以重启或停止服务、浏览 Hugging Face 缓存、添加本地模型缓存目录，并根据 GPU 容量和可用显存切换模型。详见[工作区指南](docs/agent.md)。
 
 ```bash
-# FP8 模型（sm90+ 需启用 cutlass）+ Web UI
-xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server
+# FP8 模型（SM90+ 需启用 CUTLASS）和智能体工作区
+xinfer --m Qwen/Qwen3.6-27B-FP8 --agent
 
 # Qwen4-35B-A3B-FP8（文本推理；PLE 默认放在主机 RAM，约需 19.1 GiB）
 # 最多将四个活跃请求放入同一批次
-xinfer --m /data/Qwen4-35B-A3B-FP8 --ui-server --max-num-seqs 4
+xinfer --m /data/Qwen4-35B-A3B-FP8 --agent --max-num-seqs 4
 
 xinfer --m unsloth/Qwen4-35B-A3B-GGUF --f UD-Q4_K_M
 
 # 可选：不预先将整个 PLE 表复制到 RAM；访问到的数据页仍可能进入操作系统页缓存
-XINFER_QWEN4_PLE_STORAGE=mmap xinfer --m /data/Qwen4-35B-A3B-FP8 --ui-server
+XINFER_QWEN4_PLE_STORAGE=mmap xinfer --m /data/Qwen4-35B-A3B-FP8 --agent
 
 # 未量化 Safetensors（多卡）
 xinfer --d 0,1 --m Qwen/Qwen3-30B-A3B-Instruct-2507 --kvcache-dtype fp8
 
 # 腾讯混元 Hy4.1 Flash（BF16，支持文本和图像），请按实际配置调整 GPU 列表。
 # 保留默认 KV 缓存类型，不使用 --isq。引擎通过内存映射从权重文件读取 Engram 嵌入表。
-xinfer --d 0,1,2,3,4,5,6,7 --m /path/Hy4.1-flash --ui-server
+xinfer --d 0,1,2,3,4,5,6,7 --m /path/Hy4.1-flash --agent
 
 # ISQ 即时量化
 xinfer --m Qwen/Qwen3.6-35B-A3B --isq q4k
 
 # DeepSeek V4 Flash（2-bit ISQ MoE，双卡约每卡 46 GB 权重）
-xinfer --d 0,1 --m /path/DeepSeek-V4-Flash --isq w2 --kv-fraction 0.7 --ui-server
+xinfer --d 0,1 --m /path/DeepSeek-V4-Flash --isq w2 --kv-fraction 0.7 --agent
 
 # NVFP4 模型
 xinfer --m unsloth/Qwen3.6-27B-NVFP4
@@ -368,16 +370,16 @@ xinfer --m unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF \
 # 通过内置 Chat UI 上传图片或在 API 请求中传入 image_url
 
 # Qwen3.6 35B MoE（FP8，多模态）
-xinfer --m Qwen/Qwen3.6-35B-A3B-FP8 --ui-server
+xinfer --m Qwen/Qwen3.6-35B-A3B-FP8 --agent
 
 # Qwen3-VL 8B（GGUF）
-xinfer --m unsloth/Qwen3-VL-8B-Instruct-GGUF --f Qwen3-VL-8B-Instruct-Q8_0.gguf --ui-server
+xinfer --m unsloth/Qwen3-VL-8B-Instruct-GGUF --f Qwen3-VL-8B-Instruct-Q8_0.gguf --agent
 
 # Gemma4 26B MoE（NVFP4，多模态）
-xinfer --m unsloth/gemma-4-26b-a4b-it-NVFP4 --ui-server
+xinfer --m unsloth/gemma-4-26b-a4b-it-NVFP4 --agent
 
 # Mistral-3 VL 3B（BF16，多模态）
-xinfer --m mistralai/Ministral-3-3B --ui-server
+xinfer --m mistralai/Ministral-3-3B --agent
 ```
 
 </details>
@@ -434,7 +436,7 @@ pip install target/wheels/xinfer_ai-*.whl --force-reinstall
 ```bash
 # 节点 0（主节点，192.168.1.100）：调度器 + API 服务
 xinfer --d 0,1,2,3 --m /data/DeepSeek-R1/ \
-  --num-nodes 2 --node-rank 0 --master-addr 192.168.1.100 --ui-server
+  --num-nodes 2 --node-rank 0 --master-addr 192.168.1.100 --agent
 
 # 节点 1（工作节点，192.168.1.101）：仅执行前向推理
 xinfer --d 0,1,2,3 --m /data/DeepSeek-R1/ \
@@ -461,7 +463,7 @@ xinfer --d 0,1,2,3 --m /data/DeepSeek-R1/ \
 xinfer --d 0,1 --m Qwen/Qwen3-30B-A3B-Instruct-2507 --pd-server
 
 # PD 客户端（解码 GPU + API 服务）
-xinfer --d 2,3 --m /path/Qwen3-30B-A3B-Instruct-2507 --isq q4k --ui-server --port 8000 --pd-client
+xinfer --d 2,3 --m /path/Qwen3-30B-A3B-Instruct-2507 --isq q4k --agent --port 8000 --pd-client
 ```
 
 **多机部署**（tcp 模式）
@@ -470,7 +472,7 @@ xinfer --d 2,3 --m /path/Qwen3-30B-A3B-Instruct-2507 --isq q4k --ui-server --por
 target/release/xinfer --d 0,1 --m Qwen/... --pd-server --pd-url tcp://0.0.0.0:8100
 
 # 客户端机器
-target/release/xinfer --d 0,1 --m /path/... --pd-client --pd-url tcp://192.168.1.100:8100 --ui-server --port 8000
+target/release/xinfer --d 0,1 --m /path/... --pd-client --pd-url tcp://192.168.1.100:8100 --agent --port 8000
 ```
 
 > Metal/macOS 不支持 Local IPC，必须指定 `--pd-url`。
@@ -487,7 +489,7 @@ target/release/xinfer --d 0,1 --m Qwen/... --pd-server --pd-url file:///sockets
 
 # 客户端容器
 docker run --gpus '"device=2,3"' -v /tmp/pd-sockets:/sockets ...
-target/release/xinfer --d 0,1 --m /path/... --pd-client --pd-url file:///sockets --ui-server --port 8000
+target/release/xinfer --d 0,1 --m /path/... --pd-client --pd-url file:///sockets --agent --port 8000
 ```
 
 </details>
@@ -498,7 +500,7 @@ target/release/xinfer --d 0,1 --m /path/... --pd-client --pd-url file:///sockets
 
 ```bash
 xinfer --m unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF \
-  --f Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf --ui-server --mcp-config ./mcp.json
+  --f Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf --agent --mcp-config ./mcp.json
 ```
 
 [MCP 文档 →](docs/mcp_tool_calling.md)
@@ -511,7 +513,7 @@ xinfer --m unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF \
 
 ```bash
 # 启用结构化输出和工具语法
-xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server --enable-tool-grammar
+xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 ```
 
 [结构化输出文档 →](docs/guided_decoding.md)
@@ -549,7 +551,11 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server --enable-tool-grammar
 | `--w` | 本地 Safetensors 目录的旧别名；新命令优先使用 `--m <local_dir>` |
 | `--f` | 单独使用时为本地 GGUF 文件；配合 `--m <model_id>` 时为远程 GGUF 文件名 |
 | `--d` | 设备 ID（如 `--d 0,1`） |
-| `--ui-server` | API 服务 + ChatGPT 风格内置 Web UI |
+| `--agent` | 启动推理 API、Chat UI 和需要令牌的智能体工作区 |
+| `--agent-root` | 初始工作区和可选的共享执行器根目录，默认为当前目录 |
+| `--agent-bind` | 工作区 IPv4 监听地址，默认为 `0.0.0.0` |
+| `--agent-data` | 指定独立的数据目录，必须位于所有项目之外。默认情况下，切换端口后，工作区侧栏仍保留各项目及其会话 |
+| `--ui-server` | 仅启动 API 和 Chat UI |
 | `--server` | API 服务器。无参数：`0.0.0.0:8000`；或 `host[:port]`、`file:///path`、`socket:///path`、`unix:///path` |
 | `--i` | 交互式 CLI 对话 |
 | `--isq` | 即时量化：`q2k`、`q3k`、`q4k`、`q5k`、`q6k`、`q8_0`、`w2` / `moe_w2` |
@@ -591,12 +597,12 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --ui-server --enable-tool-grammar
 
 **示例（Blackwell 高精度 NVFP4 解码）：**
 ```bash
-XINFER_NVFP4_FORCE_LUT=1 xinfer --m nvidia/Qwen3-30B-A3B-FP4 --ui-server
+XINFER_NVFP4_FORCE_LUT=1 xinfer --m nvidia/Qwen3-30B-A3B-FP4 --agent
 ```
 
 **示例（Hopper 上加速 GDN 预填充）：**
 ```bash
-SM90_LOWER_PRECISION_GDN_PREFILL=1 xinfer --m Qwen/Qwen3.5-35B-A3B-FP8 --ui-server
+SM90_LOWER_PRECISION_GDN_PREFILL=1 xinfer --m Qwen/Qwen3.5-35B-A3B-FP8 --agent
 ```
 
 ---
@@ -628,7 +634,7 @@ SM90_LOWER_PRECISION_GDN_PREFILL=1 xinfer --m Qwen/Qwen3.5-35B-A3B-FP8 --ui-serv
 * [x] CPU KV Cache 卸载
 * [x] PD（Prefill/Decode）分离（CUDA）
 * [x] PD（Prefill/Decode）分离（Metal）
-* [x] 内置 ChatGPT 风格 Web 网页服务
+* [x] 内置编程工作区、聊天界面和推理监控面板
 * [x] Embedding API
 * [x] Tokenize/Detokenize API
 * [x] MCP 集成与工具调用

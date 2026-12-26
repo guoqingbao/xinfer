@@ -1,0 +1,471 @@
+.activityPage {
+  --blue: #346dae;
+  --purple: #7551b8;
+  --gold: #a25c10;
+  --grid: 86px 112px minmax(0, 1fr) 218px 16px;
+}
+[data-theme='dark'] .activityPage {
+  --blue: #84b9f5;
+  --purple: #c0a3ff;
+  --gold: #ffc27c;
+}
+.activityPage [data-kind] {
+  --ink: var(--muted);
+  --plot: var(--muted);
+}
+.activityPage [data-kind='api'] {
+  --ink: var(--accent);
+  --plot: #39b69a;
+}
+.activityPage [data-kind='inference'] {
+  --ink: var(--purple);
+  --plot: #9983df;
+}
+.activityPage [data-kind='tool'] {
+  --ink: var(--blue);
+  --plot: #6ea6e5;
+}
+.activityPage [data-kind='git'],
+.activityPage [data-kind='executor'] {
+  --ink: var(--gold);
+  --plot: var(--amber);
+}
+.activityPage [data-kind='error'] {
+  --ink: var(--red);
+  --plot: #ee7166;
+}
+.logHeading {
+  margin-bottom: 22px;
+}
+.logState,
+.logState span,
+.logLegend,
+.logLegend span,
+.logControls,
+.logSearch,
+.kindPicker,
+.logTiming,
+.logColumns span,
+.logKind,
+.logMessage small,
+.volumeHeading,
+.logRates {
+  display: flex;
+  align-items: center;
+}
+.logState,
+.logLegend {
+  color: var(--muted);
+  font-size: 12px;
+  gap: 14px;
+}
+.logState span {
+  gap: 7px;
+  color: var(--accent);
+  font-weight: 600;
+}
+.logState .paused {
+  color: var(--gold);
+}
+.logState .lost,
+.logError {
+  color: var(--red);
+}
+.logState i,
+.logLegend i {
+  width: 7px;
+  height: 7px;
+  background: currentColor;
+  border-radius: 50%;
+}
+.logState i {
+  box-shadow: 0 0 0 4px color-mix(in srgb, currentColor 10%, transparent);
+  margin-left: 4px;
+}
+.volumeHeading {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.volumeHeading svg {
+  color: var(--accent);
+  width: 18px;
+}
+.volumeHeading .inline span {
+  color: var(--muted);
+  font-size: 12px;
+  padding-left: 4px;
+}
+.logLegend {
+  flex-wrap: wrap;
+}
+.logLegend span {
+  gap: 6px;
+}
+.logLegend i,
+.logBar i {
+  background: var(--plot);
+}
+.logLegend b {
+  color: var(--fg);
+}
+.logPlot {
+  height: 78px;
+  position: relative;
+  display: flex;
+  margin: 18px 0 7px;
+  background: linear-gradient(to top, var(--border) 1px, transparent 1px) 0 0/100% 33.33%;
+}
+.logBar {
+  display: flex;
+  flex: 1;
+  align-items: end;
+  padding: 0 min(0.15vw, 2px);
+}
+.logBar > div {
+  display: flex;
+  flex-direction: column-reverse;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 4px 4px 1px 1px;
+  transition: height 0.3s;
+}
+.logBar:hover {
+  background: var(--hover);
+}
+.logTip {
+  position: absolute;
+  pointer-events: none;
+  bottom: 55%;
+  z-index: 2;
+  white-space: nowrap;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--fg);
+  color: var(--card);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+}
+.logAxis {
+  color: var(--muted);
+  font-size: 11px;
+}
+.activityPage .logs {
+  padding: 0;
+  overflow: hidden;
+}
+.logControls {
+  padding: 14px 18px;
+  gap: 14px;
+  justify-content: space-between;
+}
+.logSearch,
+.kindPicker {
+  color: var(--muted);
+  position: relative;
+}
+.logSearch {
+  flex: 1;
+  min-width: 0;
+  gap: 10px;
+}
+.logSearch input,
+.kindPicker select {
+  font-size: 13px;
+  color: var(--fg);
+  padding: 8px 4px;
+}
+.logSearch input {
+  width: 100%;
+  min-width: 0;
+}
+.logSearch input:focus {
+  outline: none;
+}
+.logSearch:focus-within {
+  color: var(--accent);
+}
+.logSearch input::placeholder {
+  color: var(--muted);
+}
+.kindPicker select {
+  appearance: none;
+  padding: 7px 30px 7px 35px;
+  width: 144px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--card);
+}
+.kindPicker svg {
+  position: absolute;
+  pointer-events: none;
+  width: 16px;
+}
+.kindPicker svg:first-child {
+  left: 11px;
+}
+.kindPicker svg:last-child {
+  right: 10px;
+}
+.logEntry summary,
+.logColumns {
+  display: grid;
+  grid-template-columns: var(--grid);
+  gap: 12px;
+  align-items: center;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border);
+}
+.logColumns {
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.065em;
+  text-transform: uppercase;
+  padding-block: 9px;
+}
+.logColumns span {
+  gap: 6px;
+}
+.logColumns svg {
+  width: 13px;
+}
+.logColumns span:last-child,
+.logTiming {
+  justify-content: flex-end;
+}
+.logEntry summary {
+  font-size: 13px;
+  list-style: none;
+  transition: background 0.15s;
+}
+.logEntry summary::-webkit-details-marker {
+  display: none;
+}
+.logEntry summary:hover,
+.logEntry[open] summary {
+  background: var(--soft);
+}
+.logEntry summary:focus-visible {
+  outline-offset: -3px;
+}
+.logEntry summary > svg {
+  width: 15px;
+  color: var(--muted);
+  transition: transform 0.2s;
+}
+.logEntry[open] summary > svg {
+  transform: rotate(90deg);
+}
+.logEntry time,
+.logTiming,
+.logMessage small,
+.logDetail .row {
+  font-size: 12px;
+  color: var(--muted);
+}
+.logEntry time {
+  font-family: ui-monospace, monospace;
+}
+.logKind {
+  justify-self: start;
+  gap: 6px;
+  border-radius: 7px;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 8px;
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+}
+.logKind svg {
+  width: 14px;
+  height: 14px;
+}
+.logMessage {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 12px;
+}
+.logMessage > span,
+.logMessage small {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.logMessage > span {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.logMessage small {
+  display: block;
+  min-width: 0;
+}
+.logMessage b,
+.logTiming b {
+  font-weight: 550;
+}
+.logMessage b {
+  font-family: ui-monospace, monospace;
+}
+.httpStatus {
+  color: var(--ink);
+  font-weight: 600;
+}
+.logTiming {
+  white-space: nowrap;
+  gap: 5px;
+}
+.logTiming b {
+  color: var(--fg);
+}
+.logTiming i,
+.logMessage i {
+  display: inline-block;
+  background: var(--border);
+  height: 12px;
+  width: 1px;
+  vertical-align: middle;
+  margin: 0 5px;
+}
+.logDetail {
+  padding: 0 20px 16px;
+  background: var(--soft);
+  animation: arrive 0.2s;
+}
+.logDetail code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: block;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 13px;
+  line-height: 1.7;
+  margin-top: 6px;
+}
+.logRates {
+  gap: 6px 18px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  margin: 4px 0 10px;
+  overflow-wrap: anywhere;
+}
+.logEmpty,
+.logError,
+.logMore {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  border-top: 1px solid var(--border);
+}
+.logEmpty {
+  flex-direction: column;
+  gap: 12px;
+  color: var(--muted);
+  padding: 46px 18px;
+}
+.logEmpty svg {
+  width: 24px;
+  height: 24px;
+}
+@media (max-width: 1250px) {
+  .activityPage {
+    --grid: 70px 98px minmax(0, 1fr) 178px 14px;
+  }
+  .logEntry summary,
+  .logColumns {
+    gap: 8px;
+    padding-inline: 14px;
+  }
+  .logMessage {
+    flex-direction: column;
+    align-items: start;
+    gap: 3px;
+  }
+  .logMessage > span,
+  .logMessage small {
+    max-width: 100%;
+  }
+  .logTiming {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 1000px) {
+  .activityPage {
+    --grid: 1fr auto auto;
+  }
+  .activityPage .logHeading h1 {
+    font-size: 25px;
+  }
+  .logColumns {
+    display: none;
+  }
+  .logEntry summary {
+    grid-template-areas: 'kind time arrow' 'title title title' 'metrics metrics metrics';
+    gap: 6px 10px;
+  }
+  .logKind {
+    grid-area: kind;
+  }
+  .logEntry time {
+    grid-area: time;
+  }
+  .logEntry summary > svg {
+    grid-area: arrow;
+  }
+  .logTiming {
+    grid-area: metrics;
+    justify-content: flex-start;
+  }
+  .logTiming:empty {
+    display: none;
+  }
+  .logMessage {
+    grid-area: title;
+  }
+  .logEntry .logMessage small {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .logControls {
+    padding: 10px;
+    gap: 6px;
+  }
+  .logSearch {
+    gap: 3px;
+  }
+  .logSearch button {
+    padding: 4px;
+  }
+  .logDetail {
+    padding-inline: 14px;
+  }
+  .kindPicker select {
+    width: 110px;
+    padding-left: 10px;
+    padding-right: 21px;
+  }
+  .kindPicker svg:first-child {
+    display: none;
+  }
+  .kindPicker svg:last-child {
+    right: 5px;
+  }
+  .logLegend {
+    gap: 5px 12px;
+  }
+  .logPlot {
+    height: 55px;
+  }
+  .logHeading {
+    gap: 4px;
+    margin-bottom: 16px;
+  }
+  .logState {
+    font-size: 11px;
+    gap: 8px;
+  }
+}

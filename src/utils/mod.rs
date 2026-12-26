@@ -156,18 +156,8 @@ fn gguf_value_u32(v: &candle_core::quantized::gguf_file::Value) -> Option<u32> {
         .or_else(|| v.to_i32().ok().and_then(|x| u32::try_from(x).ok()))
 }
 
-pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
-    ct: &candle_core::quantized::gguf_file::Content,
-    _reader: &mut R,
-) -> Result<Config> {
-    let md_get = |s: &str| match ct.metadata.get(s) {
-        None => candle_core::bail!("cannot find {s} in metadata"),
-        Some(v) => Ok(v),
-    };
-    let arch = md_get("general.architecture")?.to_string()?;
-
-    let head_count = md_get(format!("{arch}.attention.head_count").as_str())?.to_u32()? as usize;
-    let canonical_arch = match arch.as_str() {
+pub(crate) fn canonical_gguf_arch(arch: &str) -> String {
+    match arch {
         "qwen4exp" => "Qwen4ExpForCausalLM".to_string(),
         "qwen35" => "Qwen3_5ForConditionalGeneration".to_string(),
         "qwen35moe" => "Qwen3_5MoeForConditionalGeneration".to_string(),
@@ -179,8 +169,22 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
         "mistral3" => "Mistral3ForConditionalGeneration".to_string(),
         "glm-dsa" => "GlmMoeDsaForCausalLM".to_string(),
         "deepseek2" => "DeepseekV3ForCausalLM".to_string(),
-        _ => arch.clone(),
+        _ => arch.to_owned(),
+    }
+}
+
+pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
+    ct: &candle_core::quantized::gguf_file::Content,
+    _reader: &mut R,
+) -> Result<Config> {
+    let md_get = |s: &str| match ct.metadata.get(s) {
+        None => candle_core::bail!("cannot find {s} in metadata"),
+        Some(v) => Ok(v),
     };
+    let arch = md_get("general.architecture")?.to_string()?;
+
+    let head_count = md_get(format!("{arch}.attention.head_count").as_str())?.to_u32()? as usize;
+    let canonical_arch = canonical_gguf_arch(arch);
 
     let head_count_kv =
         md_get(format!("{arch}.attention.head_count_kv").as_str())?.to_u32()? as usize;
@@ -1388,6 +1392,19 @@ const QWEN_THINKING_CHAT_TEMPLATE: &str = r#"
 {%- endif %}
 "#;
 
+// Some Qwen4 distributions have only a tiktoken tokenizer. Preserve the
+// established non-tool prompt while rendering schemas and prior calls for agents.
+fn qwen4_fallback_template() -> String {
+    [
+        "{%- if tools -%}",
+        include_str!("qwen4_tools.jinja"),
+        "{%- else -%}",
+        QWEN_THINKING_CHAT_TEMPLATE,
+        "{%- endif -%}",
+    ]
+    .concat()
+}
+
 fn is_qwen3_hybrid_arch(config: &Config) -> bool {
     let arch = config.architectures.as_ref().and_then(|a| a.first());
     arch.map(|a| is_qwen3_hybrid_arch_name(a)).unwrap_or(false)
@@ -2031,7 +2048,11 @@ pub fn init_config_tokenizer(
                     crate::log_warn!(
                         "No chat_template.jinja found; using built-in Qwen chat template"
                     );
-                    config_tokenizer.chat_template = Some(QWEN_THINKING_CHAT_TEMPLATE.to_string());
+                    config_tokenizer.chat_template = Some(if is_qwen4_arch_name(&arch_name) {
+                        qwen4_fallback_template()
+                    } else {
+                        QWEN_THINKING_CHAT_TEMPLATE.to_string()
+                    });
                 } else if is_deepseek_v4_arch_name(arch_name.as_str()) {
                     crate::log_warn!(
                         "No chat_template.jinja found; using built-in DeepSeek-V4 chat template"
@@ -2199,7 +2220,7 @@ pub fn init_config_tokenizer(
                 .as_ref()
                 .is_some_and(|a| a.iter().any(|name| is_qwen4_arch_name(name)))
             {
-                Some(QWEN_THINKING_CHAT_TEMPLATE.to_string())
+                Some(qwen4_fallback_template())
             } else {
                 chat_template
             },

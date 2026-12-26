@@ -1,0 +1,301 @@
+//! Only the standalone --agent CLI owns its process lifecycle. Keep a small
+//! supervisor outside the CUDA runtime so failed switches can be rolled back.
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Stop,
+    Restart,
+    Switch { path: PathBuf, devices: Vec<usize> },
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        os::unix::{
+            io::{AsRawFd, FromRawFd},
+            net::UnixStream,
+            process::CommandExt,
+        },
+        process::Command,
+        sync::OnceLock,
+    };
+    const CHANNEL: &str = "XINFER_AGENT_CONTROL_FD";
+    pub(super) static CHILD: OnceLock<(Mutex<UnixStream>, String, bool)> = OnceLock::new();
+
+    // Keep the fixed-size handoff so a running supervisor can reload an
+    // upgraded server without invalidating its existing 64-character login.
+    const SECRET_SIZE: usize = 64;
+    fn send_login(mut writer: impl Write, secret: &str, restored: bool) -> Result<()> {
+        let mut frame = [0; 1 + SECRET_SIZE];
+        frame[0] = u8::from(restored);
+        frame[1..][..secret.len()].copy_from_slice(secret.as_bytes());
+        writer.write_all(&frame)?;
+        Ok(())
+    }
+
+    fn read_login(mut reader: impl Read) -> Result<(String, bool)> {
+        let mut frame = [0; 1 + SECRET_SIZE];
+        reader.read_exact(&mut frame)?;
+        let secret = std::str::from_utf8(&frame[1..])?.trim_end_matches('\0');
+        ensure!(!secret.is_empty(), "Missing workspace login");
+        Ok((secret.to_owned(), frame[0] != 0))
+    }
+
+    #[test]
+    fn login_survives_restart_and_supervisor_upgrade() -> Result<()> {
+        let key = login_token();
+        let mut frame = Vec::new();
+        send_login(&mut frame, &key, true)?;
+        assert_eq!(read_login(frame.as_slice())?, (key, true));
+        let legacy = "a".repeat(64);
+        let frame = format!("\0{legacy}");
+        assert_eq!(read_login(frame.as_bytes())?, (legacy, false));
+        assert!(read_login(&[0; 65][..]).is_err());
+        Ok(())
+    }
+
+    // Called before Tokio starts. The private socket never reaches a runner or tool.
+    pub fn supervise() -> Result<()> {
+        let mut args: Vec<String> = std::env::args().skip(1).collect();
+        if !args.iter().any(|a| a == "--agent") || args.first().is_some_and(|a| a == "runner") {
+            return Ok(());
+        }
+        if let Ok(fd) = std::env::var(CHANNEL) {
+            std::env::remove_var(CHANNEL);
+            let fd: i32 = fd.parse()?;
+            // SAFETY: the supervisor transferred this socket across exec. Reserve
+            // it for this process and take ownership exactly once, before threads.
+            ensure!(
+                fd >= 3 && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0,
+                "Invalid control socket"
+            );
+            let socket = unsafe { UnixStream::from_raw_fd(fd) };
+            socket.peer_addr()?;
+            let (secret, restored) = read_login(&socket)?;
+            ensure!(
+                CHILD.set((Mutex::new(socket), secret, restored)).is_ok(),
+                "Duplicate controller"
+            );
+            return Ok(());
+        }
+        let exe = std::env::current_exe()?;
+        let secret = login_token();
+        let mut previous = None;
+        let mut restored = false;
+        loop {
+            let (parent, child) = UnixStream::pair()?;
+            let fd = child.as_raw_fd();
+            let mut cmd = Command::new(&exe);
+            cmd.args(&args).env(CHANNEL, fd.to_string());
+            // SAFETY: only async-signal-safe syscalls before exec. The child's
+            // copy alone inherits the socket, leaving stdin and the TTY intact.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    #[cfg(target_os = "linux")]
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut server = cmd.spawn()?;
+            drop(child);
+            send_login(&parent, &secret, restored)?;
+            let status = server.wait()?;
+            let mut lines = BufReader::new(parent).lines();
+            let ready = matches!(lines.next(), Some(Ok(line)) if line == "ready");
+            restored = false;
+            if !ready {
+                if let Some(old) = previous.take() {
+                    eprintln!("Model failed to start. Restoring the previous xInfer launch.");
+                    args = old;
+                    restored = true;
+                } else {
+                    std::process::exit(status.code().unwrap_or(1))
+                }
+            } else {
+                let Some(Ok(line)) = lines.next() else {
+                    std::process::exit(status.code().unwrap_or(1))
+                };
+                previous = None;
+                match serde_json::from_str(&line)? {
+                    Action::Stop => std::process::exit(0),
+                    Action::Restart => {}
+                    Action::Switch { path, devices } => {
+                        let next = switched_args(&args, &path, &devices)?;
+                        previous = Some(std::mem::replace(&mut args, next));
+                    }
+                }
+            }
+            // IPC disconnect terminates GPU runners. Allow driver cleanup.
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+    pub(super) fn send(message: &str) -> Result<()> {
+        let mut stream = CHILD.get().context("Server is not CLI-managed")?.0.lock();
+        writeln!(stream, "{message}")?;
+        Ok(())
+    }
+}
+#[cfg(unix)]
+pub use unix::supervise;
+
+#[cfg(any(unix, test))]
+fn switched_args(args: &[String], path: &Path, devices: &[usize]) -> Result<Vec<String>> {
+    let mut next = vec![
+        format!("--m={}", path.to_str().context("Invalid model path")?),
+        format!(
+            "--d={}",
+            devices
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    ];
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let key = arg.split('=').next().unwrap_or_default();
+        match key {
+            "--m"
+            | "--f"
+            | "--w"
+            | "--d"
+            | "--isq"
+            | "--enforce-parser"
+            | "--dtype"
+            | "--draft-model"
+            | "--num-speculative-tokens"
+            | "--yarn-scaling-factor"
+            | "--kvcache-dtype"
+            | "--tool-prompt" => {
+                if !arg.contains('=') {
+                    iter.next();
+                }
+            }
+            "--cpu" => {}
+            _ => next.push(arg.clone()),
+        }
+    }
+    Ok(next)
+}
+
+#[derive(Default)]
+pub(super) struct Control {
+    pub closing: AtomicBool,
+    pub ready: AtomicBool,
+}
+pub(super) fn credentials() -> (String, bool) {
+    #[cfg(unix)]
+    if let Some((_, secret, restored)) = unix::CHILD.get() {
+        return (secret.clone(), *restored);
+    }
+    (login_token(), false)
+}
+impl Control {
+    pub fn mark_ready(&self) {
+        #[cfg(unix)]
+        if unix::send("ready").is_ok() {
+            self.ready.store(true, Ordering::Release)
+        }
+    }
+    pub fn available(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && !self.closing.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Request {
+    action: String,
+    confirmed: bool,
+    instance: String,
+    model: Option<String>,
+    devices: Option<Vec<usize>>,
+}
+pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> Reply {
+    ensure!(
+        req.confirmed && req.instance == app.instance,
+        "Confirm this operation for the current server"
+    );
+    ensure!(app.control.available(), "Server controls unavailable");
+    let action = match req.action.as_str() {
+        "stop" => Action::Stop,
+        "restart" => Action::Restart,
+        "switch" => {
+            let id = req.model.context("Choose a model")?;
+            let model = super::catalog::catalog(&app)
+                .await?
+                .models
+                .into_iter()
+                .find(|m| m.id == id)
+                .context("Model no longer available")?;
+            ensure!(
+                !model.devices.is_empty() && Some(&model.devices) == req.devices.as_ref(),
+                "Model or GPU availability changed. Refresh the library."
+            );
+            Action::Switch {
+                path: model.path,
+                devices: model.devices,
+            }
+        }
+        _ => return Err(anyhow::anyhow!("Unknown action").into()),
+    };
+    let message = serde_json::to_string(&action)?;
+    {
+        let jobs = app.jobs.lock();
+        let mut admission = app.rec.requests.lock();
+        ensure!(
+            jobs.is_empty()
+                && *admission == Some(0)
+                && app.engine.read().agent_snapshot()["active"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty),
+            "Wait for active requests and agent sessions to finish"
+        );
+        ensure!(
+            !app.control.closing.swap(true, Ordering::AcqRel),
+            "Already shutting down"
+        );
+        *admission = None;
+    }
+    #[cfg(unix)]
+    if let Err(e) = unix::send(&message) {
+        *app.rec.requests.lock() = Some(0);
+        app.control.closing.store(false, Ordering::Release);
+        return Err(e.into());
+    }
+    app.rec.log("system", format!("Server {}", req.action));
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        std::process::exit(0);
+    });
+    Ok(Json(json!({"accepted":true})))
+}
+
+#[test]
+fn switching_only_replaces_model_options() {
+    let args="--agent --w old --d=3 --isq q4 --draft-model=draft --dtype bf16 --num-speculative-tokens 3 --server 127.0.0.1:8900 --agent-root /a --agent-data /b".split_whitespace().map(String::from).collect::<Vec<_>>();
+    let next = switched_args(&args, Path::new("/model folder/one.gguf"), &[0, 2]).unwrap();
+    assert_eq!(
+        next,
+        [
+            "--m=/model folder/one.gguf",
+            "--d=0,2",
+            "--agent",
+            "--server",
+            "127.0.0.1:8900",
+            "--agent-root",
+            "/a",
+            "--agent-data",
+            "/b"
+        ]
+    );
+}

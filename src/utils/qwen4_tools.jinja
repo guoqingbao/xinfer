@@ -1,0 +1,28 @@
+{%- set effort = reasoning_effort if enable_thinking else 'off' -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' ~ effort ~ '.\n\n# Tools\n\nAvailable function signatures:\n<tools>\n' -}}
+{%- for tool in tools -%}
+{{- tool | tojson -}}{{- '\n' -}}
+{%- endfor -%}
+{{- '</tools>\n\nUse this syntax to call a function:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n' -}}
+{%- for m in messages -%}
+{{- '<|im_start|>' ~ m.role ~ '\n' -}}
+{%- if m.role == 'assistant' -%}
+{{- '<think>' ~ (m.reasoning_content | default('')) ~ '</think>' -}}
+{%- endif -%}
+{{- m.content -}}
+{%- for call in m.tool_calls | default([]) -%}
+{{- '<tool_call>\n<function=' ~ call.function.name ~ '>\n' -}}
+{%- for key,value in call.function.arguments | items -%}
+{{- '<parameter=' ~ key ~ '>\n' -}}
+{%- if value is string -%}{{- value -}}{%- else -%}{{- value | tojson -}}{%- endif -%}
+{{- '\n</parameter>\n' -}}
+{%- endfor -%}
+{{- '</function>\n</tool_call>' -}}
+{%- endfor -%}
+{%- if m.role == 'tool' -%}{{- '\n' -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- '<|im_start|>assistant\n<think>' -}}
+{%- if not enable_thinking -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}

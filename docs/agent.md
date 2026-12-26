@@ -1,0 +1,104 @@
+# xInfer agent workspace
+
+Start xInfer from a trusted project directory or specify one with `--agent-root`. The workspace is intended for one trusted operator. Use a dedicated unprivileged account or an isolated container with only the needed project mounted.
+
+```bash
+./target/release/xinfer --m /data/Qwen4-35B-A3B-FP8 \
+  --agent --agent-root /path/to/project \
+  --server 127.0.0.1:8000
+```
+
+Open the highlighted **Agent UI** link immediately below the Chat UI link. The default listener prints the LAN link first and the loopback link second. Both include the same 16-character access token in the URL fragment (`#token=…`). The browser removes its secret fragment from the address bar and stores the bearer token in session storage. Starting a new CLI process generates a new URL. Restarts and model switches from Settings retain the current token. Protect terminal output and service logs. Anyone with the URL can change permissions and run commands as the service account.
+
+| Port | Role | Access |
+| --- | --- | --- |
+| API port, default 8000 | Inference API | Existing API access rules. Agent mode defaults to loopback. |
+| API port + 1 | Existing chat UI, linked from Chat | rustchatui listens on all interfaces. Firewall this port on shared networks. |
+| API port + 2 | Agent, statistics, logs and settings | All IPv4 interfaces by default. Private API routes require the operator bearer token. |
+| Operator-selected address | Optional executor service | Off by default. Uses HTTPS and a separate pairing credential. |
+
+The agent uses HTTP. Limit access to trusted networks. Use `--agent-bind 127.0.0.1` to restrict the agent to loopback, or supply a specific local IPv4 address. For an SSH tunnel, bind the agent to loopback and forward the required ports. Protect the chat listener separately.
+
+The agent calls the model API from the server. The Chat shortcut opens port + 1 on the browser's current host. Chat makes API requests from the browser, so remote chat also requires a reachable inference API. To enable that on a trusted network, replace `--server 127.0.0.1:8000` with `--server <LAN-IP>:8000`. The agent token covers only the agent routes. Agent mode requires TCP. Standalone `--ui-server` works as before.
+
+## Managing the server
+
+Open **Settings → Inference server** to restart or stop the native Unix CLI. Confirm the action after active requests and agent turns finish. Restart reloads the current model and retains the API address, workspace, history and login. Executor sharing ends at shutdown. **Stop** closes all three listeners. Start xInfer from the terminal to bring them back.
+
+**Model library** scans the local Hugging Face hub cache, including cached snapshots and their linked files. The search path follows `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, then `HF_HOME/hub`, with the usual default of `~/.cache/huggingface/hub` on Linux. Choose **Add model cache folder** for a trusted absolute path on the server. The library checks the folder and its immediate subfolders. Add a deeper directory directly if needed. Removing a folder only removes its saved scan location. Use **Rescan models** after changing files or GPU workloads.
+
+Expand **Model details** to check the architecture, disk size, path and planned CUDA devices. The support check uses architecture, quantization, build features and required files. It cannot verify every tensor or tokenizer without loading the model. Model discovery never downloads weights.
+
+* **Fits on** uses installed capacity on CUDA-visible GPUs, estimated GPU weights and a reserve of 10% of each shard or 2 GiB per GPU, whichever is larger. Qwen4 safetensors estimates exclude CPU-backed n-gram tables. NCCL builds can split weights across compatible GPUs.
+* **Ready to switch** also checks free memory plus the estimated allocation released by the current instance. The planner tracks GPU processes that appear during loading and caps the estimate at the startup memory change. Other processes starting during that interval can affect the estimate. Actual memory needs depend on context size, KV cache, CUDA graphs and runtime buffers.
+* **Switch** is available for eligible local models on a single-node CUDA server with NVIDIA telemetry. The server checks placement again on confirmation. A switch resets model-specific options such as the previous draft model, in-place quantization and KV dtype. If the replacement exits before becoming ready, the CLI attempts to restore the previous launch once. Check terminal output if startup fails.
+
+## Activity log
+
+Open **Logs** to see the most recent 150 matching events. The chart counts only the events currently displayed. Search the recorded message or select an event type. Expand a row to inspect and copy the original record. API timings measure time to response headers. Inference rows show time to first token and decode speed.
+
+Use **Pause** to freeze the list. Loading **Older events** also pauses live updates. **Resume** returns to the latest matching page.
+
+## Workspaces
+
+The **Workspaces** sidebar groups saved sessions by project folder. The initial folder is the current directory or the one passed to `--agent-root`. Starting from another directory adds it to the same list. Use **Add workspace** (the folder with a plus) to register an existing absolute directory on the server. Expand a folder to reopen a session, use its **+** to start one there, or search by path or session title.
+
+Reopening a session shows the latest messages and context immediately. Choose **Load earlier messages** at the top of the conversation to read older history.
+
+Each local session keeps its original workspace and working directory, including for Git and background processes. If a folder goes missing, you can still read its history. Restore the folder before running tools. Remote sessions use the paired executor's directory. When you enable executor sharing, only the initial workspace is shared.
+
+## Sessions and actions
+
+The session footer shows live decoding speed in tokens per second. It samples the active request over roughly one second, including reasoning and tool-call tokens. Prefill, tool execution and approval waits are excluded. During a turn, the footer keeps the most recent speed visible for five seconds between decoding steps. Longer pauses show **—** until decoding resumes. **Last** shows the average for the most recent completed model response in this session.
+
+1. Choose Local or a paired executor and a project directory beneath that executor's root. Both stay fixed for that session. Start another session to change them. Use separate working copies for simultaneous edits.
+2. Session settings provide Engineer, Reviewer and Planner prompts. Edit the prompt or session name between turns. The permission selector controls actual capabilities independently of prompt wording.
+3. Send instructions. Each sequence of calls between messages appears as one group. Expand it to see individual arguments, approvals, results and diffs. A pending approval stays visible even with the group closed. Clicking a file revision opens its recorded diff. The workspace panel shows the current repository, including changes made outside xInfer.
+4. While the agent works, send **Steer** to redirect it. Steering interrupts generation, supersedes outstanding approval and skips remaining calls in that batch. A tool already executing may finish. Stop cancels the turn. Neither operation rolls back changes. Inspect the working tree after interruption.
+5. Use the trash icon beside a saved session or open **Session settings** and choose **Delete**. Confirm the title, directory and timestamp. Stop active sessions first. Deletion removes the conversation and tool history. Workspace files, server logs and usage statistics remain.
+6. Verify the tool results and tests. A model may claim completion without performing an edit. The footer counts successful tools and recorded file revisions. Commands can also change files directly.
+7. Use the sidebar to review staged and unstaged changes, stage or unstage a file, commit the index, inspect recent commits, create a branch or switch local branches. Commit includes everything already staged. Branch changes require a clean tree. Git operations apply to the entire repository within the executor root. Linked worktrees and bare repositories are unsupported. The built-in Git commands disable hooks and commit signing.
+
+| Mode | File tools | Local shell |
+| --- | --- | --- |
+| Read only | List, read, search, inspect Git | Unavailable |
+| Ask to write | Approve every change | Approve each command |
+| Smart, default | Approve first change per path in a turn. Steering clears per-file grants. | Recognized inspections run automatically. Approve other commands. |
+| Full access | Automatic | Automatic |
+
+Choose **Allow once** for the proposed action, or use the arrow beside it and select **Allow for this session**. This grants Full access to that session immediately, including the pending action, future turns and reopens. Change the permission selector between turns to revoke it. Other sessions keep their own modes. Executor-side restrictions still apply.
+
+Smart mode handles a restricted set of local inspections directly, without passing the submitted text to a shell. These include workspace file listings, file previews, simple filename searches, Git status, log and diff, and GPU status. Filters such as `head` and literal `grep` are supported for selected commands. External paths, interpreters, project builds, arbitrary pipelines and unrecognized commands require approval.
+
+Shell commands use `sh -c` and have the operating system permissions of xInfer, including access outside the project. The file tool path checks do not sandbox shell commands. Review generated code before approving tests. Do not expose secrets, private keys or untrusted repositories to this service. Git project and global configuration, including filters, must be trusted.
+
+For local test servers on Unix, the system prompt instructs the model to use `start_process` with a foreground command. The executor keeps one process group alive across calls in that turn and captures the last 8 KiB of output. The model can use `process_status` to check startup logs, probe readiness and run tests with `run`, then use `stop_process`. Stopping or ending the turn also cleans up the group. The time limit is 15 minutes. Ordinary `run` calls clean up their process group on return, including commands launched with `&` or `nohup`. Their timeout defaults to 60 seconds and can be raised to 600 seconds with `timeout_seconds`.
+
+File tools accept relative UTF-8 paths and text files up to 1 MiB. They reject parent traversal, symlinks and Git metadata paths. Large reads return a continuation offset that respects UTF-8 boundaries. A repeated read without an offset continues the previous partial read. File edits, commands and steering reset this state. Other large outputs and diffs are truncated. Approvals expire after 15 minutes. Each turn allows 48 tool-enabled steps with up to 16 calls per batch and 4,096 generated tokens per step. Duplicate requests are skipped. After two consecutive batches of duplicates or the step limit, the agent requests a final answer with tools disabled. One turn runs per session with up to 16 active sessions. Local tools serialize across sessions. The model context uses recent history, capped at 192 messages or about 1 MiB, and drops older exchanges when nearing the context limit. Saved transcripts remain available independently. Interrupted calls are never replayed automatically.
+
+## Pair two xInfer instances
+
+On the executor host, open **Settings**, choose a specific interface IP and port, leave writes off unless needed and enable sharing. Transfer the displayed credential privately. On the operator host add the executor using its name, the exact IP and port, and that credential. Choose it in a new session.
+
+The credential contains a random bearer secret and the listener's certificate. The client trusts that certificate for the configured IP and disables redirects and proxies. Stop sharing to revoke access. Sharing also ends on restart. Pair again with the new credential. Removing a saved executor only forgets it on the operator host.
+
+A paired client has access to the entire shared root. The sharing host enforces read-only or read/write file and Git operations. Remote shell commands are unavailable. Share only an isolated directory with trusted peers. Treat write access as permission to change code that you might later execute.
+
+## Statistics and storage
+
+The server records completed inference sequences for the active model, including calls made outside the agent. Recent logs include HTTP status and header latency, inference times, token counts, tool timing and errors. They omit request bodies. Session history contains prompts, model text, command output, file contents and diffs. Paired credentials are stored locally in the same SQLite database without application-level encryption.
+
+The default profile is stored under `xinfer/agent/private` in the OS user's local data directory. Workspaces, transcripts, paired executors, model folders, logs and usage are shared across API ports. Every operator login for this profile can access all its workspaces. To isolate them, use a separate `--agent-data` directory outside all project folders.
+
+On startup the default profile imports each older `xinfer/agent-<api-port>/private/workspace.sqlite` once. Original databases remain on disk. Stop older versions before migrating so their last changes are included. Explicit profiles upgrade in place and skip the port scan.
+
+The private directory must be owner-only on Unix. Protect SQLite WAL files and backups too. Delete individual sessions from session settings. Usage aggregates persist and the activity log retains approximately 10,000 entries. Monitor disk usage.
+
+- Token volume and the overview totals use the browser’s local time zone, matching the activity log. Weeks begin on Monday and months begin on the first day. The current interval is partial. Hourly tooltips show the local offset to distinguish repeated hours when daylight saving time ends. The hit rate divides reused input tokens by all input tokens.
+- Prefill uses uncached prompt tokens divided by request time to first token, including queue time. Decode excludes the first token. Aggregate rates are weighted by request duration. Active rates and hardware readings are live snapshots. The UI reports telemetry dropped if the bounded queue fills or storage fails.
+- Global KV counts are token slots shared across all requests. Prefix cache is part of occupied capacity. Session context totals and hits come from the latest inference usage. Category sizes are tokenizer estimates adjusted for template serialization.
+- Weight size sums model files on disk. CPU process ranking uses CPU usage. NVIDIA GPU ranking uses process VRAM reported by `nvidia-smi`. The hardware view covers visible host devices. Missing GPU telemetry is shown as unavailable.
+
+## Development and testing
+
+The Rust binary embeds the checked-in bundle. After changing `web/agent/src`, run `cd web/agent && npm ci && npm run build`, then rebuild xInfer. No Node runtime is needed to serve the site. See [the integration tests](../tests/agent/README.md) for browser, coding and parallel cache checks.
