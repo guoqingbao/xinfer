@@ -29,6 +29,25 @@ The browser test redirects a pending write, confirms the original file is absent
 
 The parallel test creates six read-only sessions with a shared long prefix. It checks all 12 responses against distinct tags and requires at least 75% prompt reuse on each follow-up. Run with prefix caching enabled and enough free capacity for the batch. This threshold is a regression check for the fixture.
 
+## Web tools
+
+The offline browser fixtures cover one-click toggling, persistence across reopens, session isolation and source links. Rust tests use recorded response shapes for JSON and SSE. To exercise the live provider with a model, create a fresh **Read only** session in a disposable workspace. Enable **Web** and send the following request.
+
+> Search for the Rust Option enum in the official Rust documentation. Open the official page with web_fetch to check its two variants and cite the source.
+
+Expand the tool results and check that the search and page both link to the Rust documentation and the answer identifies `Some` and `None`. Start a separate session to verify Web defaults to off. Reopen the first session and turn Web off.
+
+## Candidate agent tools
+
+The private agent has separate tools for [path discovery, text search and web research](https://opencode.ai/docs/tools/). The following candidates are still missing from its function list. The names below describe proposed interfaces.
+
+| Priority | Proposed tool | Implementation and regression check |
+| --- | --- | --- |
+| 1 | `apply_patch` | Use [context-based patches](https://developers.openai.com/api/docs/guides/tools-apply-patch) for related edits. Check every path, old context and approval before writing. A stale second file should leave the first untouched. |
+| 2 | `update_plan` | Persist [task progress](https://code.claude.com/docs/en/tools-reference) as session events. Restore unfinished steps after compaction and reopen. Keep plans isolated across sessions. |
+| 3 | `lsp` | Use a [language server](https://code.claude.com/docs/en/tools-reference) for definitions, references and diagnostics. Require approval to start a server. Check same-name symbols in different scopes, and keep text search usable without a server. |
+| 4 | `view_image` | Offer local image inspection only to vision-capable models. Reuse the workspace boundary and cap image dimensions and decoded size. Test links outside the workspace and malformed images. |
+
 ## Workspace persistence
 
 For a restart check, launch with a fresh `XDG_DATA_HOME` on Linux, omitting `--agent-data`. Use **Add workspace** to register a second disposable repository with a different Git branch. Create a file named `marker.txt` with a distinct value in each repository. Use each folder's **+** to ask the model to read its marker. Check both answers and branch names. Add an empty third workspace and delete a test session.
@@ -84,3 +103,32 @@ In a fresh local session for that directory, send the request without naming the
 > Start server.py in the background. Its startup takes a couple of seconds. Once it is ready, send two separate HTTP requests to its /check endpoint in separate commands. Show both actual responses, verify the process ID matches and then shut it down. Do not edit the code.
 
 Check that the agent calls `start_process` with a foreground command. Expect two HTTP 200 responses and matching PIDs in `requests.log`. Verify the port is released after the turn. Repeat with **Stop** during startup and check the port again. A final response alone is insufficient evidence of cleanup.
+
+## Tool protocols
+
+Start an isolated, tool-capable model on localhost. The test uses the model reported by `/v1/models` and sends synthetic messages through the official SDKs. It supplies local fixture results without executing model-generated commands.
+
+```bash
+python3 -m venv /tmp/xinfer-sdk-tests
+/tmp/xinfer-sdk-tests/bin/python -m pip install openai anthropic
+/tmp/xinfer-sdk-tests/bin/python tests/agent/tool_protocols.py --port 19100
+```
+
+This exercises streaming and non-streaming requests on Responses, Chat Completions and Anthropic Messages, assistant phases, manual and stored history, strict schemas, allowed, named and required tools, automatic and disabled choices, quoted control markers, Anthropic token counting, parallel results in reverse order and invalid histories. The answer checks require a model that can follow the fixture instructions. Tested with Qwen3-4B and Qwen3.5-4B.
+
+## Agent context and file paging
+
+Use a fresh, disposable project and a server with `--max-model-len 4096`. Generate these two UTF-8 files in the empty project.
+
+```python
+from pathlib import Path
+Path("file.txt").write_text("tag RED. " + "test passed. " * 1550 + " final build tag RED.")
+Path("update.txt").write_text("red\nblue\nred\ngreen\n")
+Path("task.txt").write_text("old\n" * 250 + "MARKER\nTAG=NAVY\nEND\n")
+```
+
+1. Create a read-only session with thinking off. In **Session settings**, confirm that auto-compaction defaults to 80%. Ask “Call the read_file tool exactly once with path file.txt. Then reply with only the final build tag in the file.”
+2. Confirm one file read, one compaction notice and an answer containing `RED`. With the Qwen tokenizer, the prompt before compaction exceeds 4,096 tokens. The next prompt should be below 3,277 tokens. The original result should still be visible in the tool details.
+3. Reopen the session and ask for the same tag without tools. Verify `RED` again without another compaction or file read.
+4. In a separate session ask “Use search on task.txt with the literal query MARKER and context=0. Then use read_file with start_line from search and limit=2. Tell me the TAG value on the next line.” Verify the tool arguments include `start_line=251` and `limit=2`. The result should contain `NAVY` and `[Lines 251-252 of 253]`. Verify there is no automatic read of line 253.
+5. In a new **Ask to write** session, ask “Read update.txt and use edit_file with start_line=3 to change red on line 3 to gold. Leave the other lines unchanged. Do not use the shell.” Check the proposed edit and allow it once. Confirm that only the second occurrence changed in the file and the returned diff.

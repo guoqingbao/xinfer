@@ -71,12 +71,12 @@ export function KV({ live = {} }) {
   )
 }
 
-function Context({ context, limit }) {
+function Context({ context, promptUsage, limit, threshold = 80, compacting }) {
   const t = useT(),
     u = context?.usage || {},
     used = u.total_tokens || 0,
     parts = context?.parts || {},
-    cached = u.prompt_tokens_details?.cached_tokens || 0
+    { input, cached } = promptUsage ?? { input: 0, cached: 0 }
   const data = [
     [t('System prompt', '系统提示'), parts.system, '#8165da'],
     [t('Tool definitions', '工具定义'), parts.definitions, '#9aa4fc'],
@@ -107,38 +107,60 @@ function Context({ context, limit }) {
       </h4>
       <div className="row">
         <b className="value inline">
-          <i className="meter" style={{ '--fill': pct(used, limit) }} />
+          <i className="meter" style={{ '--fill': pct(Math.min(used, limit), limit) }} />
           {pct(used, limit)}
         </b>
         <span className="muted">
           {num(used)} / {short(limit)}
         </span>
       </div>
-      <Bar
-        className="contextbar"
-        items={data.map(([l, v, c]) => [(100 * v) / Math.max(used, 1), c, l])}
-      />
-      <div className="legend">
-        {data.map(([l, v, c]) => (
-          <div key={l} className="row">
-            <span>
-              <i style={{ background: c }} />
-              {l}
-            </span>
-            <span>{num(v)}</span>
+      <div className="contextTrack" style={{ '--threshold': threshold + '%' }}>
+        <Bar
+          className="contextbar"
+          items={data.map(([l, v, c]) => [(100 * v) / limit, c, l])}
+        />
+      </div>
+      <div className="row small compactHint">
+        <span>
+          {compacting
+            ? t('Compacting context…', '正在压缩上下文…')
+            : used * 100 >= threshold * limit
+              ? t('Compaction threshold reached', '已达到压缩阈值')
+              : t('Auto-compact at', '自动压缩阈值')}
+        </span>
+        <b>{threshold}%</b>
+      </div>
+      {compacting || context?.compacted ? (
+        <div className="tiny muted">
+          {compacting
+            ? t('Prompt before compaction', '压缩前的输入')
+            : t('Prompt after compaction', '压缩后的输入')}
+        </div>
+      ) : (
+        <>
+          <div className="legend">
+            {data.map(([l, v, c]) => (
+              <div key={l} className="row">
+                <span>
+                  <i style={{ background: c }} />
+                  {l}
+                </span>
+                <span>{num(v)}</span>
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
-      <div className="tiny muted">
-        {t('Last inference · tokenizer estimates by category', '上次推理 · 各分类由分词器估算')}
-        {context?.trimmed ? ' · ' + t('Older turns trimmed', '已裁剪早期对话') : ''}
-      </div>
+          <div className="tiny muted">
+            {t('Last inference · tokenizer estimates by category', '上次推理 · 各分类由分词器估算')}
+            {context?.trimmed ? ' · ' + t('Older turns trimmed', '已裁剪早期对话') : ''}
+          </div>
+        </>
+      )}
       <div className="row hit">
-        <span>{t('Prompt cache hit', '提示缓存命中率')}</span>
-        <b>{pct(cached, u.prompt_tokens)}</b>
+        <span>{t('Session prompt cache hit rate', '会话提示缓存命中率')}</span>
+        <b>{input ? pct(cached, input) : '—'}</b>
       </div>
       <div className="muted small">
-        {num(cached)} / {num(u.prompt_tokens)} {t('input tokens', '输入词元')}
+        {num(cached)} / {num(input)} {t('input tokens cached', '输入词元已命中缓存')}
       </div>
     </section>
   )
@@ -160,6 +182,8 @@ export function Review({ revision, close }) {
 export function Inspector({
   session,
   context,
+  promptUsage,
+  compacting,
   ready,
   stats,
   db,
@@ -322,7 +346,15 @@ export function Inspector({
           </button>
         )}
       </section>
-      {ready && <Context context={context} limit={db.limit} />}
+      {ready && (
+        <Context
+          context={context}
+          promptUsage={promptUsage}
+          limit={db.limit}
+          threshold={session.compact_percent}
+          compacting={compacting}
+        />
+      )}
       <section>
         <KV live={stats.live} />
       </section>

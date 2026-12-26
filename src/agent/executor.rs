@@ -41,6 +41,10 @@ pub(super) struct Outcome {
     pub repo: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<web::Source>,
 }
 impl Outcome {
     pub fn text(output: String) -> Self {
@@ -64,6 +68,18 @@ impl Call {
             .and_then(Value::as_str)
             .with_context(|| format!("Missing string argument {key}"))
     }
+    pub fn number(&self, key: &str, default: usize, min: usize, max: usize) -> Result<usize> {
+        if self.args.get(key).is_none() {
+            return Ok(default);
+        }
+        let value = &self.args[key];
+        value
+            .as_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .or_else(|| value.as_u64().and_then(|n| n.try_into().ok()))
+            .filter(|n| (min..=max).contains(n))
+            .with_context(|| format!("{key} must be an integer from {min} to {max}"))
+    }
     pub fn action(&self) -> Result<&str> {
         if self.name == "git" {
             self.arg("action")
@@ -74,7 +90,15 @@ impl Call {
     pub fn writes(&self) -> bool {
         !matches!(
             self.action(),
-            Ok("read_file" | "list_files" | "search" | "status" | "diff" | "log")
+            Ok("read_file"
+                | "list_files"
+                | "search"
+                | "glob"
+                | "web_search"
+                | "web_fetch"
+                | "status"
+                | "diff"
+                | "log")
         )
     }
     // Report invalid plans to the model before asking the operator for a
@@ -140,11 +164,20 @@ fn detached_launch(cmd: &str) -> bool {
     false
 }
 
-pub(super) fn tools(write: bool, commands: bool) -> Vec<Value> {
+pub(super) fn tools(write: bool, commands: bool, web: bool) -> Vec<Value> {
     fn spec(name: &str, description: &str, keys: &[(&str, &str)], required: &[&str]) -> Value {
         let mut props = json!({});
         for (k, d) in keys {
-            props[*k] = json!({"type":"string","description":d});
+            props[*k] = match *k {
+                "start_line" => json!({"type":"integer","minimum":1,"description":d}),
+                "offset" => json!({"type":"integer","minimum":0,"description":d}),
+                "limit" => {
+                    json!({"type":"integer","minimum":1,"maximum":match name {"read_file"=>500,"web_search"=>8,_=>100},"description":d})
+                }
+                "context" => json!({"type":"integer","minimum":0,"maximum":5,"description":d}),
+                "mode" => json!({"type":"string","enum":["literal","regex"],"description":d}),
+                _ => json!({"type":"string","description":d}),
+            };
         }
         json!({"type":"function","function":{"name":name,"description":description,"parameters":{
         "type":"object","properties":props,"required":required,"additionalProperties":false}}})
@@ -159,14 +192,21 @@ pub(super) fn tools(write: bool, commands: bool) -> Vec<Value> {
         ),
         spec(
             "read_file",
-            "Read a page of a UTF-8 file. For more use the exact next_offset from the previous page. Repeating a path without offset continues a partial read.",
-            &[path, ("offset", "Start at this byte number")],
+            "Read a specific range of numbered UTF-8 lines. Use search to locate relevant lines first. The default start_line is 1.",
+            &[path, ("start_line", "First line, 1-based, default 1"), ("limit", "Number of lines, 1-500, default 120. Up to 24000 source bytes"),
+                ("offset", "Legacy raw byte mode. Use only for a returned next_offset or long-line offset. Never combine with start_line")],
             &["path"],
         ),
         spec(
+            "glob",
+            "Find files recursively by relative path pattern. Returns paths usable by read_file.",
+            &[("pattern", "Example **/*.rs or src/*/test?.py. **/ matches zero or more folders"),path,("limit","Maximum paths, 1-100, default 50")],
+            &["pattern"],
+        ),
+        spec(
             "search",
-            "Search a single file or directory for a literal string. Returns matching line numbers.",
-            &[path, ("query", "Text to find")],
+            "Grep one file or a directory recursively. Returns path:line: text. Use the line number as read_file start_line.",
+            &[path, ("query", "Text or pattern to find"), ("mode", "literal (default) or regex (Rust syntax)"), ("context", "Surrounding lines per match, 0-5, default 0"), ("limit", "Maximum matches, 1-100, default 30")],
             &["query"],
         ),
         spec(
@@ -176,6 +216,26 @@ pub(super) fn tools(write: bool, commands: bool) -> Vec<Value> {
             &["action"],
         ),
     ];
+    if web {
+        list.push(spec(
+            "web_search",
+            "Search the public web via Exa. Returns titles, source URLs and excerpts.",
+            &[
+                ("query", "Public search terms only"),
+                ("limit", "Number of results, 1-8, default 4"),
+            ],
+            &["query"],
+        ));
+        list.push(spec(
+            "web_fetch",
+            "Read a public page via Exa. Optionally focus on passages relevant to a query.",
+            &[
+                ("url", "Public HTTP or HTTPS URL"),
+                ("query", "Optional public terms to find in the page"),
+            ],
+            &["url"],
+        ));
+    }
     if write {
         list.push(spec(
             "write_file",
@@ -185,8 +245,8 @@ pub(super) fn tools(write: bool, commands: bool) -> Vec<Value> {
         ));
         list.push(spec(
             "edit_file",
-            "Replace one unique exact match in an existing file.",
-            &[path, ("old", "Text to replace"), ("new", "Replacement")],
+            "Replace one exact match. Preserve indentation and exclude read_file line numbers. Supply start_line to disambiguate repeated text.",
+            &[path, ("old", "Exact original source text"), ("new", "Replacement"), ("start_line", "Optional 1-based line where old must begin")],
             &["path", "old", "new"],
         ));
         if commands {
@@ -221,8 +281,12 @@ fn relative(p: &str) -> Result<&Path> {
 pub(super) fn directory(root: &Path, cwd: &str) -> Result<PathBuf> {
     let p = Path::new(cwd);
     let p = if p.is_absolute() {
-        p.strip_prefix(root)
-            .context("Directory outside executor root")?
+        p.strip_prefix(root).map_err(|_| {
+            anyhow::anyhow!(
+                "This folder is outside the selected workspace. Use '.' for the workspace root \
+                 or enter a subfolder. For another local project, choose Add workspace in the sidebar."
+            )
+        })?
     } else {
         p
     };
@@ -274,28 +338,348 @@ fn read(dir: &Dir, path: &Path) -> Result<String> {
     ensure!(text.len() <= 1024 * 1024, "File too large");
     Ok(text)
 }
-fn search_lines(output: &mut String, file: &Path, text: &str, query: &str) {
-    for (idx, line) in text.lines().enumerate() {
-        if line.contains(query) {
-            output.push_str(&format!(
-                "{}:{}: {}\n",
-                file.display(),
-                idx + 1,
-                clip(line.into(), 240)
-            ));
+const SEARCH_TRUNCATED: &str = "… [search truncated; narrow the query or path]";
+
+struct Search {
+    pattern: regex::Regex,
+    remaining: usize,
+    context: usize,
+    only_match: Option<(PathBuf, usize)>,
+    output: String,
+}
+
+impl Search {
+    fn new(call: &Call) -> Result<Self> {
+        let query = call.arg("query")?;
+        ensure!(
+            !query.is_empty() && query.len() <= 512,
+            "Use a search query of 1 to 512 bytes"
+        );
+        let pattern = match call.arg("mode").unwrap_or("literal") {
+            "literal" => regex::escape(query),
+            "regex" => query.to_owned(),
+            _ => anyhow::bail!("Search mode must be literal or regex"),
+        };
+        Ok(Self {
+            pattern: regex::RegexBuilder::new(&pattern)
+                .size_limit(1024 * 1024)
+                .build()?,
+            remaining: call.number("limit", 30, 1, 100)?,
+            context: call.number("context", 0, 0, 5)?,
+            only_match: None,
+            output: String::new(),
+        })
+    }
+
+    // Retain at most five preceding lines. Overlapping matches share context.
+    fn scan(&mut self, file: &Path, text: &str) -> bool {
+        fn snippet(line: &str) -> &str {
+            let mut end = line.len().min(240);
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            &line[..end]
         }
-        if output.len() > 16000 {
-            break;
+        let file = file.strip_prefix(".").unwrap_or(file);
+        let mut previous = std::collections::VecDeque::new();
+        let mut after = 0;
+        let mut offset = 0;
+        for (i, raw) in text.split_inclusive('\n').enumerate() {
+            let line = raw.trim_end_matches(['\r', '\n']);
+            let n = i + 1;
+            if let Some(hit) = self.pattern.find(line) {
+                if self.remaining == 0 {
+                    return false;
+                }
+                self.remaining -= 1;
+                for (number, context) in previous.drain(..) {
+                    self.output.push_str(&format!(
+                        "{}-{number}- {}\n",
+                        file.display(),
+                        snippet(context)
+                    ));
+                }
+                after = self.context;
+                // Jump directly to a useful snippet even on minified lines.
+                let mut start = if line.len() > 240 {
+                    hit.start().saturating_sub(80)
+                } else {
+                    0
+                };
+                while !line.is_char_boundary(start) {
+                    start -= 1;
+                }
+                self.only_match =
+                    (self.output.is_empty() && start == 0).then(|| (file.to_owned(), n));
+                let found = snippet(&line[start..]);
+                let suffix = if start + found.len() < line.len() {
+                    "…"
+                } else {
+                    ""
+                };
+                self.output
+                    .push_str(&format!("{}:{n}: {found}{suffix}", file.display()));
+                if start > 0 {
+                    self.output
+                        .push_str(&format!(" [offset={}]", offset + start));
+                }
+                self.output.push('\n');
+            } else if after > 0 {
+                after -= 1;
+                self.output
+                    .push_str(&format!("{}-{n}- {}\n", file.display(), snippet(line)));
+            } else if self.context > 0 {
+                if previous.len() == self.context {
+                    previous.pop_front();
+                }
+                previous.push_back((n, line));
+            }
+            if self.output.len() >= 16000 {
+                return false;
+            }
+            offset += raw.len();
         }
+        true
+    }
+
+    fn finish(mut self, complete: bool) -> Outcome {
+        if !complete {
+            self.output.push_str(SEARCH_TRUNCATED);
+        } else if self.output.is_empty() {
+            self.output
+                .push_str("No matches in the text files searched.");
+        } else if let Some((path, line)) = self.only_match {
+            if self.context == 0 {
+                self.output.push_str(&format!(
+                    "[Match location: path={}, start_line={line}. No surrounding context requested.]",
+                    json!(path.to_string_lossy())
+                ));
+            }
+        }
+        Outcome::text(self.output)
     }
 }
+
+// Source line numbers start at one. Do not invent a line after the final LF.
+fn line_start(text: &str, line: usize) -> Result<usize> {
+    if line == 1 {
+        return Ok(0);
+    }
+    let offset = text.match_indices('\n').nth(line - 2).map(|(i, _)| i + 1);
+    offset.filter(|&n| n < text.len()).with_context(|| {
+        format!(
+            "start_line {line} exceeds the file's {} lines",
+            text.lines().count()
+        )
+    })
+}
+
+fn read_page(text: &str, call: &Call) -> Result<Outcome> {
+    const PAGE: usize = 24000;
+    let limit = call.number("limit", 120, 1, 500)?;
+    let raw = call.args.get("offset").is_some();
+    ensure!(
+        !raw || call.args.get("start_line").is_none(),
+        "Choose start_line or offset, never both"
+    );
+    let line = call.number("start_line", 1, 1, usize::MAX)?;
+    let pos = if raw {
+        call.number("offset", 0, 0, text.len())?
+    } else {
+        line_start(text, line)?
+    };
+    let remaining = text
+        .get(pos..)
+        .context("Invalid UTF-8 boundary. Copy next_offset exactly or use start_line.")?;
+    let mut end = pos;
+    let mut count = 0;
+    for source in remaining.split_inclusive('\n').take(limit) {
+        if end + source.len() > pos + PAGE {
+            // Avoid splitting a source line unless that single line exceeds
+            // the page. In that case a byte cursor can resume within it.
+            if count == 0 {
+                end = pos + PAGE;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                count = 1;
+            }
+            break;
+        }
+        end += source.len();
+        count += 1;
+    }
+    let page = &text[pos..end];
+    let more = end < text.len();
+    let next_offset = (more && (raw || !page.ends_with('\n'))).then_some(end);
+    let next_line = (more && next_offset.is_none()).then_some(line + count);
+    let mut output = String::new();
+    if raw {
+        // Keep the original byte API and raw output for older clients.
+        if pos == 0 && !more {
+            return Ok(Outcome::text(page.to_owned()));
+        }
+        output.push_str(page);
+        output.push_str(&format!("\n[Read bytes {pos}..{end} of {}. ", text.len()));
+    } else {
+        if page.is_empty() {
+            return Ok(Outcome::text("[Empty file]".into()));
+        }
+        for (i, content) in page.split_inclusive('\n').enumerate() {
+            output.push_str(&format!("{}: {content}", line + i));
+        }
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push('[');
+    }
+    if let Some(n) = next_line {
+        output.push_str(&format!(
+            "Lines {line}-{} of {}]",
+            n - 1,
+            text.lines().count()
+        ));
+    } else if let Some(n) = next_offset {
+        output.push_str(&format!("next_offset={n}]"));
+    } else {
+        output.push_str("End of file.]");
+    }
+    Ok(Outcome {
+        output,
+        next_line,
+        next_offset,
+        ..Default::default()
+    })
+}
+
+fn edit(before: &str, call: &Call) -> Result<String> {
+    // A model typically sends LF for a CRLF file. Keep uniform CRLF files
+    // uniform without changing mixed endings or any untouched bytes.
+    let crlf = before.contains("\r\n") && !before.replace("\r\n", "").contains('\n');
+    let source = |s: &str| {
+        if crlf {
+            s.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            s.to_owned()
+        }
+    };
+    let old = source(call.arg("old")?);
+    ensure!(!old.is_empty(), "Expected nonempty old text");
+    let (base, section) = if call.args.get("start_line").is_some() {
+        let line = call.number("start_line", 1, 1, usize::MAX)?;
+        let start = line_start(before, line)?;
+        let first = before[start..].split('\n').next().unwrap_or("");
+        // Only consider matches starting on this line. Include enough
+        // subsequent source for a multi-line exact match.
+        let mut end = (start + first.len() + old.len()).min(before.len());
+        while !before.is_char_boundary(end) {
+            end -= 1;
+        }
+        (start, &before[start..end])
+    } else {
+        (0, before)
+    };
+    let at = section.find(&old).context(
+        "Old text does not match. Read the current lines, preserve indentation and omit line-number prefixes.",
+    )?;
+    ensure!(
+        section.rfind(&old) == Some(at),
+        "Multiple matches. Supply start_line or include unique surrounding source."
+    );
+    let mut after = before.to_owned();
+    after.replace_range(base + at..base + at + old.len(), &source(call.arg("new")?));
+    Ok(after)
+}
+
+// Both recursive tools skip links and generated trees, even in read-only sessions.
+fn walk_files(dir: &Dir, path: &Path, mut visit: impl FnMut(&Path) -> bool) -> Result<bool> {
+    let mut stack = vec![path.to_path_buf()];
+    let mut count = 0;
+    while let Some(p) = stack.pop() {
+        for e in dir.read_dir(&p)? {
+            count += 1;
+            if count > 3000 {
+                return Ok(false);
+            }
+            let e = e?;
+            if matches!(
+                e.file_name().to_str(),
+                Some(".git" | "target" | "node_modules" | ".venv")
+            ) {
+                continue;
+            }
+            let file = p.join(e.file_name());
+            let kind = e.file_type()?;
+            if kind.is_dir() {
+                stack.push(file);
+            } else if kind.is_file() && !visit(&file) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn glob_files(dir: &Dir, path: &Path, call: &Call) -> Result<Outcome> {
+    let limit = call.number("limit", 50, 1, 100)?;
+    let pattern = call.arg("pattern")?;
+    ensure!(
+        !pattern.is_empty() && pattern.len() <= 512,
+        "Use a pattern of 1 to 512 bytes"
+    );
+    relative(pattern)?;
+    // Compile the documented subset to a bounded, non-backtracking matcher.
+    let mut expr = String::from(r"\A");
+    for part in pattern.trim_start_matches("./").split_inclusive('/') {
+        if part == "**/" {
+            expr.push_str("(?:[^/]+/)*");
+        } else if part == "**" {
+            expr.push_str("(?s:.*)");
+        } else {
+            for c in part.chars() {
+                match c {
+                    '*' => expr.push_str("[^/]*"),
+                    '?' => expr.push_str("[^/]"),
+                    _ => expr.push_str(&regex::escape(&c.to_string())),
+                }
+            }
+        }
+    }
+    expr.push_str(r"\z");
+    let matcher = regex::Regex::new(&expr)?;
+    let mut paths = Vec::new();
+    let complete = walk_files(dir, path, |file| {
+        if let Ok(name) = file.strip_prefix(path) {
+            if matcher.is_match(
+                &name
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/"),
+            ) {
+                paths.push(file.strip_prefix(".").unwrap_or(file).display().to_string());
+            }
+        }
+        true
+    })?;
+    paths.sort();
+    let truncated = !complete || paths.len() > limit;
+    paths.truncate(limit);
+    if truncated {
+        paths.push("… [glob truncated, narrow the pattern or path]".into());
+    } else if paths.is_empty() {
+        paths.push("No matching files.".into());
+    }
+    Ok(Outcome::text(clip(paths.join("\n"), 24000)))
+}
+
 fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
     let dir = Dir::open_ambient_dir(cwd, ambient_authority())?;
-    let path = relative(if matches!(call.name.as_str(), "list_files" | "search") {
-        call.arg("path").unwrap_or(".")
-    } else {
-        call.arg("path")?
-    })?;
+    let path = relative(
+        if matches!(call.name.as_str(), "list_files" | "search" | "glob") {
+            call.arg("path").unwrap_or(".")
+        } else {
+            call.arg("path")?
+        },
+    )?;
     checked(&dir, path)?;
     match call.name.as_str() {
         "list_files" => {
@@ -318,81 +702,24 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
             }
             Ok(Outcome::text(clip(lines.join("\n"), 24000)))
         }
+        "glob" => glob_files(&dir, path, call),
         "search" => {
-            let query = call.arg("query")?;
-            ensure!(!query.is_empty(), "Search text is empty");
-            let mut output = String::new();
-            let mut bytes = 0;
-            let mut count = 0;
+            let mut search = Search::new(call)?;
             if dir.symlink_metadata(path)?.is_file() {
-                search_lines(&mut output, path, &read(&dir, path)?, query);
-                return Ok(Outcome::text(output));
+                let complete = search.scan(path, &read(&dir, path)?);
+                return Ok(search.finish(complete));
             }
-            let mut stack = vec![path.to_path_buf()];
-            while let Some(p) = stack.pop() {
-                for e in dir.read_dir(&p)? {
-                    count += 1;
-                    if count > 3000 || bytes > 32 * 1024 * 1024 || output.len() > 16000 {
-                        output.push_str("… [truncated]");
-                        return Ok(Outcome::text(output));
-                    }
-                    let e = e?;
-                    if matches!(
-                        e.file_name().to_str(),
-                        Some(".git" | "target" | "node_modules" | ".venv")
-                    ) {
-                        continue;
-                    }
-                    let file = p.join(e.file_name());
-                    if e.file_type()?.is_dir() {
-                        stack.push(file);
-                        continue;
-                    }
-                    if !e.file_type()?.is_file() {
-                        continue;
-                    }
-                    if let Ok(text) = read(&dir, &file) {
-                        bytes += text.len();
-                        search_lines(&mut output, &file, &text, query);
-                    }
+            let mut bytes = 0;
+            let complete = walk_files(&dir, path, |file| {
+                if let Ok(text) = read(&dir, file) {
+                    bytes += text.len();
+                    return bytes <= 32 * 1024 * 1024 && search.scan(file, &text);
                 }
-            }
-            Ok(Outcome::text(output))
+                true
+            })?;
+            Ok(search.finish(complete))
         }
-        "read_file" => {
-            let text = read(&dir, path)?;
-            let pos = call.arg("offset").unwrap_or("0").parse::<usize>()?;
-            let remaining = text.get(pos..).context("Invalid UTF-8 offset")?;
-            const PAGE: usize = 24000;
-            if pos == 0 && remaining.len() <= PAGE {
-                return Ok(Outcome::text(text));
-            }
-            let mut end = text.len().min(pos + PAGE);
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            // Prefer a whole source line when a newline is near the page boundary.
-            if end < text.len() {
-                if let Some(i) = text[pos..end].rfind('\n').filter(|i| *i >= PAGE - 1024) {
-                    end = pos + i + 1;
-                }
-            }
-            let next_offset = (end < text.len()).then_some(end);
-            let hint = if let Some(next) = next_offset {
-                format!("next_offset={next}. To continue, call read_file with the same path and offset=\"{next}\".")
-            } else {
-                "End of file. Do not request this page again.".into()
-            };
-            Ok(Outcome {
-                output: format!(
-                    "{}\n[Read bytes {pos}..{end} of {}. {hint}]",
-                    &text[pos..end],
-                    text.len()
-                ),
-                next_offset,
-                ..Default::default()
-            })
-        }
+        "read_file" => read_page(&read(&dir, path)?, call),
         "write_file" | "edit_file" => {
             let exists = dir.try_exists(path)?;
             let before = if exists {
@@ -401,12 +728,7 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
                 String::new()
             };
             let after = if call.name == "edit_file" {
-                let old = call.arg("old")?;
-                ensure!(
-                    !old.is_empty() && before.matches(old).count() == 1,
-                    "Expected one exact match. Read the file again."
-                );
-                before.replacen(old, call.arg("new")?, 1)
+                edit(&before, call)?
             } else {
                 call.arg("content")?.to_string()
             };
@@ -430,6 +752,12 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
                 }
                 file.sync_all()?;
                 drop(file);
+                if call.name == "edit_file" {
+                    ensure!(
+                        read(&dir, path)? == before,
+                        "File changed during the edit. Read it again."
+                    );
+                }
                 dir.rename(&tmp, &dir, path)?;
                 Ok(())
             })();
@@ -444,8 +772,13 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
                 .context_radius(3)
                 .header(if exists { "before" } else { "/dev/null" }, "after")
                 .to_string();
+            let mut output = format!("Wrote {} bytes to {}", after.len(), path.display());
+            if call.name == "edit_file" && !diff.is_empty() {
+                output.push('\n');
+                output.push_str(&clip(diff.clone(), 2000));
+            }
             Ok(Outcome {
-                output: format!("Wrote {} bytes to {}", after.len(), path.display()),
+                output,
                 diff: clip(diff, 160000),
                 ..Default::default()
             })

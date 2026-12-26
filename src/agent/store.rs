@@ -17,7 +17,39 @@ pub(super) struct Session {
     pub system: String,
     pub mode: Mode,
     pub thinking: bool,
+    #[serde(default = "default_compact_percent")]
+    pub compact_percent: u8,
+    #[serde(default = "default_max_continuous_tool_calls")]
+    pub max_continuous_tool_calls: NonZeroU32,
+    #[serde(default)]
+    pub web: bool,
     pub updated: i64,
+}
+
+// Older Muse streams stored ATEM calls both as commentary and as structured
+// calls. Clean only the read view, so the UI and model see the same message.
+fn clean_muse_commentary(message: &mut Value) {
+    if message["role"] != "assistant"
+        || !message["tool_calls"]
+            .as_array()
+            .is_some_and(|calls| !calls.is_empty())
+    {
+        return;
+    }
+    let Some(text) = message["content"].as_str() else {
+        return;
+    };
+    // Replayed, escaped markup can also start with a damaged recipient tag.
+    let damaged = "<\u{200c}>\n<atem:parameter name=";
+    let start = text.find(damaged).or_else(|| {
+        let (prefix, xml) = text.split_once("<atem:function_calls>")?;
+        (xml.trim_start().starts_with("<atem:invoke ")
+            && xml.trim_end().ends_with("</atem:function_calls>"))
+        .then_some(prefix.len())
+    });
+    if let Some(i) = start {
+        message["content"] = json!(&text[..i]);
+    }
 }
 
 // Older transcripts may contain many identical truncated pages. Only drop
@@ -26,6 +58,9 @@ fn duplicate_page(history: &[Value], batch: usize, result: &Value) -> bool {
     if batch < 2
         || history.len() != batch + 1
         || result["name"] != "read_file"
+        // Current agents suppress duplicate calls during execution and record
+        // that decision. Identical pages can be legitimate at different offsets.
+        || result.get("skipped").is_some()
         || result["error"] == true
     {
         return false;
@@ -123,9 +158,33 @@ impl Store {
         Ok(())
     }
     fn event_row(row: &rusqlite::Row<'_>) -> Result<Value> {
+        let kind: String = row.get(2)?;
+        let mut data: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
+        if kind == "assistant" {
+            clean_muse_commentary(&mut data);
+        }
+        // Checkpoint messages are for model replay only. The original transcript
+        // is already available to the UI, including all tool results.
+        if kind == "compaction" {
+            if let Some(fields) = data.as_object_mut() {
+                fields.remove("messages");
+            }
+        }
         Ok(json!({"id":row.get::<_,i64>(0)?,"ts":row.get::<_,i64>(1)?,
-            "kind":row.get::<_,String>(2)?,
-            "data":serde_json::from_str::<Value>(&row.get::<_,String>(3)?)?}))
+            "kind":kind, "data":data}))
+    }
+
+    // Seed the session meter once when opening a paged transcript. The UI
+    // adds the initial page and live events, never the older pages again.
+    pub fn prompt_usage_before(&self, id: &str, before: i64) -> Result<Value> {
+        let (input, cached): (u64, u64) = self.0.lock().query_row(
+            "SELECT COALESCE(SUM(json_extract(data, '$.usage.prompt_tokens')), 0),
+                    COALESCE(SUM(json_extract(data, '$.usage.prompt_tokens_details.cached_tokens')), 0)
+             FROM events WHERE session=? AND kind='context' AND id<?",
+            params![id, before],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(json!({"input":input,"cached":cached}))
     }
 
     // Forward cursor used by live polling and existing API clients.
@@ -194,23 +253,28 @@ impl Store {
     // Only complete model turns are replayed. Interrupted tool calls are never re-executed.
     pub fn history(&self, id: &str) -> Result<Vec<Value>> {
         let db = self.0.lock();
-        let mut stmt=db.prepare("SELECT kind,data FROM events WHERE session=? AND kind IN ('user','assistant','tool','error','stopped') ORDER BY id DESC LIMIT 192")?;
+        let mut stmt=db.prepare("SELECT kind,data FROM events WHERE session=? AND kind IN ('user','assistant','tool','error','stopped','compaction') ORDER BY id DESC")?;
         let mut rows = stmt.query([id])?;
         // Reconstruct complete exchanges in chronological order. Keep valid earlier
         // turns after an interruption, and discard a dangling assistant tool batch
         // (e.g. the server restarted during an approval). Never retry side effects.
+        let mut history = vec![];
         let mut tail = vec![];
         let mut size = 0;
         while let Some(row) = rows.next()? {
             let kind: String = row.get(0)?;
             let raw: String = row.get(1)?;
+            if kind == "compaction" {
+                let mut checkpoint: Value = serde_json::from_str(&raw)?;
+                history = serde_json::from_value(checkpoint["messages"].take())?;
+                break;
+            }
             size += raw.len();
             if size > 1024 * 1024 && !tail.is_empty() {
                 break;
             }
             tail.push((kind, serde_json::from_str::<Value>(&raw)?));
         }
-        let mut history = vec![];
         let mut pending = vec![];
         let mut batch = 0;
         for (kind, data) in tail.into_iter().rev() {
@@ -248,6 +312,9 @@ impl Store {
         }
         if !pending.is_empty() {
             history.truncate(batch);
+        }
+        for message in &mut history {
+            clean_muse_commentary(message);
         }
         Ok(history)
     }

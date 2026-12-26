@@ -1,5 +1,5 @@
 // src/core/block_manager.rs
-use super::prefix_cache::{PrefixCache, PrefixCacheConfig, PrefixCacheUpdate};
+use super::prefix_cache::{PrefixCache, PrefixCacheConfig, PrefixCacheUpdate, PrefixMatch};
 use super::runner::RunnerType;
 use super::sequence::{Sequence, SequenceStatus};
 use crate::def_broadcast_message_to_runners;
@@ -197,47 +197,35 @@ impl BlockManager {
         (Some(seed), Some(first_pos / block_size))
     }
 
-    pub fn required_blocks(&mut self, seq: &Sequence) -> usize {
-        if self.prefix_cache.is_some() {
-            let mut prefix_cache = self.prefix_cache.take().unwrap();
-            let (seed, seed_block) = seq
-                .images
-                .as_ref()
-                .map(|img| Self::image_seed_and_block(img, &seq.token_ids, self.block_size))
-                .unwrap_or((None, None));
-            let prefix_match =
-                prefix_cache.match_prefix_with_seed(&seq.token_ids, seed, seed_block);
-            let matched_blocks = self.resolve_mamba_matched_blocks(
-                &prefix_cache,
-                seq.id,
-                self.adjusted_matched_blocks(seq.token_ids.len(), prefix_match.matched_blocks),
-                prefix_match.last_hash,
-            );
-            self.prefix_cache = Some(prefix_cache);
-            seq.num_blocks().saturating_sub(matched_blocks)
-        } else {
-            seq.num_blocks()
-        }
+    fn reusable_prefix(&mut self, seq: &Sequence) -> PrefixMatch {
+        let Some(mut cache) = self.prefix_cache.take() else {
+            return PrefixMatch {
+                matched_blocks: 0,
+                last_hash: None,
+            };
+        };
+        let (_, matched) = self.match_for_sequence(&mut cache, seq);
+        self.prefix_cache = Some(cache);
+        matched
     }
 
-    /// Return the remaining prompt cost and number of evictions for admission.
+    pub fn required_blocks(&mut self, seq: &Sequence) -> usize {
+        seq.num_blocks()
+            .saturating_sub(self.reusable_prefix(seq).matched_blocks)
+    }
+
+    /// Evicting a reusable block costs at least as much prompt space as it
+    /// frees, and losing a hybrid snapshot can invalidate many more blocks.
     pub(crate) fn make_room_for_prompt(
         &mut self,
         seq: &Sequence,
         decode_blocks: usize,
     ) -> (usize, usize) {
-        let mut evicted = 0;
-        loop {
-            // Evicting a matched leaf can increase this request's cost. Each
-            // retry removes at least one cache entry, even for an oversized prompt.
-            let prompt_blocks = self.required_blocks(seq);
-            let target = prompt_blocks.saturating_add(decode_blocks);
-            let removed = self.evict_prefix_cache_until_free(target);
-            if removed == 0 {
-                return (prompt_blocks, evicted);
-            }
-            evicted += removed;
-        }
+        let matched = self.reusable_prefix(seq);
+        let prompt = seq.num_blocks().saturating_sub(matched.matched_blocks);
+        let evicted =
+            self.evict_until_free(prompt.saturating_add(decode_blocks), matched.last_hash);
+        (prompt, evicted)
     }
 
     pub fn can_allocate(&mut self, seq: &Sequence) -> bool {
@@ -365,49 +353,50 @@ impl BlockManager {
         }
     }
 
-    fn resolve_mamba_matched_blocks(
+    // Admission and allocation must agree on the exact reusable boundary.
+    // Hybrid models need a recurrent snapshot at the end of the matched KV.
+    fn match_for_sequence(
         &mut self,
-        prefix_cache: &PrefixCache,
-        seq_id: usize,
-        mut matched_blocks: usize,
-        last_hash: Option<u64>,
-    ) -> usize {
-        if !self.mamba_prefix_enabled {
-            return matched_blocks;
-        }
-        if matched_blocks == 0 {
-            return 0;
-        }
-        let Some(hash) = last_hash else {
-            return 0;
-        };
-        let hashes = prefix_cache.hashes_for_match(hash);
-        if hashes.len() < matched_blocks {
-            return 0;
-        }
-        while matched_blocks > 0 {
-            let candidate_hash = hashes[matched_blocks - 1];
-            if !self.valid_mamba_prefix_hashes.contains(&candidate_hash) {
-                matched_blocks -= 1;
-                continue;
-            }
-            match self.try_has_mamba_prefix_state(candidate_hash) {
-                Ok(true) => break,
-                Ok(false) => {
-                    self.invalidate_mamba_prefix_hash(candidate_hash);
-                    matched_blocks -= 1;
+        cache: &mut PrefixCache,
+        seq: &Sequence,
+    ) -> (usize, PrefixMatch) {
+        let (seed, seed_block) = seq
+            .images
+            .as_ref()
+            .map(|img| Self::image_seed_and_block(img, &seq.token_ids, self.block_size))
+            .unwrap_or((None, None));
+        let mut hit = cache.match_prefix_with_seed(&seq.token_ids, seed, seed_block);
+        let raw = self.adjusted_matched_blocks(seq.len(), hit.matched_blocks);
+        while let Some(hash) = hit.last_hash {
+            if hit.matched_blocks <= raw {
+                if !self.mamba_prefix_enabled {
+                    break;
                 }
-                Err(e) => {
-                    crate::log_warn!(
-                        "Failed to query mamba prefix state for seq {}: {}",
-                        seq_id,
-                        e
-                    );
-                    return 0;
+                if self.valid_mamba_prefix_hashes.contains(&hash) {
+                    match self.try_has_mamba_prefix_state(hash) {
+                        Ok(true) => break,
+                        Ok(false) => self.invalidate_mamba_prefix_hash(hash),
+                        Err(e) => {
+                            crate::log_warn!(
+                                "Failed to query mamba prefix state for seq {}: {}",
+                                seq.id,
+                                e
+                            );
+                            return (
+                                raw,
+                                PrefixMatch {
+                                    matched_blocks: 0,
+                                    last_hash: None,
+                                },
+                            );
+                        }
+                    }
                 }
             }
+            hit.last_hash = cache.parent_hash(hash);
+            hit.matched_blocks -= 1;
         }
-        matched_blocks
+        (raw, hit)
     }
 
     fn allocate_with_prefix(
@@ -416,29 +405,16 @@ impl BlockManager {
         prefix_cache: &mut PrefixCache,
     ) -> Result<()> {
         let tokens = &seq.token_ids;
-        let mut matched_blocks = 0usize;
-        let mut raw_matched_blocks = 0usize;
-        let mut last_hash = None;
-
-        if prefix_cache.enabled() {
-            let (seed, seed_block) = seq
-                .images
-                .as_ref()
-                .map(|img| Self::image_seed_and_block(img, tokens, self.block_size))
-                .unwrap_or((None, None));
-            let prefix_match = prefix_cache.match_prefix_with_seed(tokens, seed, seed_block);
-            last_hash = prefix_match.last_hash;
-            raw_matched_blocks =
-                self.adjusted_matched_blocks(tokens.len(), prefix_match.matched_blocks);
-            matched_blocks = self.resolve_mamba_matched_blocks(
-                prefix_cache,
-                seq.id,
-                raw_matched_blocks,
-                last_hash,
-            );
-        }
-
-        seq.mamba_prefix_hash = None;
+        let (raw_matched_blocks, hit) = self.match_for_sequence(prefix_cache, seq);
+        let PrefixMatch {
+            matched_blocks,
+            last_hash,
+        } = hit;
+        seq.mamba_prefix_hash = if self.mamba_prefix_enabled {
+            last_hash
+        } else {
+            None
+        };
         if self.mamba_prefix_enabled {
             if raw_matched_blocks > 0 && matched_blocks == 0 {
                 crate::log_info!(
@@ -453,20 +429,6 @@ impl BlockManager {
                     raw_matched_blocks,
                     matched_blocks
                 );
-            }
-            if matched_blocks > 0 {
-                let mut matched_hash = None;
-                if let Some(hash) = last_hash {
-                    let hashes = prefix_cache.hashes_for_match(hash);
-                    if hashes.len() >= matched_blocks {
-                        matched_hash = Some(hashes[matched_blocks - 1]);
-                    } else {
-                        matched_blocks = 0;
-                    }
-                } else {
-                    matched_blocks = 0;
-                }
-                seq.mamba_prefix_hash = matched_hash;
             }
         }
 
@@ -488,6 +450,18 @@ impl BlockManager {
                 );
             }
         }
+        // An unaligned first tool prompt shorter than a prefill chunk
+        // otherwise creates no snapshot for the first tool result. Use the
+        // existing warmup split to capture the last complete KV page.
+        if self.mamba_prefix_enabled
+            && raw_matched_blocks == 0
+            && seq.sampling_params.mcp_mode == Some(true)
+            && seq.images.is_none()
+            && tokens.len() > self.block_size
+            && tokens.len() % self.block_size != 0
+        {
+            seq.mamba_prefix_warmup_tokens = Some(tokens.len() / self.block_size * self.block_size);
+        }
         if matched_blocks > 0 {
             let cached_percent = cached_tokens as f64 * 100.0 / tokens.len().max(1) as f64;
             crate::log_info!(
@@ -505,9 +479,7 @@ impl BlockManager {
                 matched_blocks,
             );
             if let Some(hash) = last_hash {
-                let mut cached_blocks = prefix_cache.blocks_for_match(hash);
-                cached_blocks.truncate(matched_blocks);
-                for block_id in cached_blocks {
+                for block_id in prefix_cache.blocks_for_match(hash) {
                     self.increment_block_ref(block_id);
                     seq.block_table.push(block_id as u32);
                 }
@@ -763,28 +735,7 @@ impl BlockManager {
     /// Returns how many tokens of `seq` are already cached in the prefix cache.
     /// Used to decide whether to do local prefill vs transfer to PD server.
     pub fn get_prefix_cache_match_tokens(&mut self, seq: &Sequence) -> usize {
-        if self.prefix_cache.is_none() {
-            return 0;
-        }
-        let mut prefix_cache = self.prefix_cache.take().unwrap();
-        if !prefix_cache.enabled() {
-            self.prefix_cache = Some(prefix_cache);
-            return 0;
-        }
-        let (seed, seed_block) = seq
-            .images
-            .as_ref()
-            .map(|img| Self::image_seed_and_block(img, &seq.token_ids, self.block_size))
-            .unwrap_or((None, None));
-        let prefix_match = prefix_cache.match_prefix_with_seed(&seq.token_ids, seed, seed_block);
-        let matched_blocks = self.resolve_mamba_matched_blocks(
-            &prefix_cache,
-            seq.id,
-            self.adjusted_matched_blocks(seq.token_ids.len(), prefix_match.matched_blocks),
-            prefix_match.last_hash,
-        );
-        self.prefix_cache = Some(prefix_cache);
-        matched_blocks * self.block_size
+        self.reusable_prefix(seq).matched_blocks * self.block_size
     }
 
     pub fn clear_prefix_cache(&mut self) {
@@ -817,6 +768,10 @@ impl BlockManager {
     }
 
     pub fn evict_prefix_cache_until_free(&mut self, min_free_blocks: usize) -> usize {
+        self.evict_until_free(min_free_blocks, None)
+    }
+
+    fn evict_until_free(&mut self, min_free_blocks: usize, keep: Option<u64>) -> usize {
         let mut total_evicted = 0;
         loop {
             if self.free_block_ids.len() >= min_free_blocks {
@@ -826,7 +781,7 @@ impl BlockManager {
                 let Some(prefix_cache) = self.prefix_cache.as_mut() else {
                     break;
                 };
-                prefix_cache.evict_blocks(1)
+                prefix_cache.evict_blocks_except(min_free_blocks - self.free_block_ids.len(), keep)
             };
             if evicted.is_empty() {
                 break;
@@ -1400,7 +1355,7 @@ mod tests {
     }
 
     #[test]
-    fn admission_retries_after_evicting_a_matched_leaf() -> Result<()> {
+    fn admission_protects_reusable_prefix_even_under_decode_pressure() -> Result<()> {
         let mut pool = pool(4);
         for token in [1, 2] {
             let mut seq = Sequence::new(vec![token; 8], 4, Default::default(), &None, -1);
@@ -1413,13 +1368,47 @@ mod tests {
         prompt.push(3);
         let mut seq = Sequence::new(prompt, 4, Default::default(), &None, -1);
         assert_eq!(pool.required_blocks(&seq), 1);
-        // Two free blocks initially suffice for the suffix and one decode
-        // page, but the second eviction also shortens our matching prefix.
-        assert_eq!(pool.make_room_for_prompt(&seq, 1), (2, 3));
+        // Evict both unrelated blocks, even when the matched leaf comes
+        // before the unrelated parent in the LRU queue.
+        assert_eq!(pool.make_room_for_prompt(&seq, 1), (1, 2));
+        assert_eq!(pool.make_room_for_prompt(&seq, 5), (1, 0));
         pool.allocate(&mut seq)?;
+        assert_eq!(seq.prefix_hit_tokens, 8);
         assert_eq!(pool.get_num_free_blocks(), 1);
-        assert_eq!(pool.make_room_for_prompt(&seq, 5), (3, 1));
-        assert_eq!(pool.get_num_free_blocks(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn matching_kv_without_recurrent_state_is_not_a_hybrid_hit() -> Result<()> {
+        let mut pool = pool(6);
+        let mut seq = Sequence::new(vec![1; 9], 4, Default::default(), &None, -1);
+        pool.allocate(&mut seq)?;
+        pool.cache_computed_prefix(&seq, 8);
+        pool.deallocate(&seq);
+        let mut changed = Sequence::new(vec![1; 9], 4, Default::default(), &None, -1);
+        changed.token_ids[5] = 2;
+        assert_eq!(pool.get_prefix_cache_match_tokens(&changed), 4);
+        pool.mamba_prefix_enabled = true;
+        assert_eq!(pool.get_prefix_cache_match_tokens(&changed), 0);
+        assert_eq!(pool.make_room_for_prompt(&changed, 0).0, 3);
+        pool.allocate(&mut changed)?;
+        assert_eq!(changed.prefix_hit_tokens, 0);
+        assert_eq!(changed.mamba_prefix_hash, None);
+        assert_eq!(changed.mamba_prefix_warmup_tokens, Some(4));
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_tool_prompt_captures_a_complete_page_before_the_tail() -> Result<()> {
+        let mut pool = pool(6);
+        pool.mamba_prefix_enabled = true;
+        let mut seq = Sequence::new(vec![1; 13], 4, Default::default(), &None, -1);
+        seq.sampling_params.mcp_mode = Some(true);
+        pool.allocate(&mut seq)?;
+        assert_eq!(seq.prefill_chunk_tokens(4096), 12);
+        assert_eq!(seq.prefix_hit_tokens, 0);
+        seq.num_cached_tokens = 12;
+        assert_eq!(seq.prefill_chunk_tokens(4096), 1);
         Ok(())
     }
 

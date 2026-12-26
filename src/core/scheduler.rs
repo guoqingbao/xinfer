@@ -55,7 +55,7 @@ pub const PD_PREFILL_STATUS_CHECK_COOLING_PERIOD: usize = 50; // check prefill s
 pub const PD_PREFILL_TRANSFER_NUM_TOKEN_THRESHOLD: usize = 128; // do not transfer prefill length < 128
 /// When prefix cache hit is high, prefer local prefill if new tokens < this threshold
 pub const PD_LOCAL_PREFILL_NEW_TOKEN_THRESHOLD: usize = 1024;
-const PREFIX_CACHE_RATIO_NORMAL: f32 = 0.65;
+const PREFIX_CACHE_RATIO_NORMAL: f32 = 0.75;
 const PREFIX_CACHE_RATIO_PD_SERVER: f32 = 0.8;
 const PREFIX_CACHE_RATIO_PD_CLIENT: f32 = 0.5;
 const PREFIX_CACHE_PRESSURE_EVICT_PERCENT: f32 = 0.1; // evict 10% of prefix cache when under pressure
@@ -313,20 +313,11 @@ impl Scheduler {
             }
 
             if seq.block_table.is_empty() {
-                let mut required_blocks = self.block_manager.required_blocks(&seq);
-                if skip_kv_blocked_prefills
-                    && self.running.is_empty()
-                    && self.block_manager.get_num_free_blocks() < required_blocks
-                {
-                    while self
-                        .block_manager
-                        .evict_prefix_cache_until_free(required_blocks)
-                        > 0
-                    {
-                        // Eviction can remove a prefix this row was using.
-                        required_blocks = self.block_manager.required_blocks(&seq);
-                    }
-                }
+                let required_blocks = if skip_kv_blocked_prefills && self.running.is_empty() {
+                    self.block_manager.make_room_for_prompt(&seq, 0).0
+                } else {
+                    self.block_manager.required_blocks(&seq)
+                };
                 let free_blocks = self.block_manager.get_num_free_blocks();
                 if free_blocks < required_blocks {
                     blocked_prefill_reason.get_or_insert("insufficient GPU KV blocks");

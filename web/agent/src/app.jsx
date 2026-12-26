@@ -67,12 +67,13 @@ import {
   timestamp,
   usePoll,
   base,
+  num,
   short,
 } from './lib'
 import { Inspector, Review, KV } from './inspector'
 import { Logs } from './activity'
 import { Settings as Preferences, Stats } from './pages'
-import { timeline } from './timeline.mjs'
+import { addPromptUsage, timeline } from './timeline.mjs'
 import './app.css'
 
 function preference(key, initial) {
@@ -437,7 +438,7 @@ function DecodeSpeed({ job, last }) {
 
 function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete, notify }) {
   const t = useT(),
-    [show, setShow] = useState(false),
+    [directoryExecutor, setDirectoryExecutor] = useState(null),
     [settings, configure] = useState(false),
     [revision, review] = useState(null)
   const [side, panel] = useState(window.innerWidth > 1080),
@@ -452,13 +453,19 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
       cwd: '.',
       mode: 'smart',
       thinking: false,
+      web: false,
+      compact_percent: 80,
+      max_continuous_tool_calls: 100,
       system: db.presets.Engineer,
     },
   )
   const id = s?.id,
     opts = s || prefs
+  const compactPercent = opts.compact_percent ?? 80
   const remote = db.executors.find((e) => e.id === opts.executor)
   const [edit, setEdit] = useState(opts)
+  const callLimit = Number(edit.max_continuous_tool_calls ?? 100)
+  const validCallLimit = Number.isInteger(callLimit) && callLimit >= 1 && callLimit <= 4294967295
   const last = useRef(null),
     box = useRef(),
     area = useRef(),
@@ -466,8 +473,14 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
     near = useRef(true)
   const [savedThrough, setSavedThrough] = useState(null)
   const [older, setOlder] = useState(false)
-  const [loadingOlder, setLoadingOlder] = useState(false)
-  const [ctx, setContext] = useState(null)
+  const [historyFailed, setHistoryFailed] = useState(false)
+  const [promptUsage, setPromptUsage] = useState(null)
+  const [lastContext, setContext] = useState(null)
+  const ctx = job.compacting_tokens
+    ? { usage: { total_tokens: job.compacting_tokens } }
+    : lastContext
+  const usage = (100 * (ctx?.usage?.total_tokens || 0)) / db.limit
+  const compactHint = t(`Auto-compact at ${compactPercent}%`, `达到 ${compactPercent}% 时自动压缩`)
   const ready = !id || savedThrough !== null
   const rows = React.useMemo(() => timeline(events, older), [events, older])
   const busy = !!job.status || waiting || !ready
@@ -490,27 +503,42 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
       setOlder(!!data.older)
     }
     if (batch.length) append((list) => [...list, ...batch])
-    const context = batch.findLast((e) => e.kind === 'context')?.data ?? data.context
-    if (context) setContext(context)
+    // Older pages are already included in the initial usage snapshot.
+    if (initial || batch.length) {
+      setPromptUsage((previous) => addPromptUsage(initial ? data.earlier_usage : previous, batch))
+    }
+    const latest = batch.findLast((e) => ['context', 'compaction'].includes(e.kind))
+    if (latest?.kind === 'compaction') {
+      setContext({ compacted: true, usage: { total_tokens: latest.data.after } })
+    } else if (latest || data.context) setContext(latest?.data ?? data.context)
     setJob({ ...data, events: batch })
   }
   usePoll(poll, id ? (job.status || waiting ? 320 : 1300) : 0, [id])
-  async function loadOlder() {
-    if (loadingOlder || !events.length) return
-    setLoadingOlder(true)
-    try {
-      const page = await call('?before=' + events[0].id)
-      const el = box.current
-      if (!el) return
-      anchor.current = el.scrollHeight - el.scrollTop
-      append((list) => [...page.events, ...list])
-      setOlder(!!page.older)
-    } catch (e) {
-      if (box.current) notify(e.message)
-    } finally {
-      setLoadingOlder(false)
+  // Show the newest page immediately, then fill in earlier messages while
+  // live polling continues independently from the newest event ID.
+  const firstId = events[0]?.id
+  useEffect(() => {
+    if (!id || !older || !firstId || historyFailed) return
+    let cancelled = false
+    async function loadEarlier() {
+      try {
+        const page = await call('?before=' + firstId)
+        const el = box.current
+        if (cancelled || !el) return
+        if (!near.current) anchor.current = el.scrollHeight - el.scrollTop
+        append((list) => [...page.events, ...list])
+        setOlder(!!page.older && page.events.length > 0)
+      } catch (e) {
+        if (cancelled) return
+        setHistoryFailed(true)
+        notify(e.message)
+      }
     }
-  }
+    loadEarlier()
+    return () => {
+      cancelled = true
+    }
+  }, [id, firstId, older, historyFailed])
   useLayoutEffect(() => {
     const el = box.current
     if (!el) return
@@ -664,6 +692,17 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
             <Brain />
             {t('Thinking', '思考')}
           </button>
+          <button
+            disabled={busy}
+            className={'chip webToggle' + (opts.web ? ' active' : '')}
+            aria-label={t('Web search', '联网搜索')}
+            aria-pressed={!!opts.web}
+            title={opts.web ? t('Disable web search', '关闭联网搜索') : t('Enable web search via Exa', '通过 Exa 启用联网搜索')}
+            onClick={() => change({ web: !opts.web })}
+          >
+            <Globe />
+            <span>{t('Web', '联网')}</span>
+          </button>
           {settingsButton}
           <div className="spacer" />
           {job.status && (
@@ -694,15 +733,15 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
       </div>
       <div className="row beneath">
         <div className="inline">
-          <button onClick={() => setShow(true)}>
+          <button onClick={() => setDirectoryExecutor(opts.executor)}>
             <Monitor />
             {executorName}
             <ChevronDown />
           </button>
           <button
             className="cwd"
-            onClick={() => setShow(true)}
-            title={opts.cwd === '.' ? workspace : opts.cwd}
+            onClick={() => setDirectoryExecutor(opts.executor)}
+            title={opts.cwd === '.' && opts.executor === 'local' ? workspace : opts.cwd}
           >
             <FolderOpen />
             {opts.cwd === '.' ? (opts.executor === 'local' ? base(workspace) : '.') : base(opts.cwd)}
@@ -711,8 +750,15 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
         <div className="sessionMetrics">
           {id && <DecodeSpeed job={job} last={ctx?.decode_tps} />}
           {ctx ? (
-            <button onClick={() => panel(true)}>
+            <button onClick={() => panel(true)} title={compactHint}>
               {short(ctx.usage?.total_tokens)} / {short(db.limit)} {t('context', '上下文')}
+              {usage >= compactPercent - 5 && job.status !== 'compacting' && (
+                <span className="compactHint">
+                  {usage >= compactPercent
+                    ? t('Compaction threshold reached', '已达到压缩阈值')
+                    : compactHint}
+                </span>
+              )}
             </button>
           ) : (
             <span className="hint">Shift + Enter {t('for newline', '换行')}</span>
@@ -746,7 +792,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
         ) : (
           <>
             <div className="row sessionhead">
-              <button onClick={() => setShow(true)}>
+              <button onClick={() => setDirectoryExecutor(opts.executor)}>
                 <FolderOpen />
                 {base(s.cwd)}
                 <ChevronDown />
@@ -774,12 +820,18 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
                     {t('Loading session…', '正在加载会话…')}
                   </div>
                 )}
-                {older && (
-                  <button className="loadHistory" onClick={loadOlder} disabled={loadingOlder}>
-                    {loadingOlder ? <LoaderCircle className="spin" /> : <History />}
-                    {t('Load earlier messages', '加载更早的消息')}
-                  </button>
-                )}
+                {older &&
+                  (historyFailed ? (
+                    <button className="loadHistory" onClick={() => setHistoryFailed(false)}>
+                      <History />
+                      {t('Retry loading earlier messages', '重新加载更早的消息')}
+                    </button>
+                  ) : (
+                    <div className="historyLoading">
+                      <LoaderCircle className="spin" />
+                      {t('Loading earlier messages…', '正在加载更早的消息…')}
+                    </div>
+                  ))}
                 {rows.map((e, i) => {
                   const { data: d, activity } = e
                   const saved = e.id <= savedThrough
@@ -806,7 +858,8 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
                       <div className="answer" data-saved={saved} key={e.id}>
                         <div className="inline byline">
                           <Logo />
-                          xInfer <time>{timestamp(e.ts)}</time>
+                          xInfer {d.phase === 'commentary' && t('· Progress', '· 进展')}
+                          <time>{timestamp(e.ts)}</time>
                           <CopyButton text={d.content} />
                         </div>
                         <Markdown text={d.content} />
@@ -826,6 +879,14 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
                         )}
                       </div>
                     )
+                  if (e.kind === 'compaction')
+                    return (
+                      <p className="event compactHint" key={e.id} role="status">
+                        {t('Context compacted', '上下文已压缩')} · {num(d.before)} → {num(d.after)}{' '}
+                        {t('tokens', '词元')}
+                        {d.fallback && t(' · Used excerpts', ' · 已使用原文摘录')}
+                      </p>
+                    )
                   if (['error', 'stopped', 'git'].includes(e.kind))
                     return (
                       <p className={'event ' + e.kind} key={e.id}>
@@ -842,13 +903,15 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
                 {job.status && (
                   <div className="status">
                     <Logo />
-                    {job.status === 'approval'
-                      ? t('Waiting for your approval', '等待您的批准')
-                      : job.status === 'working'
-                        ? t('Running tool', '正在运行工具')
-                        : job.partial
-                          ? t('Writing', '生成中')
-                          : t('Thinking', '思考中')}
+                    {job.status === 'compacting'
+                      ? t('Compacting context', '正在压缩上下文')
+                      : job.status === 'approval'
+                        ? t('Waiting for your approval', '等待您的批准')
+                        : job.status === 'working'
+                          ? t('Running tool', '正在运行工具')
+                          : job.partial
+                            ? t('Writing', '生成中')
+                            : t('Thinking', '思考中')}
                     <i />
                     <i />
                     <i />
@@ -868,6 +931,8 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
             refresh,
             stats,
             context: ctx,
+            promptUsage,
+            compacting: job.status === 'compacting',
             ready,
             tick: events.findLast((e) => e.id > savedThrough && (e.kind === 'tool' || e.kind === 'git'))
               ?.id,
@@ -879,8 +944,8 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
         />
       )}
       {revision && <Review revision={revision} close={() => review(null)} />}
-      {show && (
-        <Modal title={t('Working directory', '工作目录')} close={() => setShow(false)}>
+      {directoryExecutor && (
+        <Modal title={t('Working directory', '工作目录')} close={() => setDirectoryExecutor(null)}>
           <form
             onSubmit={(e) => {
               e.preventDefault()
@@ -888,12 +953,17 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
               const remote = db.executors.find((x) => x.id === data.executor)
               if (!s)
                 setPrefs({ ...prefs, ...data, mode: remote && !remote.write ? 'read' : prefs.mode })
-              setShow(false)
+              setDirectoryExecutor(null)
             }}
           >
             <label>
               {t('Executor', '执行器')}
-              <select name="executor" disabled={!!s} defaultValue={opts.executor}>
+              <select
+                name="executor"
+                disabled={!!s}
+                value={directoryExecutor}
+                onChange={(e) => setDirectoryExecutor(e.target.value)}
+              >
                 <option value="local">{t('Local', '本地')}</option>
                 {db.executors.map((e) => (
                   <option key={e.id} value={e.id}>
@@ -903,24 +973,37 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
               </select>
             </label>
             <label>
-              {t('Project path', '项目路径')}
-              <input required name="cwd" readOnly={!!s} defaultValue={opts.cwd} />
+              {t('Directory within the workspace', '工作区内的目录')}
+              <input required name="cwd" readOnly={!!s} defaultValue={opts.cwd} aria-describedby="cwd-help" />
             </label>
-            <div className="note">
-              {s
-                ? t(
-                    'The executor and directory are fixed for this session. Start a new one to switch.',
-                    '此会话的执行器和目录已固定。请新建会话以切换。',
-                  )
-                : t(
-                    'Enter a directory under the selected executor root. Add remote executors in Settings.',
-                    '输入所选执行器根目录下的路径。可在设置中添加远程执行器。',
-                  )}
-              <br />
-              {t('Local root', '本地根目录')} · {workspace}
+            <div className="note" id="cwd-help">
+              {directoryExecutor === 'local' ? (
+                <>
+                  <div>{t('Workspace root', '工作区根目录')} · <code>{workspace}</code></div>
+                  {s
+                    ? t(
+                        'This session’s directory is fixed. To switch projects, start a new session in the other workspace.',
+                        '此会话的工作目录已固定。要切换项目，请在其他工作区新建会话。',
+                      )
+                    : t(
+                        'Keep “.” to use this folder, or enter a subfolder such as “src”. To use a folder outside this workspace, choose “Add workspace” in the sidebar.',
+                        '保留“.”即可使用上面的根目录，也可以输入“src”等子目录。要使用此工作区以外的目录，请在侧栏选择“添加工作区”。',
+                      )}
+                </>
+              ) : s ? (
+                t(
+                  'This session’s remote executor and directory are fixed. Start a new session to change them.',
+                  '此会话的远程执行器和工作目录已固定。要更改它们，请新建会话。',
+                )
+              ) : (
+                t(
+                  'Keep “.” to use the remote executor’s root folder, or enter a subfolder on that machine.',
+                  '保留“.”即可使用远程执行器的根目录，也可以输入该机器上根目录内的子目录。',
+                )
+              )}
             </div>
             <button className="primary full">
-              {s ? t('Done', '完成') : t('Use workspace', '使用工作区')}
+              {s ? t('Done', '完成') : t('Use directory', '使用此目录')}
             </button>
           </form>
         </Modal>
@@ -958,6 +1041,57 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
             value={edit.system}
             onChange={(e) => setEdit({ ...edit, system: e.target.value })}
           />
+          <label className="compactSetting">
+            <span className="row">
+              {t('Auto-compact context at', '自动压缩上下文阈值')}
+              <strong>{edit.compact_percent ?? 80}%</strong>
+            </span>
+            <input
+              type="range"
+              min="50"
+              max="95"
+              step="1"
+              disabled={busy}
+              value={edit.compact_percent ?? 80}
+              onChange={(e) => setEdit({ ...edit, compact_percent: e.target.valueAsNumber })}
+            />
+            <span className="row tiny muted">
+              <span>50%</span>
+              <span>
+                {num(Math.ceil((db.limit * (edit.compact_percent ?? 80)) / 100))} / {num(db.limit)}{' '}
+                {t('tokens', '词元')}
+              </span>
+              <span>95%</span>
+            </span>
+          </label>
+          <p className="small muted">
+            {t(
+              'Before the next model call, summarize earlier messages and tool results. The full transcript stays here.',
+              '达到阈值后，下次调用模型前会自动总结早期消息和工具结果。完整记录仍可查看。',
+            )}
+          </p>
+          <label>
+            {t('Maximum consecutive tool calls before review', '检查进度前的最大连续工具调用次数')}
+            <input
+              type="number"
+              min="1"
+              max="4294967295"
+              step="1"
+              required
+              disabled={busy}
+              value={edit.max_continuous_tool_calls ?? 100}
+              aria-invalid={!validCallLimit}
+              onChange={(e) => setEdit({ ...edit, max_continuous_tool_calls: e.target.value })}
+            />
+          </label>
+          <p className="small muted">
+            {validCallLimit
+              ? t(
+                  'After this many calls, the agent finishes the batch and checks whether it can answer. Tools stay available and the count resets.',
+                  '达到此次数后，智能体会完成当前批次并检查现有证据是否足以回答。工具仍可使用，计数从零开始。',
+                )
+              : t('Enter a whole number from 1 to 4,294,967,295.', '请输入 1 到 4,294,967,295 之间的整数。')}
+          </p>
           <ModeInfo mode={opts.mode} />
           <div className="row">
             {s && (
@@ -968,9 +1102,14 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
             )}
             <button
               className="primary"
-              disabled={busy}
+              disabled={busy || !validCallLimit}
               onClick={async () => {
-                await change({ title: edit.title, system: edit.system })
+                await change({
+                  title: edit.title,
+                  max_continuous_tool_calls: callLimit,
+                  system: edit.system,
+                  compact_percent: edit.compact_percent ?? 80,
+                })
                 configure(false)
               }}
             >
@@ -1005,7 +1144,7 @@ function ToolGroup({ items, saved, active, approval, decision, review }) {
   const skipped = items.filter((x) => x.result?.skipped).length
   const incomplete = !active && !last.result
   const { name, args } = last.d.call
-  const detail = args.command || args.path || args.query || args.action
+  const detail = args.command || args.url || args.pattern || args.path || args.query || args.action
   const label = waiting
     ? t('Awaiting approval', '等待批准')
     : active
@@ -1160,7 +1299,25 @@ function ToolOutput({ name, args, result }) {
         <strong>{t('Result', '返回结果')}</strong>
         <CopyButton text={text} />
       </div>
-      {name === 'read_file' && args.path?.endsWith('.md') && !result.error ? (
+      {['web_search', 'web_fetch'].includes(name) && !!result.sources?.length && (
+        <nav className="webSources" aria-label={t('Sources', '来源')}>
+          {result.sources.map(({ title, url }) => {
+            let source
+            try {
+              source = new URL(url)
+            } catch {
+              return null
+            }
+            if (!['http:', 'https:'].includes(source.protocol) || source.username || source.password) return null
+            return (
+              <a key={url} href={source.href} target="_blank" rel="noopener noreferrer">
+                {source.hostname} · {title}
+              </a>
+            )
+          })}
+        </nav>
+      )}
+      {name === 'read_file' && args.path?.endsWith('.md') && !result.error && !/^\d+: /.test(text) ? (
         <Markdown text={text} />
       ) : name === 'git' && args.action === 'diff' ? (
         <Diff diff={text} />
@@ -1190,6 +1347,9 @@ function Tool({ d, result, approval, decision, review, busy, approved, scope }) 
       write_file: FilePenLine,
       edit_file: FilePenLine,
       search: Search,
+      glob: FolderOpen,
+      web_search: Globe,
+      web_fetch: Globe,
       run: Terminal,
       start_process: Terminal,
       process_status: Terminal,
@@ -1204,8 +1364,10 @@ function Tool({ d, result, approval, decision, review, busy, approved, scope }) 
           <I />
           <b>{name}</b>
           <span>
-            {args.command || args.query || args.path || args.action || '.'}
-            {args.offset && ' · +' + args.offset}
+            {args.command || args.url || args.pattern || args.query || args.path || args.action || '.'}
+            {args.start_line != null && ' · ' + t('line ', '行 ') + args.start_line}
+            {args.offset != null && ' · ' + t('byte ', '字节 ') + args.offset}
+            {name === 'read_file' && args.limit != null && ' · ' + args.limit + t(' lines', ' 行')}
           </span>
           {approved !== undefined && (
             <time>

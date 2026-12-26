@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -40,6 +41,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod turn;
+mod web;
 mod workspaces;
 use executor::{Call, Mode, Outcome};
 use store::{Session, Store};
@@ -81,6 +83,7 @@ type App = Arc<Workspace>;
 struct Job {
     steer: tokio::sync::mpsc::Sender<String>,
     status: String,
+    compacting_tokens: Option<usize>,
     partial: String,
     decode: Option<metrics::Decode>,
     stop: CancellationToken,
@@ -260,6 +263,7 @@ fn routes(app: App) -> Router {
         .route("/models", get(catalog::list).post(catalog::folder))
         .route("/server", post(control::change))
         .route("/workspaces", post(workspaces::add))
+        .route("/workspaces/browse", post(workspaces::browse))
         .route("/sessions", post(create))
         .route("/sessions/{id}", get(events).delete(remove).patch(update))
         .route("/sessions/{id}/run", post(turn::run))
@@ -316,11 +320,33 @@ async fn state(State(app): State<App>) -> Reply {
         .collect();
     Ok(Json(
         json!({"sessions":sessions,"workspaces":workspaces,"executors":executors,"sharing":share,"jobs":jobs,
+        "home":dirs::home_dir().unwrap_or_else(|| app.root.clone()).join(""),
         "instance":app.instance,"restored":app.restored,"managed":app.control.available(),"presets":turn::presets(),"limit":app.limit,"chat_port":app.chat_port,"model":app.model,"root":app.root}),
     ))
 }
+fn default_max_continuous_tool_calls() -> NonZeroU32 {
+    NonZeroU32::new(100).unwrap()
+}
+
+fn default_compact_percent() -> u8 {
+    80
+}
+fn compact_percent(percent: u8) -> Result<u8> {
+    ensure!(
+        (50..=95).contains(&percent),
+        "Auto-compaction must be between 50% and 95%"
+    );
+    Ok(percent)
+}
+
 #[derive(Deserialize)]
 struct Create {
+    #[serde(default = "default_max_continuous_tool_calls")]
+    max_continuous_tool_calls: NonZeroU32,
+    #[serde(default = "default_compact_percent")]
+    compact_percent: u8,
+    #[serde(default)]
+    web: bool,
     workspace: Option<PathBuf>,
     system: Option<String>,
     cwd: String,
@@ -330,6 +356,7 @@ struct Create {
     thinking: bool,
 }
 async fn create(State(app): State<App>, Json(c): Json<Create>) -> Reply {
+    let compact_percent = compact_percent(c.compact_percent)?;
     let workspace = c.workspace.unwrap_or_else(|| app.root.clone());
     app.db.check_root(&workspace, &app.data)?;
     let cwd = if c.executor == "local" {
@@ -362,6 +389,9 @@ async fn create(State(app): State<App>, Json(c): Json<Create>) -> Reply {
         executor: c.executor,
         mode: c.mode,
         thinking: c.thinking,
+        web: c.web,
+        compact_percent,
+        max_continuous_tool_calls: c.max_continuous_tool_calls,
         updated: now(),
     };
     app.db.save(&s)?;
@@ -385,6 +415,12 @@ async fn events(
         (app.db.events(&id, q.after)?, false, None)
     };
     let more = q.before.is_none() && events.len() == store::EVENT_PAGE;
+    let earlier_usage = if q.before == Some(0) && older {
+        let first = events[0]["id"].as_i64().context("Missing history cursor")?;
+        Some(app.db.prompt_usage_before(&id, first)?)
+    } else {
+        None
+    };
     // Never hold the jobs lock while waiting on inference. Steering can
     // replace the request in between, so match the sequence again below.
     let seq = app
@@ -406,12 +442,17 @@ async fn events(
     let job = jobs.get(&id);
     Ok(Json(json!({
         "events":events, "older":older, "context":context, "more":more, "decode_tps":decode_tps,
+        "earlier_usage":earlier_usage,
+        "compacting_tokens":job.and_then(|j|j.compacting_tokens),
         "partial":job.map(|j|&j.partial), "status":job.map(|j|&j.status),
         "approval":job.and_then(|j|j.approval.as_ref().map(|p|&p.0))
     })))
 }
 #[derive(Deserialize)]
 struct Update {
+    max_continuous_tool_calls: Option<NonZeroU32>,
+    compact_percent: Option<u8>,
+    web: Option<bool>,
     system: Option<String>,
     mode: Option<Mode>,
     title: Option<String>,
@@ -426,6 +467,15 @@ async fn update(
     ensure!(!jobs.contains_key(&id), "Session running");
     let _lease = workspaces::reserve(&app.data, &id)?;
     let mut s = app.db.get(&id)?;
+    if let Some(web) = opts.web {
+        s.web = web;
+    }
+    if let Some(limit) = opts.max_continuous_tool_calls {
+        s.max_continuous_tool_calls = limit;
+    }
+    if let Some(p) = opts.compact_percent {
+        s.compact_percent = compact_percent(p)?;
+    }
     if let Some(t) = opts.system {
         s.system = t;
     }
@@ -505,6 +555,11 @@ impl Workspace {
     }
     async fn invoke(&self, s: &Session, call: Call) -> Result<Outcome> {
         ensure!(!call.writes() || s.mode != Mode::Read, "Read-only session");
+        if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+            // Always execute on the operator host, even for a paired workspace.
+            ensure!(s.web, "Web access is disabled");
+            return web::execute(&self.client, &call).await;
+        }
         if s.executor == "local" {
             let _guard = self.gate.lock().await;
             executor::execute(&s.workspace, &s.cwd, call, s.mode != Mode::Read, true).await
@@ -538,6 +593,7 @@ async fn git(State(app): State<App>, Param(id): Param<String>, Json(args): Json<
             Job {
                 steer: tokio::sync::mpsc::channel(1).0,
                 status: "git".into(),
+                compacting_tokens: None,
                 partial: String::new(),
                 decode: None,
                 stop: CancellationToken::new(),

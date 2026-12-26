@@ -60,6 +60,15 @@ pub static GLOBAL_RT: Lazy<Runtime> = Lazy::new(|| {
 
 const REQUEST_ADMISSION_DECODE_BUDGET_TOKENS: usize = 4096;
 
+// Admission budgets only the initial decode, without changing the output
+// limit stored on the sequence. The last token needs no further forward.
+fn initial_decode_blocks(length: usize, block_size: usize, max_tokens: usize) -> usize {
+    let initial = max_tokens.min(REQUEST_ADMISSION_DECODE_BUDGET_TOKENS);
+    (length + initial.saturating_sub(1))
+        .div_ceil(block_size)
+        .saturating_sub(length.div_ceil(block_size))
+}
+
 #[derive(Debug, Clone)]
 pub enum StreamItem {
     Token(String, u32), //streaming: (text, token_id)
@@ -672,7 +681,14 @@ impl LLMEngine {
         if length == 0 {
             candle_core::bail!("Cannot generate from an empty token sequence");
         }
-        let raw_replay_token_ids = self.match_prompt_replay_candidate(&token_ids);
+        // A closed empty thinking block belongs to the prompt, not the
+        // assistant's reply. Only replay an open reasoning prefix.
+        let raw_replay_token_ids = self
+            .match_prompt_replay_candidate(&token_ids)
+            .filter(|ids| {
+                !ids.iter()
+                    .any(|id| self.guidance_tokens.reasoning_end_ids.contains(id))
+            });
         if let Some(max_model_len) = self.econfig.max_model_len {
             if length >= max_model_len {
                 candle_core::bail!(
@@ -767,29 +783,24 @@ impl LLMEngine {
             image_idx,
         );
 
-        // The last sampled token is returned without a further forward.
-        // Reuse the prompt's tail page before reserving more decode pages.
-        let extra_pages = |tokens: usize| {
-            (length + tokens.saturating_sub(1))
-                .div_ceil(self.econfig.block_size)
-                .saturating_sub(seq.num_blocks())
-        };
-        let requested_decode_blocks = extra_pages(max_tokens);
+        // The output ceiling is not a prediction of actual decode length.
+        // Make room only for the existing admission minimum. The scheduler
+        // allocates additional KV pages as the sequence grows.
         let minimum_decode_budget_tokens = max_tokens.min(REQUEST_ADMISSION_DECODE_BUDGET_TOKENS);
-        let minimum_decode_blocks = extra_pages(minimum_decode_budget_tokens);
+        let minimum_decode_blocks =
+            initial_decode_blocks(length, self.econfig.block_size, max_tokens);
         let (prompt_required_blocks, evicted) = self
             .scheduler
             .block_manager
-            .make_room_for_prompt(&seq, requested_decode_blocks);
-        let target_required_blocks = prompt_required_blocks.saturating_add(requested_decode_blocks);
+            .make_room_for_prompt(&seq, minimum_decode_blocks);
         let minimum_required_blocks = prompt_required_blocks.saturating_add(minimum_decode_blocks);
         let available_blocks = self.scheduler.block_manager.get_num_free_blocks();
         if evicted > 0 {
             crate::log_warn!(
-                "Evicted {} prefix cache block(s) to reserve {} KV tokens for request admission (prompt + {} requested decode tokens).",
+                "Evicted {} prefix cache block(s) to reserve {} KV tokens for request admission (prompt + {} initial decode tokens).",
                 evicted,
-                target_required_blocks * self.econfig.block_size,
-                max_tokens
+                minimum_required_blocks * self.econfig.block_size,
+                minimum_decode_budget_tokens
             );
         }
 
@@ -800,14 +811,6 @@ impl LLMEngine {
                 "Remaining {} kvcache tokens, but your request requires at least {} tokens (prompt plus {} decode budget tokens), please request later!",
                 available_tokens,
                 required_tokens,
-                minimum_decode_budget_tokens
-            );
-        }
-        if target_required_blocks > available_blocks {
-            crate::log_warn!(
-                "Request admitted with {} KV tokens available, below requested reservation {} tokens but enough for prompt plus {} decode budget tokens.",
-                available_blocks * self.econfig.block_size,
-                target_required_blocks * self.econfig.block_size,
                 minimum_decode_budget_tokens
             );
         }
@@ -911,22 +914,31 @@ impl LLMEngine {
             candle_core::bail!("size of sampling parameters is not match with size of prompts!");
         }
         let tools_vec: Vec<Tool> = tools.to_vec();
-        let mut out = Vec::with_capacity(params.len());
-        for (param, messages) in params.iter().zip(message_list.iter()) {
-            let (prompt, image_idx) = self.apply_chat_template(param, messages, &tools_vec, log);
-            let tokens = self
-                .tokenizer
-                .encode_fast(prompt.as_str(), true)
-                .expect("encode failed!");
-            let token_ids: Vec<u32> = tokens.get_ids().to_vec();
-            out.push(PreprocessedRequest {
-                params: param.clone(),
-                prompt,
-                image_idx,
-                token_ids,
-            });
-        }
-        Ok(out)
+        params
+            .iter()
+            .zip(message_list)
+            .map(|(param, messages)| self.preprocess_one(param, messages, &tools_vec, log))
+            .collect()
+    }
+
+    pub(crate) fn preprocess_one(
+        &self,
+        params: &SamplingParams,
+        messages: &Vec<Message>,
+        tools: &Vec<Tool>,
+        log: bool,
+    ) -> Result<PreprocessedRequest> {
+        let (prompt, image_idx) = self.apply_chat_template(params, messages, tools, log);
+        let tokens = self
+            .tokenizer
+            .encode_fast(prompt.as_str(), true)
+            .map_err(candle_core::Error::msg)?;
+        Ok(PreprocessedRequest {
+            params: params.clone(),
+            prompt,
+            image_idx,
+            token_ids: tokens.get_ids().to_vec(),
+        })
     }
 
     pub fn get_num_cached_tokens(&self) -> usize {
@@ -1723,8 +1735,7 @@ impl LLMEngine {
         tools: &Vec<Tool>,
         log: bool,
     ) -> (String, i32) {
-        // let mut collected_images = Vec::new();
-        let mut prompt_template = self.template.clone();
+        let mut prompt_template = self.get_chat_template();
         let default_enable_thinking = self.template.enable_thinking();
         if let Some(grammar) = &params.grammar {
             if is_reasoning_grammar(&grammar) {
@@ -2427,6 +2438,22 @@ impl LLMEngine {
 mod tests {
     use super::LLMEngine;
     use crate::utils::guidance::GuidanceTokens;
+
+    #[test]
+    fn high_output_ceiling_does_not_increase_initial_cache_eviction() {
+        use super::{initial_decode_blocks, REQUEST_ADMISSION_DECODE_BUDGET_TOKENS as budget};
+        assert_eq!(initial_decode_blocks(32, 32, 1), 0);
+        assert_eq!(initial_decode_blocks(31, 32, 2), 0);
+        assert_eq!(initial_decode_blocks(32, 32, 2), 1);
+        assert_eq!(
+            initial_decode_blocks(32, 32, 8 * budget),
+            budget.div_ceil(32)
+        );
+        assert_eq!(
+            initial_decode_blocks(33, 32, 8 * budget),
+            initial_decode_blocks(33, 32, budget)
+        );
+    }
 
     #[test]
     fn trim_prompt_replay_prefix_accepts_single_reasoning_token() {

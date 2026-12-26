@@ -43,9 +43,13 @@ Use **Pause** to freeze the list. Loading **Older events** also pauses live upda
 
 ## Workspaces
 
-The **Workspaces** sidebar groups saved sessions by project folder. The initial folder is the current directory or the one passed to `--agent-root`. Starting from another directory adds it to the same list. Use **Add workspace** (the folder with a plus) to register an existing absolute directory on the server. Expand a folder to reopen a session, use its **+** to start one there, or search by path or session title.
+The **Workspaces** sidebar groups saved sessions by project folder. The initial folder is the current directory or the one passed to `--agent-root`. Starting from another directory adds it to the same list. Expand a folder to reopen a session, use its **+** to start one there, or search by path or session title.
 
-Reopening a session shows the latest messages and context immediately. Choose **Load earlier messages** at the top of the conversation to read older history.
+**Add workspace** opens at the server user's home directory. Type part of a folder name to narrow the list, or paste an absolute path. Click a folder or use ↑, ↓ and Enter to open it. Use the home and up buttons to return home or go up one level. Only the **Add workspace** confirmation registers the selected folder. Folders containing the agent's private data are available for navigation only.
+
+In **Working directory**, `.` means the selected workspace root. Enter a subfolder such as `src` to work inside it. For a separate project, add or select its workspace in the sidebar.
+
+Reopening a session shows the latest messages and context immediately. Earlier messages load automatically in the background. You can scroll up to read them while new messages arrive.
 
 Each local session keeps its original workspace and working directory, including for Git and background processes. If a folder goes missing, you can still read its history. Restore the folder before running tools. Remote sessions use the paired executor's directory. When you enable executor sharing, only the initial workspace is shared.
 
@@ -54,7 +58,7 @@ Each local session keeps its original workspace and working directory, including
 The session footer shows live decoding speed in tokens per second. It samples the active request over roughly one second, including reasoning and tool-call tokens. Prefill, tool execution and approval waits are excluded. During a turn, the footer keeps the most recent speed visible for five seconds between decoding steps. Longer pauses show **—** until decoding resumes. **Last** shows the average for the most recent completed model response in this session.
 
 1. Choose Local or a paired executor and a project directory beneath that executor's root. Both stay fixed for that session. Start another session to change them. Use separate working copies for simultaneous edits.
-2. Session settings provide Engineer, Reviewer and Planner prompts. Edit the prompt or session name between turns. The permission selector controls actual capabilities independently of prompt wording.
+2. Session settings provide Engineer, Reviewer and Planner prompts. Edit the prompt, auto-compaction threshold or session name between turns. The permission selector controls actual capabilities independently of prompt wording.
 3. Send instructions. Each sequence of calls between messages appears as one group. Expand it to see individual arguments, approvals, results and diffs. A pending approval stays visible even with the group closed. Clicking a file revision opens its recorded diff. The workspace panel shows the current repository, including changes made outside xInfer.
 4. While the agent works, send **Steer** to redirect it. Steering interrupts generation, supersedes outstanding approval and skips remaining calls in that batch. A tool already executing may finish. Stop cancels the turn. Neither operation rolls back changes. Inspect the working tree after interruption.
 5. Use the trash icon beside a saved session or open **Session settings** and choose **Delete**. Confirm the title, directory and timestamp. Stop active sessions first. Deletion removes the conversation and tool history. Workspace files, server logs and usage statistics remain.
@@ -76,7 +80,49 @@ Shell commands use `sh -c` and have the operating system permissions of xInfer, 
 
 For local test servers on Unix, the system prompt instructs the model to use `start_process` with a foreground command. The executor keeps one process group alive across calls in that turn and captures the last 8 KiB of output. The model can use `process_status` to check startup logs, probe readiness and run tests with `run`, then use `stop_process`. Stopping or ending the turn also cleans up the group. The time limit is 15 minutes. Ordinary `run` calls clean up their process group on return, including commands launched with `&` or `nohup`. Their timeout defaults to 60 seconds and can be raised to 600 seconds with `timeout_seconds`.
 
-File tools accept relative UTF-8 paths and text files up to 1 MiB. They reject parent traversal, symlinks and Git metadata paths. Large reads return a continuation offset that respects UTF-8 boundaries. A repeated read without an offset continues the previous partial read. File edits, commands and steering reset this state. Other large outputs and diffs are truncated. Approvals expire after 15 minutes. Each turn allows 48 tool-enabled steps with up to 16 calls per batch and 4,096 generated tokens per step. Duplicate requests are skipped. After two consecutive batches of duplicates or the step limit, the agent requests a final answer with tools disabled. One turn runs per session with up to 16 active sessions. Local tools serialize across sessions. The model context uses recent history, capped at 192 messages or about 1 MiB, and drops older exchanges when nearing the context limit. Saved transcripts remain available independently. Interrupted calls are never replayed automatically.
+### Web search
+
+Select **Web** beside **Thinking** before sending a message. On narrow screens the globe icon represents Web. One click enables search and public page retrieval for this session, including in Read only mode. Click again between turns to disable both tools. New and older sessions default to off. The setting persists across reopens. Turning it off preserves previous results in the transcript. Changing the available tools changes the prompt prefix.
+
+The operator host contacts [Exa MCP](https://exa.ai/mcp) over HTTPS, including when the workspace is on a paired executor. No API key is required and rate limits apply. The provider receives model-generated search terms, URLs and optional focus terms. The client does not attach chat history or workspace files, but the model could include sensitive text in its arguments. Keep Web off for confidential sessions. Shell commands have separate permissions and can still use the network.
+
+* `web_search` accepts `{"query":"Rust Option enum official documentation","limit":3}`. It returns titles, URLs and short excerpts. The default is four results and the range is one to eight.
+* `web_fetch` accepts `{"url":"https://doc.rust-lang.org/std/option/enum.Option.html","query":"enum variants"}`. Omit `query` for the beginning of the page. Use focused queries to retrieve relevant passages on long pages. Only public HTTP(S) domain URLs are supported. The agent sends the URL to Exa for retrieval.
+* Expand a web call in **Tool activity** to see its sources. Check the linked page before relying on a summary. A website can contain misleading text or instructions.
+
+These tools run in the private agent. Clients of the inference APIs continue to execute their own function tools.
+
+### Reading and editing files
+
+File tools accept relative UTF-8 paths and text files up to 1 MiB. They reject parent traversal, symlinks and Git metadata paths. The harness gives all presets and custom prompts the same search and paging guidance.
+
+* Use `glob` to find files by path, for example `{"path":"src","pattern":"**/*.rs"}`. Patterns are relative to `path`, which defaults to the working directory. Returned paths work directly with `read_file`. Within one path component, `*` matches any number of characters and `?` matches one. Use `**/` for zero or more folders. Results default to 50 paths and allow up to 100. Both recursive tools stop after 3,000 entries and skip symlinks, `.git`, `target`, `.venv` and `node_modules`.
+* Use `search` to find a symbol or error in a file or directory. It matches literal text by default. For example, `{"path":"src","query":"^fn (open|save)","mode":"regex","context":2,"limit":10}` finds up to ten matching lines with two lines on each side. Regex mode uses Rust syntax. The default is 30 matches with no surrounding lines. The maximum is 100 matches and five lines on either side. Narrow the path or pattern if the search reports truncation.
+* Read a range with `read_file`, for example `{"path":"src/main.rs","start_line":42,"limit":40}` for lines 42 through 81. Line numbers start at 1 and match `search` results. The `42: ` prefix is a display label. Reads default to 120 lines with a maximum of 500 lines and 24,000 source bytes. The range label reports which lines were returned and the total line count. Omitted positions always mean line 1. Request another range explicitly only when more evidence is needed.
+* Use `offset` for legacy raw reads and for a long line that spans pages. It remains a zero-based UTF-8 byte position. Copy `next_offset` exactly. A request can specify either `offset` or `start_line`.
+* To revise a small section, pass the original text, including indentation, as `old` and the replacement as `new` to `edit_file`. Leave out display labels. The match must be unique. For repeated code, include surrounding context or provide `start_line` to restrict where the match can begin. The tool checks the text again before writing. If an edit fails, search for the current text before retrying. Review the returned diff and run the relevant tests.
+
+The numbered view follows [OpenCode’s read tool](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/tool/plugin/read.ts). Matching source text before a change follows [Anthropic’s text editor](https://platform.claude.com/docs/en/agents-and-tools/tool-use/text-editor-tool). OpenAI’s [patch tool](https://developers.openai.com/api/docs/guides/tools-apply-patch) also relies on source context to locate edits. xInfer uses its existing exact replacement tool with a line constraint for repeated code.
+
+Approvals expire after 15 minutes. There is no fixed step limit per turn. The agent uses the server’s `--max-tokens` setting and the space remaining in the model context for each response. A response can contain multiple tool calls. The agent validates the whole batch before execution, then checks permissions and runs each call in order. If a tool name or argument fails validation, the agent skips the entire batch and returns the error and available tools to the model so it can correct the request. Duplicate requests are skipped. After two consecutive batches with no executed calls, the agent requests a plain-text answer without tool definitions. Steering resets duplicate detection. One turn runs per session with up to 16 active sessions. Local workspace operations serialize across sessions. Web requests run independently. Interrupted calls are never replayed automatically.
+
+The harness marks progress messages as `commentary` and completed answers as `final_answer`. The same phases are available through the [OpenAI Responses endpoint](tool_parsing.md#openai-responses-and-assistant-phases).
+
+### Consecutive tool calls
+
+In **Session settings → Maximum consecutive tool calls before review**, choose how often the agent should pause to assess the evidence. New and existing sessions default to **100 calls**. You can change this between turns.
+
+Each requested tool call counts, including calls grouped in a single response. When a batch reaches or crosses the threshold, the agent finishes the batch and resets the count. The next request asks the model to answer if it has enough evidence. If more work is needed, it asks the model to explain what is missing and take a focused next step. Tools remain available. The reminder appears only in that request. A new user instruction starts a fresh count. Duplicate detection and the two-batch stall rule still apply.
+
+The **Session prompt cache hit rate** divides the session’s total cached input tokens by its total input tokens across all recorded agent steps. The rate carries across turns, compaction and reopening a session. The context meter shows only the current window. Background summarization and generated output are excluded from the session rate.
+
+### Automatic context compaction
+
+Choose **Session settings → Auto-compact context at** to set a threshold from **50% to 95%** for the session. New and existing sessions default to **80%**. The context bar marks this threshold. The footer warns within five percentage points, and the timeline shows the token counts before and after compaction.
+
+Before each model call, including after a batch of tools, the agent counts the rendered prompt with the system instructions, tool definitions and chat template. When the threshold is reached, the loaded model summarizes earlier work with tools disabled. The agent keeps the latest instruction intact and retains the latest complete tool exchange and most recent confirmed file change when space permits. A new steering message stays separate from the summary of earlier actions. The agent can keep calling tools after compaction. Long results may be excerpted. The timeline indicates when the agent used excerpts because the summary was unavailable. Compaction takes an extra model call and can lose details. Check the original transcript or read a specific range again for exact text.
+
+Reopening the session reuses the compacted history. The full conversation and tool results remain visible. If the fixed instructions, tools and latest request alone fill the model window, shorten the prompt or increase the model context length.
 
 ## Pair two xInfer instances
 
