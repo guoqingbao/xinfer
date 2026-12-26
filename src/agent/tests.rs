@@ -459,3 +459,63 @@ async fn search_one_file() -> Result<()> {
     assert_eq!(result.output, "main.rs:2: fn main() {}\n");
     Ok(())
 }
+
+#[test]
+fn open_latest_page_then_recover_every_earlier_event_once() -> Result<()> {
+    let db = Store::open(Path::new(":memory:"))?;
+    for id in ["one", "two"] {
+        db.save(&Session {
+            id: id.into(),
+            workspace: "/test".into(),
+            cwd: ".".into(),
+            executor: "local".into(),
+            title: String::new(),
+            system: String::new(),
+            mode: Mode::Smart,
+            thinking: false,
+            updated: now(),
+        })?;
+    }
+    assert_eq!(db.events_before("one", 0)?, (vec![], false, None));
+    let mut count = 0;
+    for i in 0..100 {
+        db.event("two", "user", json!({"content":"unrelated"}))?;
+        for kind in ["user", "context", "assistant"] {
+            db.event("one", kind, json!({"seq":count,"turn":i}))?;
+            count += 1;
+        }
+    }
+    let (page, older, _) = db.events_before("one", 0)?;
+    assert!(older);
+    assert_eq!(page.first().unwrap()["kind"], "user");
+    let last = page.last().unwrap();
+    assert_eq!(last["data"]["seq"], count - 1);
+    let after = last["id"].as_i64().unwrap();
+    // One turn spans multiple pages, with no newer context.
+    for i in 0..80 {
+        for kind in ["call", "decision", "tool"] {
+            db.event("one", kind, json!({"seq":count,"id":i}))?;
+            count += 1;
+        }
+    }
+    assert_eq!(db.events("one", after)?.len(), store::EVENT_PAGE);
+    let mut before = 0;
+    loop {
+        let (page, older, fallback) = db.events_before("one", before)?;
+        assert!(!page.is_empty() && page.len() <= store::EVENT_PAGE);
+        assert!(matches!(page[0]["kind"].as_str(), Some("user" | "call")));
+        if before == 0 {
+            assert_eq!(fallback.unwrap()["turn"], 99);
+        }
+        for event in page.iter().rev() {
+            count -= 1;
+            assert_eq!(event["data"]["seq"], count);
+        }
+        if !older {
+            break;
+        }
+        before = page[0]["id"].as_i64().unwrap();
+    }
+    assert_eq!(count, 0);
+    Ok(())
+}

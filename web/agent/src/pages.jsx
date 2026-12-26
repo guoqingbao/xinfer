@@ -35,15 +35,15 @@ function Traffic({ data, range }) {
     [hover, set] = useState(null)
   const max = Math.max(...data.map((d) => d.input + d.output), 1),
     step = 720 / data.length
-  const label = (d) =>
-    new Date(d.ts).toLocaleString([], {
-      timeZone: 'UTC',
-      ...(range === 'day'
-        ? { hour: '2-digit', minute: '2-digit', hour12: false }
-        : range === 'months'
-          ? { month: 'short', year: '2-digit' }
-          : { month: 'short', day: 'numeric' }),
-    })
+  const hourly = range === 'day'
+  const format = new Intl.DateTimeFormat(
+    hourly ? 'en-GB' : document.documentElement.lang,
+    hourly
+      ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
+      : range === 'months'
+        ? { month: 'short', year: '2-digit' }
+        : { month: 'short', day: 'numeric' },
+  )
   const active = data[hover]
   return (
     <div className="card traffic">
@@ -102,7 +102,7 @@ function Traffic({ data, range }) {
                 ))}
                 {i % Math.ceil(data.length / 8) === 0 && (
                   <text x={step / 2} y="195" textAnchor="middle">
-                    {label(d)}
+                    {format.format(d.ts)}
                   </text>
                 )}
               </g>
@@ -111,7 +111,16 @@ function Traffic({ data, range }) {
         </svg>
         {active && (
           <div className="tip" style={{ left: Math.min(74, (hover * 90) / data.length + 5) + '%' }}>
-            <b>{label(active)} UTC</b>
+            <b>
+              {hourly
+                ? new Date(active.ts).toLocaleTimeString('en-GB', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    hourCycle: 'h23',
+                    timeZoneName: 'shortOffset',
+                  })
+                : format.format(active.ts)}
+            </b>
             <br />
             {num(active.input)} {t('input', '输入')} · {num(active.cached)} {t('cached', '缓存')}
             <br />
@@ -212,7 +221,7 @@ export function Stats({ db, stats, range, setRange }) {
             </span>
           ))}
         </div>
-        {!!s.length && <Traffic data={s} range={range} />}
+        {!!s.length && <Traffic key={stats.range} data={s} range={stats.range} />}
         <div className="two">
           <div className="card">
             <KV live={live} />

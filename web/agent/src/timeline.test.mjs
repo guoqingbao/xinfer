@@ -45,3 +45,19 @@ test('historical rows remain separate across stops, errors, git and steering', (
     )
   }
 })
+
+test('hide partial tool totals until the start of the turn is available', () => {
+  const page = [
+    { kind: 'call', id: 3, data: { id: 'second' } },
+    { kind: 'tool', id: 4, data: { id: 'second' } },
+    { kind: 'assistant', id: 5, data: { content: 'Finished' } },
+  ]
+  assert.equal(timeline(page, true).at(-1).activity, undefined)
+  assert.equal(
+    timeline(
+      [{ kind: 'user', id: 1, data: {} }, { kind: 'tool', id: 2, data: { id: 'first' } }, ...page],
+      true,
+    ).at(-1).activity.length,
+    2,
+  )
+})

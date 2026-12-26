@@ -1,9 +1,21 @@
 // Exercise the built bundle with isolated browser fixtures. No inference server required.
 const { chromium } = require('playwright')
 const assert = require('node:assert/strict')
+const capture = 'The following batches for capture: [1, 2, 3, 4, 5, 6, 7, 8]'
+const timestamp = '2026-12-26T01:31:19.580144Z'
+const reserve =
+  'Workspace memory reserve: 0.25 GB (flashinfer 0 MB, cutlass 0 MB, moe_pool 0 MB, flash_splitk 81 MB, transient 64 MB)'
+const output =
+  capture +
+  '\n\x1b[2m' +
+  timestamp +
+  '\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mcandle_vllm\x1b[0m\x1b[2m:\x1b[0m ' +
+  reserve
+// The same instant is midnight on January 1 in the viewer's time zone.
+const localMidnight = Date.parse('2023-12-31T16:00:00Z')
 const logs = Array.from({ length: 310 }, (_, i) => ({
   id: 310 - i,
-  ts: Date.now() - i * 1200,
+  ts: localMidnight - i * 1200,
   ...(i % 2
     ? { kind: 'tool', message: 'a'.repeat(32) + ' · run · 114 ms' }
     : {
@@ -29,6 +41,14 @@ let sessions = mock.map((title, i) => ({
   executor: 'local',
   updated: Date.now() - 3600 * 1000 * (i + 1),
 }))
+const longSession = Array.from({ length: 140 }, (_, i) => [
+  { kind: 'user', data: { content: 'Prompt ' + (i + 1) } },
+  { kind: 'context', data: { usage: { total_tokens: (i + 1) * 100 }, decode_tps: i + 1 } },
+  { kind: 'assistant', data: { content: 'Response ' + (i + 1) } },
+])
+  .flat()
+  .map((e, i) => ({ ...e, id: i + 1, ts: Date.now() - 420000 + i * 1000 }))
+const historyRequests = []
 let streaming = { status: 'thinking', decode_tps: 87.25 }
 let deletes = [],
   shouldFail = false
@@ -95,7 +115,21 @@ const serve = async (r) => {
         )
         .slice(0, 150),
     )
-  if (url === '/api/stats') return done({ live: {}, series: [], hardware: {} })
+  if (url === '/api/stats') {
+    assert.equal(q.get('tz'), 'Asia/Shanghai')
+    const day = q.get('range') === 'day'
+    const series = Array.from({ length: day ? 24 : 7 }, (_, i) => ({
+      ts: localMidnight + (i - (day ? 9 : 6)) * (day ? 3600000 : 86400000),
+      requests: 3,
+      input: 800 + i * 10,
+      cached: 500,
+      output: 230,
+      decoded: 227,
+      decode: 3200,
+      prefill: 500,
+    }))
+    return done({ live: {}, series, hardware: {} })
+  }
   if (url.endsWith('/git')) return done({ repo: { files: [], branch: 'main', branches: [] } })
   if (url.startsWith('/api/sessions/')) {
     const id = url.split('/').pop()
@@ -106,11 +140,36 @@ const serve = async (r) => {
       sessions = sessions.filter((e) => e.id !== id)
       return done({})
     }
+    if (id === 'session1' && q.get('before') === '0') {
+      const events = ['run', 'start_process', 'process_status', 'read_file'].flatMap((name, i) => {
+        const args =
+          i === 3 ? { path: 'server.log' } : i === 2 ? { wait_seconds: 1 } : { command: 'candle-vllm' }
+        const result = i === 0 ? '<em>literal text</em>' : output
+        return [
+          { id: 2 * i + 1, kind: 'call', data: { id: name, call: { name, args } } },
+          { id: 2 * i + 2, kind: 'tool', data: { id: name, name, output: result, ms: 32 } },
+        ]
+      })
+      return done({ events })
+    }
+    if (id === 'session2') {
+      historyRequests.push(q.toString())
+      if (q.has('before')) {
+        const end = (+q.get('before') || longSession.length + 1) - 1
+        const start = Math.max(0, end - 126)
+        return done({ events: longSession.slice(start, end), older: start > 0 })
+      }
+      const after = +q.get('after')
+      return done({
+        events: longSession.slice(after, after + 128),
+        more: longSession.length > after + 128,
+      })
+    }
     if (id === 'session3') {
       const events = streaming.events?.filter((e) => e.id > +q.get('after')) || []
       return done({ ...streaming, events })
     }
-    if (id === 'session0' && q.get('after') === '0')
+    if (id === 'session0' && q.get('before') === '0')
       return done({
         events: [{ id: 1, kind: 'context', data: { usage: { total_tokens: 4096 }, decode_tps: 61.75 } }],
       })
@@ -121,7 +180,7 @@ const serve = async (r) => {
 ;(async () => {
   const b = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
   try {
-    const p = await b.newPage({ viewport: { width: 1440, height: 920 } })
+    const p = await b.newPage({ timezoneId: 'Asia/Shanghai', viewport: { width: 1440, height: 920 } })
     const errors = []
     p.on('pageerror', (e) => {
       errors.push(e.message)
@@ -185,6 +244,93 @@ const serve = async (r) => {
     await snap('workspaces')
     await p.reload()
     await group('/projects/other').locator('.emptyWorkspace').waitFor()
+    const long = group('/workspace').locator('.session').nth(2)
+    const timeline = p.locator('.timeline')
+    const readContext = () => p.locator('.inspector .value').textContent()
+    const atBottom = () =>
+      timeline.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight < 2)
+    await long.click()
+    await p.getByText('Response 140', { exact: true }).waitFor()
+    assert.equal(historyRequests[0], 'before=0')
+    assert.equal(await readContext(), '42.7%')
+    assert(await atBottom())
+    assert.equal(await timeline.locator('.answer').count(), 42)
+    assert.equal(
+      await timeline
+        .locator('.answer')
+        .last()
+        .evaluate((el) => getComputedStyle(el).animationName),
+      'none',
+    )
+    await snap('history-latest')
+    await timeline.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    const firstPrompt = p.getByText('Prompt 99', { exact: true })
+    const topBefore = (await firstPrompt.boundingBox()).y
+    await click('.loadHistory')
+    await p.getByText('Prompt 57', { exact: true }).waitFor()
+    assert(Math.abs((await firstPrompt.boundingBox()).y - topBefore) < 2)
+    assert.equal(await readContext(), '42.7%')
+    await click('.loadHistory')
+    await p.getByText('Prompt 15', { exact: true }).waitFor()
+    await click('.loadHistory')
+    await p.getByText('Prompt 1', { exact: true }).waitFor()
+    assert.equal(await timeline.locator('.answer').count(), 140)
+    assert.equal(await p.locator('.loadHistory').count(), 0)
+    assert.equal(await readContext(), '42.7%')
+    await p.waitForFunction(
+      () => document.querySelector('.timeline')?.getAttribute('aria-busy') === 'false',
+    )
+    await wait(1400)
+    assert(historyRequests.includes('after=420'))
+    assert.equal(await timeline.locator('.answer').count(), 140)
+    await group('/workspace').locator('.session').first().click()
+    await p.getByText('Last 61.8 tok/s', { exact: true }).waitFor()
+    await long.click()
+    await p.getByText('Response 140', { exact: true }).waitFor()
+    assert(await atBottom())
+    assert.equal(await readContext(), '42.7%')
+    console.log('Open at latest reply, stable context, anchored older pages and forward polling OK')
+    await group('/workspace').locator('.session').nth(1).click()
+    await click('.grouphead')
+    const tools = p.locator('.toolgroup .tool')
+    await tools.nth(0).locator('summary').click()
+    assert.equal(await tools.nth(0).locator('pre.terminal').textContent(), '<em>literal text</em>')
+    assert.equal(await tools.nth(0).locator('pre.terminal em').count(), 0)
+    await tools.nth(0).locator('summary').click()
+    const clean = capture + '\n' + timestamp + '  INFO candle_vllm: ' + reserve
+    await p.evaluate(() =>
+      Object.defineProperty(navigator, 'clipboard', {
+        value: {
+          writeText: async (text) => {
+            window.copied = text
+          },
+        },
+      }),
+    )
+    for (const i of [1, 2, 3]) {
+      const tool = tools.nth(i)
+      await tool.locator('summary').click()
+      const result = tool.locator('pre.terminal')
+      assert.equal(await result.textContent(), clean)
+      assert(
+        await result.evaluate((el, stamp) => {
+          const time = [...el.children].find((e) => e.textContent === stamp)
+          const info = [...el.children].find((e) => e.textContent === ' INFO')
+          return (
+            getComputedStyle(time).opacity < 1 &&
+            getComputedStyle(info).color !== getComputedStyle(el).color &&
+            getComputedStyle(el.lastElementChild).color === getComputedStyle(el).color
+          )
+        }, timestamp),
+      )
+      await tool.locator('.tooloutput button').click()
+      assert.equal(await p.evaluate(() => window.copied), clean)
+      if (i === 2) await snap('terminal')
+      await tool.locator('summary').click()
+    }
+    console.log('ANSI logs, process status, plain clipboard and literal markup OK')
     await group('/other').locator('.session').click()
     await p.locator('.workspaceCrumb[title="/other"]').waitFor()
     console.log('Workspace grouping, search, add, validation and reopen OK')
@@ -213,8 +359,21 @@ const serve = async (r) => {
       { action: 'switch', model: 'a', devices: [0], instance: 'test-server', confirmed: true },
     ])
     console.log('Model library, eligibility and confirmation checks OK')
+    await p.getByText('Statistics', { exact: true }).first().click()
+    const midnight = p.locator('.traffic .plot text').filter({ hasText: /^00:00$/ })
+    await midnight.waitFor()
+    await midnight.locator('..').locator('rect').first().hover()
+    await p.locator('.traffic .tip b').getByText('00:00 GMT+8', { exact: true }).waitFor()
+    await snap('local-time')
+    await p.getByRole('button', { name: '7 days', exact: true }).click()
+    await p
+      .locator('.traffic .plot text')
+      .filter({ hasText: /^Jan 1$/ })
+      .waitFor()
     await logsOpen()
     await p.locator('.logEntry').first().waitFor()
+    assert.equal(await p.locator('.logEntry time').first().textContent(), '00:00:00')
+    console.log('Token volume axis, tooltip, local date and activity time agree')
     await snap('activity')
     await click('.logEntry[data-kind=inference] summary')
     await p.locator('.logEntry[open] code').waitFor()

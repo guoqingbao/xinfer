@@ -790,9 +790,23 @@ kbd {
 }
 .timeline {
   overflow: auto;
+  overflow-anchor: none;
   flex: 1;
   min-height: 0;
   padding: 18px 26px;
+}
+.timeline [data-saved='true'] {
+  animation: none;
+}
+.historyLoading,
+.loadHistory {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 8px auto 16px;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 12px;
 }
 .timeline > div {
   margin: auto;

@@ -244,7 +244,18 @@ pub(super) async fn add(State(app): State<App>, Json(req): Json<Add>) -> Reply {
 
 // Two servers on different ports may share a profile. Serialize mutations
 // to the same session across processes, leaving unrelated sessions parallel.
-pub(super) fn reserve(data: &Path, id: &str) -> Result<fs::File> {
+pub(super) struct SessionLease(fs::File);
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        // A concurrently spawned process may still hold a duplicate of the
+        // descriptor between fork and exec. Closing our copy alone can leave
+        // the session locked until that process releases its copy.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn reserve(data: &Path, id: &str) -> Result<SessionLease> {
     let key = uuid::Uuid::parse_str(id)
         .context("Invalid session ID")?
         .simple();
@@ -256,7 +267,7 @@ pub(super) fn reserve(data: &Path, id: &str) -> Result<fs::File> {
         .open(data.join("private").join(format!("{key}.lock")))?;
     file.try_lock()
         .context("Session is busy on another server")?;
-    Ok(file)
+    Ok(SessionLease(file))
 }
 
 #[cfg(test)]
@@ -360,6 +371,8 @@ mod tests {
         let guard = reserve(&data, &id)?;
         assert!(reserve(&data, &id).is_err());
         assert!(reserve(&data, "../bad").is_err());
+        #[cfg(unix)]
+        let _inherited = guard.0.try_clone()?;
         drop(guard);
         reserve(&data, &id)?;
         Ok(())

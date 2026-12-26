@@ -14,6 +14,7 @@ license = "MIT"
 [dependencies]
 cap-std = "3.4"
 chrono = "0.4"
+jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 similar = "2.7"
 shlex = "2.0.1"

@@ -157,7 +157,19 @@ export function Review({ revision, close }) {
     </Modal>
   )
 }
-export function Inspector({ session, context, stats, db, refresh, tick, review, close, busy, notify }) {
+export function Inspector({
+  session,
+  context,
+  ready,
+  stats,
+  db,
+  refresh,
+  tick,
+  review,
+  close,
+  busy,
+  notify,
+}) {
   const t = useT(),
     [repo, setRepo] = useState(),
     [error, setError] = useState(''),
@@ -310,7 +322,7 @@ export function Inspector({ session, context, stats, db, refresh, tick, review, 
           </button>
         )}
       </section>
-      <Context context={context} limit={db.limit} />
+      {ready && <Context context={context} limit={db.limit} />}
       <section>
         <KV live={stats.live} />
       </section>

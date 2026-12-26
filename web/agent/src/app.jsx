@@ -1,4 +1,5 @@
-import React, { useState, useRef, useEffect } from 'react'
+import React, { useState, useRef, useEffect, useLayoutEffect } from 'react'
+import { terminalOutput } from './terminal.mjs'
 import { WorkspaceList } from './workspaces'
 import { createRoot } from 'react-dom/client'
 import {
@@ -143,8 +144,9 @@ function Home(prefs) {
   usePoll(
     async (stale) => {
       if (!locked && db) {
-        let r = await api('stats?range=' + range)
-        if (!stale()) setStats(r)
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+        const r = await api('stats?' + new URLSearchParams({ range, tz }))
+        if (!stale()) setStats({ ...r, range })
       }
     },
     locked ? 0 : 2200,
@@ -457,28 +459,66 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
     opts = s || prefs
   const remote = db.executors.find((e) => e.id === opts.executor)
   const [edit, setEdit] = useState(opts)
-  const last = useRef(0),
+  const last = useRef(null),
     box = useRef(),
     area = useRef(),
+    anchor = useRef(null),
     near = useRef(true)
-  const rows = React.useMemo(() => timeline(events), [events])
-  const ctx = events.findLast((e) => e.kind === 'context')?.data
-  const busy = !!job.status || waiting
+  const [savedThrough, setSavedThrough] = useState(null)
+  const [older, setOlder] = useState(false)
+  const [loadingOlder, setLoadingOlder] = useState(false)
+  const [ctx, setContext] = useState(null)
+  const ready = !id || savedThrough !== null
+  const rows = React.useMemo(() => timeline(events, older), [events, older])
+  const busy = !!job.status || waiting || !ready
   const call = (suffix, body, method) => api('sessions/' + id + suffix, body, method)
   async function poll(stale) {
     if (!id) return
-    const data = await call('?after=' + last.current)
+    const initial = last.current === null
+    let data = await call(initial ? '?before=0' : '?after=' + last.current)
     if (stale()) return
-    if (data.events.length) {
-      last.current = data.events.at(-1).id
-      append((list) => [...list, ...data.events])
+    const batch = data.events
+    // Catch up after a suspended tab without painting intermediate job states.
+    while (data.more && data.events.length) {
+      data = await call('?after=' + batch.at(-1).id)
+      if (stale()) return
+      batch.push(...data.events)
     }
-    setJob(data)
+    last.current = batch.at(-1)?.id ?? last.current ?? 0
+    if (initial) {
+      setSavedThrough(last.current)
+      setOlder(!!data.older)
+    }
+    if (batch.length) append((list) => [...list, ...batch])
+    const context = batch.findLast((e) => e.kind === 'context')?.data ?? data.context
+    if (context) setContext(context)
+    setJob({ ...data, events: batch })
   }
   usePoll(poll, id ? (job.status || waiting ? 320 : 1300) : 0, [id])
-  useEffect(() => {
-    if (near.current && box.current) box.current.scrollTop = box.current.scrollHeight
-  }, [events, job.partial, job.approval])
+  async function loadOlder() {
+    if (loadingOlder || !events.length) return
+    setLoadingOlder(true)
+    try {
+      const page = await call('?before=' + events[0].id)
+      const el = box.current
+      if (!el) return
+      anchor.current = el.scrollHeight - el.scrollTop
+      append((list) => [...page.events, ...list])
+      setOlder(!!page.older)
+    } catch (e) {
+      if (box.current) notify(e.message)
+    } finally {
+      setLoadingOlder(false)
+    }
+  }
+  useLayoutEffect(() => {
+    const el = box.current
+    if (!el) return
+    if (anchor.current !== null) {
+      el.scrollTop = el.scrollHeight - anchor.current
+      anchor.current = null
+    } else if (near.current) el.scrollTop = el.scrollHeight
+  }, [events, job.partial, job.approval, job.status])
   const change = async (patch) => {
     if (!s) {
       setPrefs({ ...prefs, ...patch })
@@ -493,7 +533,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
   }
   async function send() {
     const message = draft.trim()
-    if (!message || waiting) return
+    if (!message || waiting || !ready) return
     wait(true)
     let active = id
     try {
@@ -638,7 +678,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
           <button
             aria-label={job.status ? t('Steer', '引导') : t('Send', '发送')}
             className="send"
-            disabled={!draft.trim() || waiting}
+            disabled={!draft.trim() || waiting || !ready}
             onClick={send}
           >
             {job.status ? (
@@ -720,6 +760,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
             </div>
             <div
               className="timeline"
+              aria-busy={!ready}
               ref={box}
               onScroll={(e) => {
                 const el = e.target
@@ -727,12 +768,26 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
               }}
             >
               <div>
+                {!ready && (
+                  <div className="historyLoading">
+                    <LoaderCircle className="spin" />
+                    {t('Loading session…', '正在加载会话…')}
+                  </div>
+                )}
+                {older && (
+                  <button className="loadHistory" onClick={loadOlder} disabled={loadingOlder}>
+                    {loadingOlder ? <LoaderCircle className="spin" /> : <History />}
+                    {t('Load earlier messages', '加载更早的消息')}
+                  </button>
+                )}
                 {rows.map((e, i) => {
                   const { data: d, activity } = e
+                  const saved = e.id <= savedThrough
                   if (e.kind === 'tools')
                     return (
                       <ToolGroup
                         key={e.id}
+                        saved={saved}
                         items={e.items}
                         active={i === rows.length - 1 && !!job.status && !job.partial}
                         approval={job.approval}
@@ -742,13 +797,13 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
                     )
                   if (e.kind === 'user')
                     return (
-                      <div className="user" key={e.id}>
+                      <div className="user" data-saved={saved} key={e.id}>
                         {d.content}
                       </div>
                     )
                   if (e.kind === 'assistant' && d.content?.trim())
                     return (
-                      <div className="answer" key={e.id}>
+                      <div className="answer" data-saved={saved} key={e.id}>
                         <div className="inline byline">
                           <Logo />
                           xInfer <time>{timestamp(e.ts)}</time>
@@ -813,7 +868,9 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
             refresh,
             stats,
             context: ctx,
-            tick: events.filter((e) => e.kind === 'tool' || e.kind === 'git').length,
+            ready,
+            tick: events.findLast((e) => e.id > savedThrough && (e.kind === 'tool' || e.kind === 'git'))
+              ?.id,
             review,
             busy,
             notify,
@@ -937,7 +994,7 @@ function Revision({ result, review }) {
   )
 }
 
-function ToolGroup({ items, active, approval, decision, review }) {
+function ToolGroup({ items, saved, active, approval, decision, review }) {
   const t = useT()
   const [expanded, toggle] = useState(false)
   const last = items.at(-1)
@@ -957,7 +1014,7 @@ function ToolGroup({ items, active, approval, decision, review }) {
         ? t('Interrupted', '已中断')
         : t('Tool activity', '工具记录')
   return (
-    <div className={'toolgroup' + (active ? ' livegroup' : '')}>
+    <div className={'toolgroup' + (active ? ' livegroup' : '')} data-saved={saved}>
       <button className="grouphead" aria-expanded={expanded} onClick={() => toggle(!expanded)}>
         {waiting ? <ShieldCheck /> : active ? <LoaderCircle className="spin" /> : <Terminal />}
         <strong>{label}</strong>
@@ -1090,6 +1147,38 @@ function ApprovalButtons({ decision }) {
     </div>
   )
 }
+function ToolOutput({ name, args, result }) {
+  const t = useT()
+  const terminal = ['run', 'start_process', 'process_status', 'stop_process'].includes(name)
+  const { text, runs } = React.useMemo(() => {
+    const raw = result.output ?? ''
+    return terminal || /[\x1b\x9b\x9d]/.test(raw) ? terminalOutput(raw) : { text: raw }
+  }, [terminal, result.output])
+  return (
+    <div className="tooloutput">
+      <div className="row">
+        <strong>{t('Result', '返回结果')}</strong>
+        <CopyButton text={text} />
+      </div>
+      {name === 'read_file' && args.path?.endsWith('.md') && !result.error ? (
+        <Markdown text={text} />
+      ) : name === 'git' && args.action === 'diff' ? (
+        <Diff diff={text} />
+      ) : runs ? (
+        <pre className="terminal">
+          {runs.map((run, i) => (
+            <span key={i} style={run.style}>
+              {run.text}
+            </span>
+          ))}
+        </pre>
+      ) : (
+        <pre>{text}</pre>
+      )}
+    </div>
+  )
+}
+
 function Tool({ d, result, approval, decision, review, busy, approved, scope }) {
   const [open, setOpen] = useState(false)
   const t = useT(),
@@ -1148,21 +1237,7 @@ function Tool({ d, result, approval, decision, review, busy, approved, scope }) 
               .join('\n\n')}
           </pre>
         )}
-        {open && result && (
-          <div className="tooloutput">
-            <div className="row">
-              <strong>{t('Result', '返回结果')}</strong>
-              <CopyButton text={result.output} />
-            </div>
-            {name === 'read_file' && args.path?.endsWith('.md') && !result.error ? (
-              <Markdown text={result.output} />
-            ) : name === 'git' && args.action === 'diff' ? (
-              <Diff diff={result.output} />
-            ) : (
-              <pre className={shell ? 'terminal' : ''}>{result.output}</pre>
-            )}
-          </div>
-        )}
+        {open && result && <ToolOutput name={name} args={args} result={result} />}
       </details>
       {approval && (
         <div className="permission">

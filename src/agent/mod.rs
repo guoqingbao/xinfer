@@ -368,12 +368,23 @@ async fn create(State(app): State<App>, Json(c): Json<Create>) -> Reply {
     Ok(Json(json!(s)))
 }
 #[derive(Deserialize)]
-struct After {
+struct EventQuery {
     #[serde(default)]
     after: i64,
+    before: Option<i64>,
 }
-async fn events(State(app): State<App>, Param(id): Param<String>, Query(q): Query<After>) -> Reply {
-    let events = app.db.events(&id, q.after)?;
+async fn events(
+    State(app): State<App>,
+    Param(id): Param<String>,
+    Query(q): Query<EventQuery>,
+) -> Reply {
+    let (events, older, context) = if let Some(before) = q.before {
+        ensure!(before >= 0 && q.after == 0, "Invalid history cursor");
+        app.db.events_before(&id, before)?
+    } else {
+        (app.db.events(&id, q.after)?, false, None)
+    };
+    let more = q.before.is_none() && events.len() == store::EVENT_PAGE;
     // Never hold the jobs lock while waiting on inference. Steering can
     // replace the request in between, so match the sequence again below.
     let seq = app
@@ -394,7 +405,7 @@ async fn events(State(app): State<App>, Param(id): Param<String>, Query(q): Quer
         });
     let job = jobs.get(&id);
     Ok(Json(json!({
-        "events":events, "decode_tps":decode_tps,
+        "events":events, "older":older, "context":context, "more":more, "decode_tps":decode_tps,
         "partial":job.map(|j|&j.partial), "status":job.map(|j|&j.status),
         "approval":job.and_then(|j|j.approval.as_ref().map(|p|&p.0))
     })))

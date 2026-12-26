@@ -1,6 +1,8 @@
 use super::*;
 use parking_lot::Mutex;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+
+pub(super) const EVENT_PAGE: usize = 128;
 
 pub(super) struct Store(pub Mutex<Connection>);
 
@@ -120,18 +122,74 @@ impl Store {
         )?;
         Ok(())
     }
+    fn event_row(row: &rusqlite::Row<'_>) -> Result<Value> {
+        Ok(json!({"id":row.get::<_,i64>(0)?,"ts":row.get::<_,i64>(1)?,
+            "kind":row.get::<_,String>(2)?,
+            "data":serde_json::from_str::<Value>(&row.get::<_,String>(3)?)?}))
+    }
+
+    // Forward cursor used by live polling and existing API clients.
     pub fn events(&self, id: &str, after: i64) -> Result<Vec<Value>> {
         let db = self.0.lock();
         let mut stmt = db.prepare(
-            "SELECT id,ts,kind,data FROM events WHERE session=? AND id>? ORDER BY id LIMIT 128",
+            "SELECT id,ts,kind,data FROM events WHERE session=? AND id>? ORDER BY id LIMIT ?",
         )?;
-        let mut rows = stmt.query(params![id, after])?;
+        let mut rows = stmt.query(params![id, after, EVENT_PAGE])?;
         let mut out = vec![];
         while let Some(row) = rows.next()? {
-            out.push(json!({"id":row.get::<_,i64>(0)?,"ts":row.get::<_,i64>(1)?,"kind":row.get::<_,String>(2)?,
-              "data":serde_json::from_str::<Value>(&row.get::<_,String>(3)?)?}));
+            out.push(Self::event_row(row)?);
         }
         Ok(out)
+    }
+
+    // Open at the newest events (before=0), then page backwards by exclusive ID.
+    // Read one extra row to distinguish a full page from the start of history.
+    pub fn events_before(
+        &self,
+        id: &str,
+        before: i64,
+    ) -> Result<(Vec<Value>, bool, Option<Value>)> {
+        let db = self.0.lock();
+        let mut stmt = db.prepare(
+            "SELECT id,ts,kind,data FROM events WHERE session=? AND id<? ORDER BY id DESC LIMIT ?",
+        )?;
+        let bound = if before == 0 { i64::MAX } else { before };
+        let mut rows = stmt.query(params![id, bound, EVENT_PAGE + 1])?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next()? {
+            events.push(Self::event_row(row)?);
+        }
+        let older = events.len() > EVENT_PAGE;
+        if older {
+            events.pop();
+        }
+        events.reverse();
+        if older {
+            // Prefer a complete turn. For a single very long turn keep the
+            // bounded page but leave orphaned decisions/results with their call.
+            let skip = events
+                .iter()
+                .position(|e| e["kind"] == "user")
+                .unwrap_or_else(|| {
+                    events
+                        .iter()
+                        .take_while(|e| e["kind"] == "decision" || e["kind"] == "tool")
+                        .count()
+                });
+            if skip < events.len() {
+                events.drain(..skip);
+            }
+        }
+        // An interrupted or tool-heavy turn can push the most recent context
+        // outside this page. Never make the UI replay the rest to recover it.
+        let context = if before == 0 && older && !events.iter().any(|e| e["kind"] == "context") {
+            db.query_row("SELECT data FROM events WHERE session=? AND kind='context' AND id<? ORDER BY id DESC LIMIT 1",
+                params![id, events[0]["id"].as_i64()], |r| r.get::<_, String>(0))
+                .optional()?.map(|raw| serde_json::from_str(&raw)).transpose()?
+        } else {
+            None
+        };
+        Ok((events, older, context))
     }
     // Only complete model turns are replayed. Interrupted tool calls are never re-executed.
     pub fn history(&self, id: &str) -> Result<Vec<Value>> {

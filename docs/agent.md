@@ -43,6 +43,8 @@ Use **Pause** to freeze the list. Loading **Older events** also pauses live upda
 
 The **Workspaces** sidebar groups saved sessions by project folder. The initial folder is the current directory or the one passed to `--agent-root`. Starting from another directory adds it to the same list. Use **Add workspace** (the folder with a plus) to register an existing absolute directory on the server. Expand a folder to reopen a session, use its **+** to start one there, or search by path or session title.
 
+Reopening a session shows the latest messages and context immediately. Choose **Load earlier messages** at the top of the conversation to read older history.
+
 Each local session keeps its original workspace and working directory, including for Git and background processes. If a folder goes missing, you can still read its history. Restore the folder before running tools. Remote sessions use the paired executor's directory. When you enable executor sharing, only the initial workspace is shared.
 
 ## Sessions and actions
@@ -92,7 +94,7 @@ On startup the default profile imports each older `xinfer/agent-<api-port>/priva
 
 The private directory must be owner-only on Unix. Protect SQLite WAL files and backups too. Delete individual sessions from session settings. Usage aggregates persist and the activity log retains approximately 10,000 entries. Monitor disk usage.
 
-- Traffic uses UTC hours, days, Monday-based weeks and calendar months. The current bucket is partial. The hit rate divides reused input tokens by all input tokens.
+- Token volume and the overview totals use the browser’s local time zone, matching the activity log. Weeks begin on Monday and months begin on the first day. The current interval is partial. Hourly tooltips show the local offset to distinguish repeated hours when daylight saving time ends. The hit rate divides reused input tokens by all input tokens.
 - Prefill uses uncached prompt tokens divided by request time to first token, including queue time. Decode excludes the first token. Aggregate rates are weighted by request duration. Active rates and hardware readings are live snapshots. The UI reports telemetry dropped if the bounded queue fills or storage fails.
 - Global KV counts are token slots shared across all requests. Prefix cache is part of occupied capacity. Session context totals and hits come from the latest inference usage. Category sizes are tokenizer estimates adjusted for template serialization.
 - Weight size sums model files on disk. CPU process ranking uses CPU usage. NVIDIA GPU ranking uses process VRAM reported by `nvidia-smi`. The hardware view covers visible host devices. Missing GPU telemetry is shown as unavailable.

@@ -1,6 +1,7 @@
 //! Keep database and system calls off the forward-pass thread.
 use super::*;
 use axum::middleware::Next;
+use jiff::{tz::TimeZone, Timestamp, ToSpan};
 use rusqlite::params;
 use std::collections::VecDeque;
 use std::sync::{
@@ -212,62 +213,83 @@ pub(crate) async fn observe_api(
 #[derive(Deserialize)]
 pub(super) struct StatsQuery {
     range: String,
+    tz: Option<String>,
 }
 pub(super) async fn stats(State(app): State<App>, Query(q): Query<StatsQuery>) -> Reply {
-    let series = history(&app.db, &app.model, &q.range, now())?;
+    let zone =
+        q.tz.as_deref()
+            .map(TimeZone::get)
+            .transpose()
+            .context("Invalid time zone")?
+            .unwrap_or(TimeZone::UTC);
+    let series = history(&app.db, &app.model, &q.range, now(), zone)?;
     let live = app.engine.read().agent_snapshot();
     Ok(Json(
         json!({"series":series,"live":live,"hardware":app.hardware.read().clone(),
        "weights":app.weights,"dropped":app.rec.dropped.load(Ordering::Relaxed)}),
     ))
 }
-fn history(db: &Store, model: &str, range: &str, ts: i64) -> Result<Vec<Value>> {
-    use chrono::{DateTime, Datelike, Months, TimeDelta, Utc};
-    let today = DateTime::<Utc>::from_timestamp_millis(ts)
-        .context("Invalid date")?
-        .date_naive();
-    let start_of_week = today - TimeDelta::days(today.weekday().num_days_from_monday().into());
-    let start_of_month = today.with_day(1).unwrap();
-    let (step, n) = match range {
-        "day" => (3600000i64, 24),
-        "week" => (86400000, 7),
-        "month" => (86400000, 30),
-        "weeks" => (604800000, 12),
-        "months" => (0, 12),
+fn bucket_starts(range: &str, ts: i64, zone: TimeZone) -> Result<Vec<i64>> {
+    let local = Timestamp::from_millisecond(ts)?.to_zoned(zone.clone());
+    if range == "day" {
+        // Count elapsed hours, retaining both occurrences of a repeated hour.
+        // Align to the local clock even in zones with fractional-hour offsets.
+        const HOUR: i64 = 3_600_000;
+        let offset = i64::from(local.offset().seconds()) * 1000;
+        let hour = ts - (ts + offset).rem_euclid(HOUR);
+        return Ok((0..24).rev().map(|ago| hour - ago * HOUR).collect());
+    }
+    let today = local.date();
+    let (start, step, count) = match range {
+        "week" => (today, 1.day(), 7),
+        "month" => (today, 1.day(), 30),
+        "weeks" => (
+            today.checked_sub(today.weekday().to_monday_zero_offset().days())?,
+            1.week(),
+            12,
+        ),
+        "months" => (today.first_of_month(), 1.month(), 12),
         _ => anyhow::bail!("Invalid period"),
     };
-    let midnight =
-        |d: chrono::NaiveDate| d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis();
-    let mut data:Vec<_>=(0..n).rev().map(|ago|{
-        let ts=match range{
-            "months"=>midnight(start_of_month-Months::new(ago as u32)),
-            "weeks"=>midnight(start_of_week)-ago*step,
-            _=>ts/step*step-ago*step,
-        };
-        json!({"ts":ts,"input":0,"output":0,"cached":0,"requests":0,"prefill":0,"decode":0,"decoded":0})
-    }).collect();
-    let start = data[0]["ts"].as_i64().unwrap();
-    let db = db.0.lock();
-    let mut stmt = db.prepare(
-        "SELECT CASE WHEN ?2=0 THEN
-         (strftime('%Y',ts/1000,'unixepoch')-strftime('%Y',?1/1000,'unixepoch'))*12+
-         strftime('%m',ts/1000,'unixepoch')-strftime('%m',?1/1000,'unixepoch')
-         ELSE (ts-?1)/?2 END,
-        sum(input),sum(output),sum(cached),sum(requests),sum(prefill),sum(decode),sum(decoded)
-        FROM usage WHERE model=?3 AND ts>=?1 AND ts<=?4 GROUP BY 1",
-    )?;
-    let mut rows = stmt.query(params![start, step, model, ts])?;
-    while let Some(row) = rows.next()? {
-        let item = &mut data[row.get::<_, usize>(0)?];
-        for (i, key) in [
-            "input", "output", "cached", "requests", "prefill", "decode", "decoded",
-        ]
-        .iter()
-        .enumerate()
-        {
-            item[*key] = json!(row.get::<_, i64>(i + 1)?);
+    // Resolve each midnight separately. Calendar days can have 23 or 25 hours.
+    (0..count)
+        .rev()
+        .map(|ago| {
+            let date = start.checked_sub(step.checked_mul(ago)?)?;
+            Ok(date.to_zoned(zone.clone())?.timestamp().as_millisecond())
+        })
+        .collect()
+}
+
+fn history(db: &Store, model: &str, range: &str, ts: i64, zone: TimeZone) -> Result<Vec<Value>> {
+    let starts = bucket_starts(range, ts, zone)?;
+    // Read one snapshot and use the (model, ts) index for each half-open range.
+    let mut db = db.0.lock();
+    let tx = db.transaction()?;
+    let mut data = Vec::with_capacity(starts.len());
+    {
+        let mut stmt = tx.prepare(
+            "SELECT sum(input),sum(output),sum(cached),sum(requests),sum(prefill),sum(decode),sum(decoded)
+             FROM usage WHERE model=?1 AND ts>=?2 AND ts<?3",
+        )?;
+        for (i, &start) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).copied().unwrap_or(ts + 1);
+            let item = stmt.query_row(params![model, start, end], |row| {
+                let mut item = json!({"ts": start});
+                for (col, key) in [
+                    "input", "output", "cached", "requests", "prefill", "decode", "decoded",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    item[*key] = json!(row.get::<_, Option<i64>>(col)?.unwrap_or_default());
+                }
+                Ok(item)
+            })?;
+            data.push(item);
         }
     }
+    tx.commit()?;
     Ok(data)
 }
 #[derive(Deserialize)]
@@ -364,6 +386,63 @@ mod tests {
     }
 
     #[test]
+    fn local_midnight_groups_usage_by_the_viewers_calendar() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"))?;
+        // Midnight on Monday, January 1 in Shanghai is still Sunday in UTC.
+        let ts = "2023-12-31T16:00:00Z"
+            .parse::<Timestamp>()?
+            .as_millisecond();
+        for time in [ts - 60_000, ts] {
+            db.0.lock().execute(
+                "INSERT INTO usage VALUES(?, 'q', 1, 10, 2, 5, 100, 50, 1)",
+                [time],
+            )?;
+        }
+        for range in ["week", "month", "weeks", "months"] {
+            let local = history(&db, "q", range, ts, TimeZone::get("Asia/Shanghai")?)?;
+            let utc = history(&db, "q", range, ts, TimeZone::UTC)?;
+            assert_eq!(local.last().unwrap()["ts"], ts);
+            assert_eq!(local.last().unwrap()["input"], 10);
+            assert_eq!(local[local.len() - 2]["input"], 10);
+            assert_eq!(utc.last().unwrap()["input"], 20);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_buckets_follow_dst_and_fractional_offsets() -> Result<()> {
+        let ny = TimeZone::get("America/New_York")?;
+        for (date, hours) in [("2024-03-11T05:00:00Z", 23), ("2024-11-04T06:00:00Z", 25)] {
+            let ts = date.parse::<Timestamp>()?.as_millisecond();
+            let days = bucket_starts("week", ts, ny.clone())?;
+            assert_eq!(days[6] - days[5], hours * 3_600_000);
+        }
+        let ts = "2024-11-03T06:35:00Z"
+            .parse::<Timestamp>()?
+            .as_millisecond();
+        let hours = bucket_starts("day", ts, ny.clone())?;
+        assert_eq!(hours.len(), 24);
+        assert_eq!(hours[23] - hours[22], 3_600_000);
+        for &hour in &hours[22..] {
+            assert_eq!(
+                Timestamp::from_millisecond(hour)?
+                    .to_zoned(ny.clone())
+                    .hour(),
+                1
+            );
+        }
+        let kathmandu = TimeZone::get("Asia/Kathmandu")?;
+        let hours = bucket_starts("day", ts, kathmandu.clone())?;
+        assert_eq!(
+            Timestamp::from_millisecond(hours[23])?
+                .to_zoned(kathmandu)
+                .minute(),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
     fn calendar_buckets_keep_models_separate() -> Result<()> {
         let db = Store::open(Path::new(":memory:"))?;
         let ts = chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z")?.timestamp_millis();
@@ -383,7 +462,7 @@ mod tests {
             )?;
         }
         for range in ["day", "week", "month", "weeks", "months"] {
-            let v = history(&db, "q", range, ts)?;
+            let v = history(&db, "q", range, ts, TimeZone::UTC)?;
             let last = v.last().unwrap();
             assert_eq!(last["requests"], 2);
             assert_eq!(last["decoded"], 16);
