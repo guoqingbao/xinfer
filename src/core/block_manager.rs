@@ -1,5 +1,8 @@
 // src/core/block_manager.rs
-use super::prefix_cache::{PrefixCache, PrefixCacheConfig, PrefixCacheUpdate, PrefixMatch};
+use super::kv_swap::CpuOffloadEntry;
+use super::prefix_cache::{
+    max_reusable_blocks, PrefixCache, PrefixCacheConfig, PrefixCacheUpdate, PrefixMatch,
+};
 use super::runner::RunnerType;
 use super::sequence::{Sequence, SequenceStatus};
 use crate::def_broadcast_message_to_runners;
@@ -53,6 +56,12 @@ pub struct BlockManager {
     mamba_prefix_hashes_by_block: HashMap<usize, HashSet<u64>>,
     mamba_prefix_block_by_hash: HashMap<u64, usize>,
     valid_mamba_prefix_hashes: HashSet<u64>,
+    /// CPU copies of evicted prefix-cache blocks keyed by trie hash.
+    cpu_offload_entries: HashMap<u64, CpuOffloadEntry>,
+    /// Trie hashes in LRU order (front = oldest) for CPU offload tier eviction.
+    cpu_offload_lru: VecDeque<(u64, u64)>,
+    cpu_offload_lru_ids: HashMap<u64, u64>,
+    cpu_offload_epoch: u64,
 }
 
 impl BlockManager {
@@ -118,6 +127,10 @@ impl BlockManager {
             mamba_prefix_hashes_by_block: HashMap::new(),
             mamba_prefix_block_by_hash: HashMap::new(),
             valid_mamba_prefix_hashes: HashSet::new(),
+            cpu_offload_entries: HashMap::new(),
+            cpu_offload_lru: VecDeque::new(),
+            cpu_offload_lru_ids: HashMap::new(),
+            cpu_offload_epoch: 0,
         }
     }
 
@@ -223,8 +236,15 @@ impl BlockManager {
     ) -> (usize, usize) {
         let matched = self.reusable_prefix(seq);
         let prompt = seq.num_blocks().saturating_sub(matched.matched_blocks);
-        let evicted =
-            self.evict_until_free(prompt.saturating_add(decode_blocks), matched.last_hash);
+        // The CPU copies of this request's prefix must survive the trimming
+        // of the GPU trie below, otherwise the request loses the blocks it
+        // could have restored from the CPU tier.
+        let protected = self.prefix_protect_trie_hashes_for_seq(seq);
+        let evicted = self.evict_until_free(
+            prompt.saturating_add(decode_blocks),
+            matched.last_hash,
+            &protected,
+        );
         (prompt, evicted)
     }
 
@@ -404,7 +424,15 @@ impl BlockManager {
         seq: &mut Sequence,
         prefix_cache: &mut PrefixCache,
     ) -> Result<()> {
-        let tokens = &seq.token_ids;
+        // The prompt tokens are copied so the CPU offload tier can inspect the
+        // token blocks while `seq` is borrowed mutably.
+        let token_ids = seq.token_ids.clone();
+        let tokens = &token_ids[..];
+        let (seed, seed_block) = seq
+            .images
+            .as_ref()
+            .map(|img| Self::image_seed_and_block(img, tokens, self.block_size))
+            .unwrap_or((None, None));
         let (raw_matched_blocks, hit) = self.match_for_sequence(prefix_cache, seq);
         let PrefixMatch {
             matched_blocks,
@@ -435,7 +463,7 @@ impl BlockManager {
         if self.free_block_ids.len() < seq.num_blocks().saturating_sub(matched_blocks) {
             candle_core::bail!("Insufficient free KV blocks for uncached prompt suffix");
         }
-        let cached_tokens = matched_blocks * self.block_size;
+        let mut cached_tokens = matched_blocks * self.block_size;
         seq.mamba_prefix_warmup_tokens = None;
         if self.mamba_prefix_enabled && raw_matched_blocks > matched_blocks {
             let raw_cached_tokens = raw_matched_blocks * self.block_size;
@@ -494,6 +522,19 @@ impl BlockManager {
             );
         }
 
+        // The GPU trie only holds the blocks that were not evicted. Extend the
+        // match into the CPU offload tier and promote the copies that are
+        // still parked there.
+        let matched_blocks = self.extend_prefix_from_offload(
+            prefix_cache,
+            seq,
+            tokens,
+            seed,
+            seed_block,
+            matched_blocks,
+        );
+        cached_tokens = matched_blocks * self.block_size;
+
         seq.num_cached_tokens = cached_tokens;
         seq.prefix_hit_tokens = cached_tokens;
 
@@ -512,6 +553,567 @@ impl BlockManager {
         }
 
         Ok(())
+    }
+
+    /// Tokens of the `full_blocks`-th full block of `tokens`.
+    fn tokens_for_full_block<'a>(&self, tokens: &'a [u32], full_blocks: usize) -> Option<&'a [u32]> {
+        if full_blocks == 0 {
+            return None;
+        }
+        let start = (full_blocks - 1).saturating_mul(self.block_size);
+        let end = start.checked_add(self.block_size)?;
+        tokens.get(start..end)
+    }
+
+    /// Does the CPU offload tier still hold a copy of the given block?
+    fn cpu_offload_entry_matches(&self, trie_hash: u64, tokens: &[u32], full_blocks: usize) -> bool {
+        let Some(entry) = self.cpu_offload_entries.get(&trie_hash) else {
+            return false;
+        };
+        let Some(block_tokens) = self.tokens_for_full_block(tokens, full_blocks) else {
+            return false;
+        };
+        entry.content_hash == PrefixCache::content_fingerprint_for_tokens(block_tokens)
+    }
+
+    /// Trie hashes of the first `full_blocks` blocks of the request prefix.
+    fn prefix_hashes_for_blocks(
+        &self,
+        prefix_cache: &PrefixCache,
+        tokens: &[u32],
+        seed: Option<u64>,
+        seed_block: Option<usize>,
+        full_blocks: usize,
+    ) -> HashSet<u64> {
+        prefix_cache
+            .hashes_for_tokens_with_seed(tokens, seed, seed_block)
+            .into_iter()
+            .take(full_blocks)
+            .collect()
+    }
+
+    /// Trie hashes of the whole request prefix. They shield the CPU offload
+    /// copies of the incoming request from the CPU tier LRU eviction.
+    pub fn prefix_protect_trie_hashes_for_seq(&mut self, seq: &Sequence) -> HashSet<u64> {
+        let Some(prefix_cache) = self.prefix_cache.as_ref() else {
+            return HashSet::new();
+        };
+        if !prefix_cache.enabled() {
+            return HashSet::new();
+        }
+        let full_blocks = seq.token_ids.len() / self.block_size;
+        if full_blocks == 0 {
+            return HashSet::new();
+        }
+        let (seed, seed_block) = seq
+            .images
+            .as_ref()
+            .map(|img| Self::image_seed_and_block(img, &seq.token_ids, self.block_size))
+            .unwrap_or((None, None));
+        prefix_cache
+            .hashes_for_tokens_with_seed(&seq.token_ids, seed, seed_block)
+            .into_iter()
+            .take(full_blocks)
+            .collect()
+    }
+
+    /// Is the hybrid snapshot of this trie hash usable right now?
+    fn mamba_prefix_hash_usable(&mut self, seq_id: usize, trie_hash: u64) -> bool {
+        if !self.mamba_prefix_enabled {
+            return true;
+        }
+        if !self.valid_mamba_prefix_hashes.contains(&trie_hash) {
+            return false;
+        }
+        match self.try_has_mamba_prefix_state(trie_hash) {
+            Ok(true) => true,
+            Ok(false) => {
+                self.invalidate_mamba_prefix_hash(trie_hash);
+                false
+            }
+            Err(e) => {
+                crate::log_warn!(
+                    "Failed to query mamba prefix state for seq {} hash {}: {}",
+                    seq_id,
+                    trie_hash,
+                    e
+                );
+                false
+            }
+        }
+    }
+
+    /// Publish a restored prefix (GPU trie blocks plus freshly promoted CPU
+    /// blocks) back into the trie. The restored blocks must not be evicted by
+    /// this very insert, so they are passed as the skip set.
+    fn insert_promoted_prefix_path(
+        &mut self,
+        prefix_cache: &mut PrefixCache,
+        seq: &Sequence,
+        tokens: &[u32],
+        seed: Option<u64>,
+        seed_block: Option<usize>,
+        full_blocks: usize,
+    ) {
+        if full_blocks == 0 || seq.block_table.len() < full_blocks {
+            return;
+        }
+        let block_ids: Vec<usize> = seq.block_table[..full_blocks]
+            .iter()
+            .map(|&b| b as usize)
+            .collect();
+        let skip_block_ids: HashSet<usize> = block_ids.iter().copied().collect();
+        let protected_hashes =
+            self.prefix_hashes_for_blocks(prefix_cache, tokens, seed, seed_block, full_blocks);
+        let PrefixCacheUpdate {
+            inserted,
+            evicted_detailed,
+            ..
+        } = prefix_cache.insert_prefix_with_seed_skip(
+            &tokens[..full_blocks * self.block_size],
+            &block_ids,
+            seed,
+            seed_block,
+            &skip_block_ids,
+        );
+        for block_id in inserted {
+            self.increment_block_ref(block_id);
+        }
+        self.apply_prefix_evictions(&evicted_detailed, &protected_hashes);
+    }
+
+    /// Extend the prefix match into the CPU offload tier: blocks that were
+    /// evicted from the GPU trie but kept on CPU are promoted back onto the
+    /// GPU and re-published into the trie.
+    fn extend_prefix_from_offload(
+        &mut self,
+        prefix_cache: &mut PrefixCache,
+        seq: &mut Sequence,
+        tokens: &[u32],
+        seed: Option<u64>,
+        seed_block: Option<usize>,
+        matched_blocks: usize,
+    ) -> usize {
+        // A fully cached, block-aligned prompt has no token left to drive
+        // prefill and sampling. Leave its last block for normal execution.
+        let mut full_blocks = max_reusable_blocks(tokens.len(), self.block_size);
+        let original_matched_blocks = matched_blocks;
+        if full_blocks <= matched_blocks {
+            return matched_blocks;
+        }
+        let hashes = prefix_cache.hashes_for_tokens_with_seed(tokens, seed, seed_block);
+        if hashes.len() < full_blocks {
+            return matched_blocks;
+        }
+        let mut matched_blocks = matched_blocks;
+        if self.mamba_prefix_enabled {
+            // KV blocks between snapshots can be reused only if a compatible
+            // Mamba state exists at the final reuse boundary.
+            let mut snapshot_candidates = Vec::new();
+            for i in matched_blocks..full_blocks {
+                let hash = hashes[i];
+                let available = prefix_cache.block_id_for_hash(hash).is_some()
+                    || self.cpu_offload_entry_matches(hash, tokens, i + 1);
+                if !available {
+                    break;
+                }
+                if self.valid_mamba_prefix_hashes.contains(&hash) {
+                    snapshot_candidates.push(i);
+                }
+            }
+            full_blocks = snapshot_candidates
+                .into_iter()
+                .rev()
+                .find(|&i| self.mamba_prefix_hash_usable(seq.id, hashes[i]))
+                .map_or(matched_blocks, |i| i + 1);
+        }
+        let mut gpu_reattached = 0usize;
+        let mut total_promoted = 0usize;
+        while matched_blocks < full_blocks {
+            let Some(&trie_hash) = hashes.get(matched_blocks) else {
+                break;
+            };
+            // Blocks still in the GPU trie (not offloaded) — re-attach without using CPU.
+            if let Some(block_id) = prefix_cache.block_id_for_hash(trie_hash) {
+                if let Some(entry) = self.take_cpu_offload_entry(trie_hash) {
+                    self.free_cpu_block_ids.push_back(entry.cpu_block_id);
+                }
+                self.increment_block_ref(block_id);
+                seq.block_table.push(block_id as u32);
+                matched_blocks += 1;
+                gpu_reattached += 1;
+                continue;
+            }
+            if !self.cpu_offload_entry_matches(trie_hash, tokens, matched_blocks + 1) {
+                break;
+            }
+            // Batch-promote consecutive CPU-offloaded blocks.
+            let mut promotions = Vec::new();
+            let mut probe = matched_blocks;
+            while probe < full_blocks {
+                let Some(&hash) = hashes.get(probe) else {
+                    break;
+                };
+                if prefix_cache.block_id_for_hash(hash).is_some() {
+                    break;
+                }
+                if !self.cpu_offload_entry_matches(hash, tokens, probe + 1) {
+                    break;
+                }
+                let Some(gpu_block_id) = self.free_block_ids.pop_front() else {
+                    break;
+                };
+                self.allocate_block(gpu_block_id);
+                promotions.push((hash, gpu_block_id));
+                probe += 1;
+            }
+            if promotions.is_empty() {
+                break;
+            }
+            let gpu_blocks: Vec<u32> = promotions.iter().map(|(_, g)| *g as u32).collect();
+            match self.promote_offloaded_prefix_batch(&promotions) {
+                Ok(promoted) if promoted > 0 => {
+                    for &(trie_hash, gpu_block_id) in promotions.iter().take(promoted) {
+                        self.relocate_mamba_prefix_after_promote(trie_hash, gpu_block_id);
+                    }
+                    seq.block_table
+                        .extend(gpu_blocks.iter().take(promoted).copied());
+                    matched_blocks += promoted;
+                    total_promoted += promoted;
+                    self.insert_promoted_prefix_path(
+                        prefix_cache,
+                        seq,
+                        tokens,
+                        seed,
+                        seed_block,
+                        matched_blocks,
+                    );
+                    if promoted < promotions.len() {
+                        for &gpu_block_id in gpu_blocks.iter().skip(promoted) {
+                            self.decrement_block_ref(gpu_block_id as usize);
+                        }
+                        break;
+                    }
+                }
+                _ => {
+                    for (_, gpu_block_id) in promotions {
+                        self.decrement_block_ref(gpu_block_id);
+                    }
+                    break;
+                }
+            }
+        }
+        if self.mamba_prefix_enabled {
+            if matched_blocks < full_blocks {
+                while seq.block_table.len() > original_matched_blocks {
+                    if let Some(block_id) = seq.block_table.pop() {
+                        self.decrement_block_ref(block_id as usize);
+                    }
+                }
+                return original_matched_blocks;
+            }
+            if matched_blocks > original_matched_blocks {
+                seq.mamba_prefix_hash = hashes.get(matched_blocks - 1).copied();
+            }
+        }
+        if gpu_reattached > 0 || total_promoted > 0 {
+            let mut detail = format!(
+                "Extended prefix seq {}: {} GPU trie + {} CPU promoted ({} blocks cached)",
+                seq.id, gpu_reattached, total_promoted, matched_blocks
+            );
+            if total_promoted == 0 && gpu_reattached > 0 {
+                detail.push_str("; CPU tier unused — matched blocks still in GPU trie");
+            }
+            if matched_blocks < full_blocks {
+                detail.push_str(&format!(
+                    "; chain ends at block {}/{}",
+                    matched_blocks, full_blocks
+                ));
+            }
+            crate::log_info!("{}.", detail);
+        }
+        matched_blocks
+    }
+
+    /// Keep mamba snapshot metadata aligned when an offloaded prefix block is
+    /// promoted to a new GPU id.
+    fn relocate_mamba_prefix_after_promote(&mut self, trie_hash: u64, new_block_id: usize) {
+        if !self.mamba_prefix_enabled || !self.valid_mamba_prefix_hashes.contains(&trie_hash) {
+            return;
+        }
+        if let Some(old_block_id) = self
+            .mamba_prefix_block_by_hash
+            .insert(trie_hash, new_block_id)
+        {
+            if old_block_id != new_block_id {
+                if let Some(hashes) = self.mamba_prefix_hashes_by_block.get_mut(&old_block_id) {
+                    hashes.remove(&trie_hash);
+                    if hashes.is_empty() {
+                        self.mamba_prefix_hashes_by_block.remove(&old_block_id);
+                    }
+                }
+            }
+        }
+        self.mamba_prefix_hashes_by_block
+            .entry(new_block_id)
+            .or_default()
+            .insert(trie_hash);
+    }
+
+    fn detach_mamba_prefix_from_gpu(&mut self, trie_hash: u64, old_block_id: usize) {
+        if self.mamba_prefix_block_by_hash.get(&trie_hash) == Some(&old_block_id) {
+            self.mamba_prefix_block_by_hash.remove(&trie_hash);
+            if let Some(hashes) = self.mamba_prefix_hashes_by_block.get_mut(&old_block_id) {
+                hashes.remove(&trie_hash);
+                if hashes.is_empty() {
+                    self.mamba_prefix_hashes_by_block.remove(&old_block_id);
+                }
+            }
+        }
+    }
+
+    /// Evict prefix blocks from GPU: bulk offload where possible, invalidate
+    /// mamba only on true drops.
+    fn apply_prefix_evictions(
+        &mut self,
+        evicted: &[(usize, u64, u64)],
+        protected_trie_hashes: &HashSet<u64>,
+    ) -> usize {
+        if evicted.is_empty() {
+            return 0;
+        }
+        let offload_candidates: Vec<(usize, u64, u64)> = evicted
+            .iter()
+            .filter(|(block_id, _, _)| self.blocks[*block_id].ref_count == 1)
+            .copied()
+            .collect();
+        let offloaded_gpu_ids =
+            self.offload_prefix_blocks_batch(&offload_candidates, protected_trie_hashes);
+        let offloaded_set: HashSet<usize> = offloaded_gpu_ids.into_iter().collect();
+
+        for &(block_id, trie_hash, _) in evicted {
+            if offloaded_set.contains(&block_id) {
+                self.detach_mamba_prefix_from_gpu(trie_hash, block_id);
+            }
+        }
+
+        for &(block_id, _, _) in evicted {
+            self.decrement_block_ref(block_id);
+        }
+
+        let mamba_drop: Vec<usize> = evicted
+            .iter()
+            .map(|(block_id, _, _)| *block_id)
+            .filter(|block_id| !offloaded_set.contains(block_id))
+            .collect();
+        self.handle_mamba_prefix_evicted_blocks(&mamba_drop);
+
+        let offloaded = offloaded_set.len();
+        if offloaded > 0 {
+            crate::log_info!(
+                "Offloaded {} of {} evicted prefix cache block(s) to CPU in one transfer.",
+                offloaded,
+                evicted.len()
+            );
+        } else if !offload_candidates.is_empty() {
+            crate::log_warn!(
+                "Evicted {} prefix cache block(s) without CPU offload (CPU swap unavailable or no free CPU blocks).",
+                evicted.len()
+            );
+        }
+        offloaded
+    }
+
+    fn compact_cpu_offload_lru(&mut self) {
+        if self.cpu_offload_lru.len() <= self.cpu_offload_entries.len().max(64) * 4 {
+            return;
+        }
+        self.cpu_offload_lru
+            .retain(|(hash, id)| self.cpu_offload_lru_ids.get(hash) == Some(id));
+    }
+
+    fn insert_cpu_offload_entry(&mut self, entry: CpuOffloadEntry) {
+        let trie_hash = entry.trie_hash;
+        self.cpu_offload_epoch = self.cpu_offload_epoch.wrapping_add(1);
+        let id = self.cpu_offload_epoch;
+        self.cpu_offload_entries.insert(trie_hash, entry);
+        self.cpu_offload_lru_ids.insert(trie_hash, id);
+        self.cpu_offload_lru.push_back((trie_hash, id));
+        self.compact_cpu_offload_lru();
+    }
+
+    fn take_cpu_offload_entry(&mut self, trie_hash: u64) -> Option<CpuOffloadEntry> {
+        self.cpu_offload_lru_ids.remove(&trie_hash);
+        let entry = self.cpu_offload_entries.remove(&trie_hash);
+        self.compact_cpu_offload_lru();
+        entry
+    }
+
+    fn drop_cpu_offload_entry(&mut self, trie_hash: u64) -> Option<CpuOffloadEntry> {
+        let entry = self.take_cpu_offload_entry(trie_hash)?;
+        if self.valid_mamba_prefix_hashes.contains(&trie_hash) {
+            self.invalidate_mamba_prefix_hash(trie_hash);
+        }
+        Some(entry)
+    }
+
+    /// Drop oldest CPU offload copies to free slots (never evicts
+    /// `skip_trie_hashes`).
+    fn evict_cpu_offload_lru(&mut self, count: usize, skip_trie_hashes: &HashSet<u64>) -> usize {
+        let mut evicted = 0usize;
+        let mut protected_pass = 0usize;
+        while evicted < count {
+            let Some((trie_hash, id)) = self.cpu_offload_lru.pop_front() else {
+                break;
+            };
+            if self.cpu_offload_lru_ids.get(&trie_hash) != Some(&id) {
+                continue;
+            }
+            if skip_trie_hashes.contains(&trie_hash) {
+                self.cpu_offload_lru.push_back((trie_hash, id));
+                protected_pass += 1;
+                if protected_pass >= self.cpu_offload_lru.len() {
+                    break;
+                }
+                continue;
+            }
+            protected_pass = 0;
+            if let Some(entry) = self.drop_cpu_offload_entry(trie_hash) {
+                self.free_cpu_block_ids.push_back(entry.cpu_block_id);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    fn ensure_cpu_offload_capacity(
+        &mut self,
+        blocks_needed: usize,
+        skip_trie_hashes: &HashSet<u64>,
+    ) -> usize {
+        const MIN_CPU_BLOCKS_FOR_PREEMPT: usize = 8;
+        let required_free = blocks_needed.saturating_add(MIN_CPU_BLOCKS_FOR_PREEMPT);
+        if self.free_cpu_block_ids.len() >= required_free {
+            return 0;
+        }
+        let deficit = required_free - self.free_cpu_block_ids.len();
+        let evicted = self.evict_cpu_offload_lru(deficit, skip_trie_hashes);
+        if evicted > 0 {
+            crate::log_info!(
+                "Evicted {} CPU offload block(s) via LRU to make room for {} new offload(s).",
+                evicted,
+                blocks_needed
+            );
+        }
+        evicted
+    }
+
+    /// Bulk GPU→CPU copy for evicted prefix-cache blocks (single runner IPC).
+    /// Returns GPU block ids that were successfully offloaded.
+    fn offload_prefix_blocks_batch(
+        &mut self,
+        blocks: &[(usize, u64, u64)],
+        protected_trie_hashes: &HashSet<u64>,
+    ) -> Vec<usize> {
+        if blocks.is_empty() {
+            return Vec::new();
+        }
+        let mut pending = Vec::new();
+        for &(gpu_id, trie_hash, content_hash) in blocks {
+            if self.cpu_offload_entries.contains_key(&trie_hash) {
+                continue;
+            }
+            pending.push((gpu_id, trie_hash, content_hash));
+        }
+        // Reserve headroom for suffix preemption swaps (shares the same CPU pool).
+        const MIN_CPU_BLOCKS_FOR_PREEMPT: usize = 8;
+        if !pending.is_empty() {
+            self.ensure_cpu_offload_capacity(pending.len(), protected_trie_hashes);
+        }
+        let max_offload = self
+            .free_cpu_block_ids
+            .len()
+            .saturating_sub(MIN_CPU_BLOCKS_FOR_PREEMPT);
+        let batch_len = pending.len().min(max_offload);
+        if batch_len == 0 {
+            return Vec::new();
+        }
+        pending.truncate(batch_len);
+
+        let mut mapping = HashMap::with_capacity(batch_len);
+        let mut staged = Vec::with_capacity(batch_len);
+        for (gpu_id, trie_hash, content_hash) in pending {
+            let cpu_bid = match self.free_cpu_block_ids.pop_front() {
+                Some(id) => id,
+                None => break,
+            };
+            mapping.insert(gpu_id, cpu_bid);
+            staged.push((gpu_id, trie_hash, content_hash, cpu_bid));
+        }
+        if mapping.is_empty() {
+            return Vec::new();
+        }
+        if let Err(e) = self.copy_kv_cache(mapping, false) {
+            for (_, _, _, cpu_bid) in staged {
+                self.free_cpu_block_ids.push_back(cpu_bid);
+            }
+            crate::log_warn!("Prefix cache CPU offload failed: {}", e);
+            return Vec::new();
+        }
+        let mut offloaded_gpu_ids = Vec::with_capacity(staged.len());
+        for (gpu_id, trie_hash, content_hash, cpu_bid) in staged {
+            offloaded_gpu_ids.push(gpu_id);
+            self.insert_cpu_offload_entry(CpuOffloadEntry {
+                content_hash,
+                trie_hash,
+                cpu_block_id: cpu_bid,
+            });
+        }
+        offloaded_gpu_ids
+    }
+
+    /// Promote offloaded prefix blocks back to GPU (single runner IPC).
+    fn promote_offloaded_prefix_batch(&mut self, promotions: &[(u64, usize)]) -> Result<usize> {
+        if promotions.is_empty() {
+            return Ok(0);
+        }
+        let mut mapping = HashMap::with_capacity(promotions.len());
+        let mut staged: Vec<CpuOffloadEntry> = Vec::with_capacity(promotions.len());
+        for &(trie_hash, gpu_block_id) in promotions {
+            let Some(entry) = self.take_cpu_offload_entry(trie_hash) else {
+                continue;
+            };
+            mapping.insert(entry.cpu_block_id, gpu_block_id);
+            staged.push(entry);
+        }
+        if mapping.is_empty() {
+            return Ok(0);
+        }
+        let promoted = staged.len();
+        if let Err(e) = self.copy_kv_cache(mapping, true) {
+            for entry in staged {
+                self.insert_cpu_offload_entry(entry);
+            }
+            return Err(e);
+        }
+        for entry in staged {
+            self.free_cpu_block_ids.push_back(entry.cpu_block_id);
+        }
+        Ok(promoted)
+    }
+
+    /// Promote one offloaded prefix block back to a freshly allocated GPU block.
+    pub fn try_promote_offloaded_prefix(
+        &mut self,
+        trie_hash: u64,
+        gpu_block_id: usize,
+    ) -> Result<bool> {
+        let promoted = self.promote_offloaded_prefix_batch(&[(trie_hash, gpu_block_id)])?;
+        Ok(promoted > 0)
+    }
+
+    pub fn offloaded_prefix_blocks(&self) -> usize {
+        self.cpu_offload_entries.len()
     }
 
     pub fn capture_mamba_prefix_state(
@@ -708,16 +1310,15 @@ impl BlockManager {
             .as_ref()
             .map(|img| Self::image_seed_and_block(img, tokens, self.block_size))
             .unwrap_or((None, None));
-        let PrefixCacheUpdate { inserted, evicted } =
-            prefix_cache.insert_prefix_with_seed(tokens, &blocks, seed, seed_block);
+        let PrefixCacheUpdate {
+            inserted,
+            evicted_detailed,
+            ..
+        } = prefix_cache.insert_prefix_with_seed(tokens, &blocks, seed, seed_block);
         for block_id in inserted {
             self.increment_block_ref(block_id);
         }
-        let evicted_blocks = evicted.clone();
-        for block_id in evicted {
-            self.decrement_block_ref(block_id);
-        }
-        self.handle_mamba_prefix_evicted_blocks(&evicted_blocks);
+        self.apply_prefix_evictions(&evicted_detailed, &HashSet::new());
     }
 
     pub fn prefix_cache_enabled(&self) -> bool {
@@ -739,15 +1340,23 @@ impl BlockManager {
     }
 
     pub fn clear_prefix_cache(&mut self) {
-        let Some(prefix_cache) = self.prefix_cache.as_mut() else {
-            return;
+        let evicted = match self.prefix_cache.as_mut() {
+            Some(prefix_cache) => prefix_cache.clear(),
+            None => Vec::new(),
         };
-        let evicted = prefix_cache.clear();
         let evicted_blocks = evicted.clone();
         for block_id in evicted {
             self.decrement_block_ref(block_id);
         }
         self.handle_mamba_prefix_evicted_blocks(&evicted_blocks);
+        for (hash, entry) in std::mem::take(&mut self.cpu_offload_entries) {
+            if self.valid_mamba_prefix_hashes.contains(&hash) {
+                self.invalidate_mamba_prefix_hash(hash);
+            }
+            self.free_cpu_block_ids.push_back(entry.cpu_block_id);
+        }
+        self.cpu_offload_lru.clear();
+        self.cpu_offload_lru_ids.clear();
     }
 
     pub fn evict_prefix_cache_blocks(&mut self, num_blocks: usize) -> usize {
@@ -757,21 +1366,25 @@ impl BlockManager {
         if num_blocks == 0 {
             return 0;
         }
-        let evicted = prefix_cache.evict_blocks(num_blocks);
+        let evicted = prefix_cache.evict_blocks_except_detailed(num_blocks, None);
         let evicted_count = evicted.len();
-        let evicted_blocks = evicted.clone();
-        for block_id in evicted {
-            self.decrement_block_ref(block_id);
+        if evicted_count == 0 {
+            return 0;
         }
-        self.handle_mamba_prefix_evicted_blocks(&evicted_blocks);
+        self.apply_prefix_evictions(&evicted, &HashSet::new());
         evicted_count
     }
 
     pub fn evict_prefix_cache_until_free(&mut self, min_free_blocks: usize) -> usize {
-        self.evict_until_free(min_free_blocks, None)
+        self.evict_until_free(min_free_blocks, None, &HashSet::new())
     }
 
-    fn evict_until_free(&mut self, min_free_blocks: usize, keep: Option<u64>) -> usize {
+    fn evict_until_free(
+        &mut self,
+        min_free_blocks: usize,
+        keep: Option<u64>,
+        protected_trie_hashes: &HashSet<u64>,
+    ) -> usize {
         let mut total_evicted = 0;
         loop {
             if self.free_block_ids.len() >= min_free_blocks {
@@ -781,17 +1394,16 @@ impl BlockManager {
                 let Some(prefix_cache) = self.prefix_cache.as_mut() else {
                     break;
                 };
-                prefix_cache.evict_blocks_except(min_free_blocks - self.free_block_ids.len(), keep)
+                prefix_cache.evict_blocks_except_detailed(
+                    min_free_blocks - self.free_block_ids.len(),
+                    keep,
+                )
             };
             if evicted.is_empty() {
                 break;
             }
             total_evicted += evicted.len();
-            let evicted_blocks = evicted.clone();
-            for block_id in evicted {
-                self.decrement_block_ref(block_id);
-            }
-            self.handle_mamba_prefix_evicted_blocks(&evicted_blocks);
+            self.apply_prefix_evictions(&evicted, protected_trie_hashes);
         }
         total_evicted
     }
@@ -994,7 +1606,9 @@ impl BlockManager {
         {
             if self.prefix_cache_enabled() {
                 let (prefix_blocks, suffix_blocks) = self.split_prefix_suffix(seq);
-                if suffix_blocks == 0 || self.free_cpu_block_ids.len() < suffix_blocks {
+                if suffix_blocks == 0
+                    || self.free_cpu_block_ids.len() + self.cpu_offload_entries.len() < suffix_blocks
+                {
                     return false;
                 }
                 return seq
@@ -1120,6 +1734,11 @@ impl BlockManager {
         let (prefix_blocks, suffix_blocks) = self.split_prefix_suffix(seq);
         if suffix_blocks == 0 {
             candle_core::bail!("Seq {} has no sequence-owned suffix blocks to swap", seq.id);
+        }
+        // The CPU offload tier shares the CPU pool with the preemption swaps.
+        // Drop the oldest offload copies when the pool is too small.
+        if self.free_cpu_block_ids.len() < suffix_blocks {
+            self.ensure_cpu_offload_capacity(suffix_blocks, &HashSet::new());
         }
         if self.free_cpu_block_ids.len() < suffix_blocks {
             candle_core::bail!("Not enough CPU swap blocks for seq {} suffix", seq.id);
