@@ -134,6 +134,9 @@ fn mixed_lora_batch_matches_same_shape_controls() -> Result<()> {
     use xinfer::core::engine::{LLMEngine, GLOBAL_RT};
     use xinfer::utils::chat_template::Message;
 
+    if !common::integration_enabled() {
+        return Ok(());
+    }
     let mut cfg = common::build_econfig();
     assert!(cfg.weight_path.is_some(), "set XINFER_TEST_MODEL_DIR");
     cfg.max_num_seqs = 4;

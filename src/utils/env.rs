@@ -176,3 +176,18 @@ pub fn soft_mask_disabled() -> bool {
             .unwrap_or(false)
     })
 }
+
+/// Master switch for the QoS controller. When true, the controller is active
+/// (measures ITL, suppresses prefill under contention). When false, the
+/// scheduler uses static chunk sizes and FIFO admission (the prior behavior).
+/// Default: true (QoS is on by default; set XINFER_QOS=0 to disable).
+pub const QOS_ENV: &str = "XINFER_QOS";
+static QOS: OnceLock<bool> = OnceLock::new();
+
+pub fn qos_enabled() -> bool {
+    *QOS.get_or_init(|| {
+        env::var(QOS_ENV)
+            .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "FALSE" | "NO"))
+            .unwrap_or(true)
+    })
+}

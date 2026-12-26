@@ -179,6 +179,8 @@ impl EngineBuilder {
             false,
             None, // num_speculative_tokens
             None, // draft_model
+            crate::utils::config::LoraConfig::default(), // lora
+            None, // qos_profile_persist
         );
 
         econfig.lora.adapters = self.lora;

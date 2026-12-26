@@ -3,6 +3,7 @@ use super::runner::RunnerType;
 use super::{
     block_manager::BlockManager,
     prefix_cache::PrefixCacheConfig,
+    qos::{BlockSnapshot, QosController},
     sequence::{Sequence, SequenceStatus},
 };
 use crate::transfer::{PdConfig, PdRole};
@@ -25,6 +26,10 @@ pub struct Scheduler {
     /// so response finalization can still read it. Bounded by
     /// `FINISHED_CACHED_TOKENS_MAX`.
     finished_cached_tokens: HashMap<usize, usize>,
+    /// Per-seq PD report lines retained after `clear_finished()` for /metrics.
+    finished_pd_lines: HashMap<usize, String>,
+    /// Per-seq PD stats retained after `clear_finished()` for /metrics.
+    finished_pd_stats: HashMap<usize, crate::core::qos::PdSeqStats>,
     eos_token_id: Vec<u32>,
     /// Token IDs that represent the end of a tool call (e.g., </tool_call> tokens)
     tool_call_end_token_ids: Vec<u32>,
@@ -43,6 +48,23 @@ pub struct Scheduler {
     /// Sequence IDs whose hybrid GDN/Mamba active slots must be released on the
     /// runner after scheduler-side abort (swap-in failure, etc.).
     pending_runner_releases: Vec<usize>,
+    /// The QoS controller (the model-based prefill/decode balancer).
+    /// Inert (zero overhead) when there is ≤1 active sequence.
+    policy: QosController,
+    /// Controller gain captured at admission-to-running, keyed by seq id. The
+    /// `gain_start` baseline for the per-seq "did QoS act?" delta; reclaimed
+    /// take-once at finalization.
+    qos_gain_at_admission: HashMap<usize, f32>,
+    /// Wall-clock of the previous `schedule()` step; the delta is the ITL sensor.
+    last_step: Option<Instant>,
+    // Boot-time constants for the hot path (plain fields — the compiler sees
+    // them directly, no OnceLock/env/cfg indirection per step):
+    /// QoS active for the life of the process (the env + config are boot-fixed).
+    qos_active: bool,
+    /// The static prefill chunk (the CLI/config value, boot-fixed).
+    static_chunk: usize,
+    /// The admission limit (the memory-planned parallelism, boot-fixed).
+    pub(crate) active_limit: usize,
 }
 
 /// Cap on `Scheduler::finished_cached_tokens`. Bounded memory beats LRU
@@ -158,6 +180,8 @@ impl Scheduler {
             ),
             next_seq_id: 0,
             finished_cached_tokens: HashMap::new(),
+            finished_pd_lines: HashMap::new(),
+            finished_pd_stats: HashMap::new(),
             eos_token_id: match &config.eos_token_id {
                 Some(EosTokenId::Single(eos)) => vec![*eos],
                 Some(EosTokenId::Multiple(eos)) => eos.into_iter().map(|x| *x).collect(),
@@ -176,6 +200,15 @@ impl Scheduler {
             is_last_prefill: false,
             last_no_runnable_log: None,
             pending_runner_releases: Vec::new(),
+            policy: QosController::new(econfig.qos.clone()),
+            qos_gain_at_admission: HashMap::new(),
+            last_step: None,
+            qos_active: econfig.qos.enabled || crate::utils::env::qos_enabled(),
+            static_chunk: econfig.effective_prefill_chunk_size(),
+            active_limit: active_sequence_limit(
+                econfig.max_num_parallel_reqs.max(1),
+                econfig.mamba_cache_capacity,
+            ),
         }
     }
 
@@ -190,6 +223,23 @@ impl Scheduler {
             return Vec::new();
         }
         std::mem::take(&mut self.pending_runner_releases)
+    }
+
+    /// Mutable access to the QoS controller (for calibration + profile load at startup).
+    pub fn policy_mut(&mut self) -> &mut QosController {
+        &mut self.policy
+    }
+
+    /// Read-only access to the QoS controller (for /metrics export).
+    pub fn policy(&self) -> &QosController {
+        &self.policy
+    }
+
+    /// Take-once read of the QoS admission-baseline gain for `seq_id` (the
+    /// `gain_start` the finish-time "did QoS act?" delta is measured against).
+    /// Returns 0.0 when the seq was never admitted or already finalized.
+    pub fn take_qos_gain_at_admission(&mut self, seq_id: usize) -> f32 {
+        self.qos_gain_at_admission.remove(&seq_id).unwrap_or(0.0)
     }
 
     /// Set tool call end token IDs (called by engine after tokenizer is available)
@@ -226,20 +276,50 @@ impl Scheduler {
         self.waiting.is_empty() && self.running.is_empty()
     }
 
-    fn active_sequence_limit(&self) -> usize {
-        active_sequence_limit(
-            self.cfg.max_num_parallel_reqs.max(1),
-            self.cfg.mamba_cache_capacity,
-        )
-    }
-
     /// Schedule sequences and return their indexes in `running` along with prefill flag
     #[allow(non_snake_case)]
     pub fn schedule(&mut self) -> Result<(Vec<usize>, bool)> {
         let mut scheduled_ids = Vec::new();
         let mut num_tokens = 0;
-        let chunk_size = self.cfg.effective_prefill_chunk_size();
 
+        // The QoS plan: measure the step duration, ask the controller for the
+        // chunk size + the shared-step budget. When QoS is inactive or there's
+        // ≤1 sequence with no suppression, this takes the O(1) fast path (no
+        // controller state mutation, no block-manager queries).
+        let (chunk_size, suppress_prefill, token_budget) =
+            if self.qos_active && self.running.len() <= 1 {
+                // The fast path: the profiled optimal chunk for THIS sequence's
+                // context (the per-context optimum — the measured peak-rate
+                // chunk under that context's real KV residency), no suppression
+                // (the integral is 0 by the guard), no shared cap (one sequence).
+                let ctx = self
+                    .running
+                    .first()
+                    .map(|s| s.len())
+                    .or_else(|| self.waiting.front().map(|s| s.len()))
+                    .unwrap_or(0);
+                let chunk = self.policy.chunk_for(ctx).unwrap_or(self.static_chunk);
+                (chunk, false, self.cfg.max_num_batched_tokens)
+            } else {
+                let now = Instant::now();
+                let step_ms = self
+                    .last_step
+                    .map(|t| now.duration_since(t).as_secs_f64() * 1e3)
+                    .unwrap_or(0.0);
+                self.last_step = Some(now);
+                let blocks = BlockSnapshot {
+                    free_blocks: self.block_manager.get_num_free_blocks(),
+                    total_blocks: self.block_manager.get_num_total_blocks(),
+                    max_num_seqs: self.active_limit,
+                    max_num_batched_tokens: self.cfg.max_num_batched_tokens,
+                    static_chunk: self.static_chunk,
+                    chunk_floor: 256,
+                    block_size: self.cfg.block_size,
+                };
+                let plan = self.policy.plan(&self.running, &blocks);
+                self.policy.record_step(step_ms);
+                (plan.chunk_size, plan.suppress_prefill, plan.token_budget)
+            };
         // PD server: Check for new incoming prefill requests
         if self.is_pd_server() {
             if let Ok((fit, Some(seq))) = self
@@ -273,8 +353,59 @@ impl Scheduler {
         // sequences already existed, give those sequences a decode step before
         // admitting another waiting prefill batch.
         let pre_existing_running = self.running.len();
-        let max_seqs_limit = self.active_sequence_limit();
-        let token_budget = self.cfg.max_num_batched_tokens;
+        let max_seqs_limit = self.active_limit;
+        // The first-admission cap (the A17/B04 OOM class): when QoS is active, a
+        // SHARED prefill step (anything but a lone waiting seq with nothing
+        // running) is capped at 2x the STATIC chunk — the measured safe boundary
+        // on this GPU class (16384-token steps complete; 24576 OOM). The per-seq
+        // chunk is capped to the same bound so a calibrated optimal chunk (32768)
+        // cannot open a step wider than the boundary. A solo prefill keeps the
+        // full calibrated chunk (a single 32768-token forward is memory-safe —
+        // the 64k single-seq runs prove it). QoS-off keeps the legacy uncapped
+        // budget (the baseline is the baseline).
+        let solo_prefill = self.waiting.len() == 1 && self.running.is_empty();
+        let (chunk_size, token_budget) = if self.qos_active && !solo_prefill {
+            // The shared-step budget from the plan: the profiled
+            // max_concurrent_prefill (the largest n×chunk step the engine
+            // served during calibration) when calibrated, the static 2x-chunk
+            // bound otherwise. The per-seq chunk is capped to the same bound
+            // so a calibrated solo chunk cannot open a shared step wider than
+            // the measured serviceable total.
+            let cap = token_budget.max(1);
+            (chunk_size.min(cap), self.cfg.max_num_batched_tokens.min(cap))
+        } else {
+            (chunk_size, self.cfg.max_num_batched_tokens)
+        };
+        // The per-step admitted-sequence cap: the measured safe concurrent width
+        // (max_concurrent_seqs). A step's TOTAL can fit the budget in an
+        // unserviceable SHAPE (4×4096 = 2×8192 total, but 4-wide exceeds the
+        // planned per-seq workspace) — the width cap closes that. Uncalibrated
+        // or QoS-off: no width cap (the legacy admission).
+        let max_admit = if self.qos_active && self.policy.calibrated() {
+            self.policy.max_concurrent_seqs().max(1)
+        } else {
+            usize::MAX
+        };
+        let mut admitted_prefills = 0usize;
+        // Re-stamp the in-flight PREFILL sequences with THIS step's (capped)
+        // chunk: the runner and the finish test read the stamp, and under
+        // suppression the chunk shrinks step-to-step — a stale admission-time
+        // stamp would let an in-flight prefill step exceed the current budget.
+        // Decode-only sequences (prefill complete) are not re-stamped — the
+        // stamp is read only by the prefill path, so a pure-decode step does no
+        // stamping work at all (the fast path stays O(running-prefilling)).
+        // A zero chunk (hard suppression) stamps nothing: it blocks NEW
+        // admissions (the gate below), while in-flight prefills continue at
+        // their prior stamp — stamping 0 would make filter_prefill_finished
+        // mark them complete mid-prefill (chunk_tokens == 0 is the finished
+        // condition).
+        if self.qos_active && chunk_size > 0 && self.running.iter().any(|s| s.num_cached_tokens < s.len()) {
+            for seq in self.running.iter_mut() {
+                if seq.num_cached_tokens < seq.len() {
+                    seq.active_prefill_chunk = Some(chunk_size);
+                }
+            }
+        }
         let skip_kv_blocked_prefills = !self.is_pd_mode();
         let mut waiting_candidates = self.waiting.len();
         let mut blocked_prefill_reason = None;
@@ -283,6 +414,14 @@ impl Scheduler {
         // a later chunked prefill can use the blocks it already owns. Preserve the
         // existing FIFO transfer behavior in PD mode.
         while !self.waiting.is_empty() && (!skip_kv_blocked_prefills || waiting_candidates > 0) {
+            // The QoS suppression gate: when the controller has determined that
+            // decode ITL is exceeding the SLO, new prefill is blocked so the
+            // decode can run alone and recover. This is the "clear to finish"
+            // action from the thrash-log case.
+            if suppress_prefill {
+                blocked_prefill_reason = Some("qos prefill suppression");
+                break;
+            }
             if skip_kv_blocked_prefills {
                 waiting_candidates -= 1;
             }
@@ -306,6 +445,7 @@ impl Scheduler {
             if self.running.len() >= max_seqs_limit
                 || scheduled_ids.len() >= max_seqs_limit
                 || num_tokens + effective_tokens > token_budget
+                || admitted_prefills >= max_admit
             {
                 blocked_prefill_reason = Some("sequence/token budget limit");
                 self.waiting.push_front(seq);
@@ -343,9 +483,13 @@ impl Scheduler {
                 self.block_manager.allocate(&mut seq)?;
             }
 
+            // Stamp the QoS-planned chunk so the runner's prepare_prefill and
+            // the scheduler's filter_prefill_finished agree on what was budgeted.
+            seq.active_prefill_chunk = Some(chunk_size);
             seq.status = SequenceStatus::Running;
-            // Allocation may have reused prompt pages.
-            num_tokens += seq.prefill_chunk_tokens(chunk_size);
+            num_tokens += effective_tokens;
+            admitted_prefills += 1;
+            self.qos_gain_at_admission.insert(seq.id, self.policy.gain());
             self.running.push(seq);
             scheduled_ids.push(self.running.len() - 1); // index of newly pushed seq
         }
@@ -419,7 +563,7 @@ impl Scheduler {
         }
 
         let is_pd_server = self.is_pd_server();
-        let decode_max_seqs = self.active_sequence_limit();
+        let decode_max_seqs = self.active_limit;
         let mut pd_finished_ids: Vec<usize> = Vec::new();
         for (idx, seq) in self.running.iter_mut().enumerate() {
             if decode_ids.len() >= decode_max_seqs {
@@ -600,6 +744,11 @@ impl Scheduler {
         }
 
         Ok(downgraded)
+    }
+
+    /// The number of currently running sequences (for /metrics).
+    pub fn num_running(&self) -> usize {
+        self.running.len()
     }
 
     pub fn get_running(&self, idx: usize) -> Option<&Sequence> {
@@ -830,15 +979,32 @@ impl Scheduler {
                 if is_pd_server {
                     self.print_free_blocks();
                 }
-                finished_counts.push((seq.id, seq.prefix_hit_tokens));
+                finished_counts.push((seq.id, seq.prefix_hit_tokens, seq.pd_stats.clone()));
             }
         }
         for seq in &self.waiting {
             if seq.status == SequenceStatus::Finished {
-                finished_counts.push((seq.id, seq.prefix_hit_tokens));
+                finished_counts.push((seq.id, seq.prefix_hit_tokens, seq.pd_stats.clone()));
             }
         }
-        for (seq_id, num_cached_tokens) in finished_counts {
+        for (seq_id, num_cached_tokens, pd) in finished_counts {
+            if let Some(pd) = &pd {
+                if self.is_pd_mode() {
+                    let line = crate::core::qos::format_pd_line(seq_id, pd);
+                    if let Some(line) = line {
+                        self.finished_pd_lines.insert(seq_id, line);
+                        while self.finished_pd_lines.len() > FINISHED_CACHED_TOKENS_MAX {
+                            let Some(oldest) = self.finished_pd_lines.keys().min().copied() else { break };
+                            self.finished_pd_lines.remove(&oldest);
+                        }
+                    }
+                    self.finished_pd_stats.insert(seq_id, pd.clone());
+                    while self.finished_pd_stats.len() > FINISHED_CACHED_TOKENS_MAX {
+                        let Some(oldest) = self.finished_pd_stats.keys().min().copied() else { break };
+                        self.finished_pd_stats.remove(&oldest);
+                    }
+                }
+            }
             self.remember_finished_cached_tokens(seq_id, num_cached_tokens);
         }
         self.running
@@ -939,68 +1105,54 @@ impl Scheduler {
     }
 
     pub fn filter_prefill_finished(&mut self, scheduled_ids: &[usize]) -> (Vec<usize>, Vec<usize>) {
-        let mut indices = Vec::new();
-        let mut finished_indices = Vec::new();
-        let mut chunked_info = Vec::new();
-        let mut chunk_finished_info = Vec::new();
+        let mut finished_seqs = Vec::new();
+        let mut remove_ids = Vec::new();
+        let mut chunked_info: Vec<(usize, usize, usize)> = Vec::new(); // (seq_id, cached, remain)
+        let mut chunk_finished_info: Vec<(usize, usize)> = Vec::new(); // (seq_id, total_len)
         let chunk_size = self.cfg.effective_prefill_chunk_size();
-        for (i, &idx) in scheduled_ids.iter().enumerate() {
-            let Some(seq) = self.running.get_mut(idx) else {
-                continue;
-            };
-            let processed = seq.num_cached_tokens + seq.prefill_chunk_tokens(chunk_size);
-            self.block_manager
-                .capture_mamba_prefix_state(seq, processed);
-            if processed >= seq.len() {
-                if seq.len() > chunk_size {
-                    chunk_finished_info.push((seq.id, seq.len()));
-                }
-                indices.push(i);
-                finished_indices.push(idx);
-            } else {
-                seq.num_cached_tokens = processed;
-                seq.mamba_prefix_hash = None;
-                if seq.active_mamba_prefix_warmup_target().is_none() {
-                    seq.clear_mamba_prefix_warmup();
-                }
-                seq.status = SequenceStatus::Waiting;
-                chunked_info.push((seq.id, processed, seq.len() - processed));
-            }
-        }
-        if !chunked_info.is_empty() {
-            // Compact once. These rows already own KV pages and potentially
-            // live Mamba slots, so resume them before admitting fresh work.
-            let mut new_indices = Vec::with_capacity(self.running.len());
-            let mut next = 0;
-            let pending: Vec<_> = self
-                .running
-                .extract_if(.., |seq| {
-                    new_indices.push(next);
-                    let waiting = seq.status == SequenceStatus::Waiting;
-                    if !waiting {
-                        next += 1;
+        for (i, id) in scheduled_ids.iter().enumerate() {
+            if *id < self.running.len() {
+                let seq = &self.running[*id];
+                // The stamped QoS chunk (the no the static default): the runner
+                // prefilled with this exact budget, so the finish test must use it.
+                let seq_chunk = seq.active_prefill_chunk.unwrap_or(chunk_size);
+                let chunk_tokens = seq.prefill_chunk_tokens(seq_chunk);
+                if chunk_tokens == 0 || seq.num_cached_tokens + chunk_tokens >= seq.len() {
+                    let _ = self
+                        .block_manager
+                        .capture_mamba_prefix_state(seq, seq.len());
+                    if seq.len() > chunk_size {
+                        chunk_finished_info.push((seq.id, seq.len()));
                     }
-                    waiting
-                })
-                .collect();
-            for idx in &mut finished_indices {
-                *idx = new_indices[*idx];
+                    finished_seqs.push((i, seq.id));
+                } else {
+                    let _ = self
+                        .block_manager
+                        .capture_mamba_prefix_state(seq, seq.num_cached_tokens + chunk_tokens);
+                    remove_ids.push(seq.id);
+                    let mut seq = seq.clone();
+                    seq.num_cached_tokens += chunk_tokens;
+                    // The active mamba slot already contains the state at this
+                    // chunk boundary. Keep the captured snapshot available for
+                    // other requests, but do not force this in-progress request
+                    // to revalidate it on the next scheduling pass.
+                    seq.mamba_prefix_hash = None;
+                    if seq.active_mamba_prefix_warmup_target().is_none() {
+                        seq.clear_mamba_prefix_warmup();
+                    }
+                    seq.status = SequenceStatus::Waiting;
+                    chunked_info.push((
+                        seq.id,
+                        seq.num_cached_tokens,
+                        seq.len() - seq.num_cached_tokens,
+                    ));
+                    self.waiting.push_back(seq);
+                }
             }
-            for seq in pending.into_iter().rev() {
-                self.waiting.push_front(seq);
-            }
-            let total_chunked: usize = chunked_info.iter().map(|(_, c, _)| *c).sum();
-            let seq_details: Vec<String> = chunked_info
-                .iter()
-                .map(|(id, cached, remain)| format!("{}:{}/{}", id, cached, cached + remain))
-                .collect();
-            crate::log_info!(
-                "Chunk prefilled {} seq(s) [{}] ({} total tokens processed)",
-                chunked_info.len(),
-                seq_details.join(", "),
-                total_chunked
-            );
         }
+
+        // Per-chunk intermediate log suppressed (the engine's prefill_trace emits the
+        // consolidated "Prefill: [seqs] N tokens in Xs (Y tok/s)" line).
         if !chunk_finished_info.is_empty() {
             let seq_ids: Vec<usize> = chunk_finished_info.iter().map(|(id, _)| *id).collect();
             let total: usize = chunk_finished_info.iter().map(|(_, len)| len).sum();
@@ -1012,6 +1164,12 @@ impl Scheduler {
             );
         }
 
+        self.running.retain(|s| !remove_ids.contains(&s.id));
+        let (indices, finished_ids): (Vec<usize>, Vec<usize>) = finished_seqs.into_iter().unzip();
+        let finished_indices: Vec<usize> = finished_ids
+            .iter()
+            .filter_map(|&target_id| self.running.iter().position(|seq| seq.id == target_id))
+            .collect();
         (indices, finished_indices)
     }
 
@@ -1157,6 +1315,7 @@ impl Scheduler {
                     break;
                 }
             }
+            self.qos_gain_at_admission.insert(seq.id, self.policy.gain());
             self.running.push(seq);
             break;
         }
@@ -1338,6 +1497,7 @@ impl Scheduler {
                         seq.append_token(first_token);
                         seq.pd_first_token = Some(first_token);
                         seq.status = SequenceStatus::Running;
+                        self.qos_gain_at_admission.insert(seq.id, self.policy.gain());
                         self.running.push(seq.clone());
                         let now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
@@ -1384,6 +1544,7 @@ impl Scheduler {
             let seq = &mut self.transferred[idx];
             if !success {
                 seq.status = SequenceStatus::Finished; // Mark as failed
+                self.qos_gain_at_admission.insert(seq.id, self.policy.gain());
                 self.running.push(seq.clone());
             }
             finished_seq_ids.push(seq.id);
@@ -1535,6 +1696,59 @@ impl Scheduler {
         let total_blocks = self.block_manager.get_num_total_blocks();
         let free_blocks = self.block_manager.get_num_free_blocks();
         1.0f32 - (free_blocks as f32 * 1.0f32 / total_blocks as f32)
+    }
+
+    /// The scheduler resource gauges (the read-on-scrape snapshot).
+    pub fn resource_gauges(&self) -> crate::core::qos::ResourceGauges {
+        crate::core::qos::ResourceGauges {
+            kv_free_blocks: self.block_manager.get_num_free_blocks(),
+            kv_total_blocks: self.block_manager.get_num_total_blocks(),
+            kv_free_tokens: self.get_available_kv_tokens(),
+            kv_used_percent: self.kv_cache_usage_percent() * 100.0,
+            kv_used_gb: 0.0,
+            kv_total_gb: 0.0,
+            cpu_swap_used_frac: 0.0,
+            cpu_swap_used_gb: 0.0,
+            cpu_swap_total_gb: 0.0,
+            mamba_slots_used: if self.cfg.mamba_cache_capacity.unwrap_or(0) > 0 { self.running.len() } else { 0 },
+            mamba_slots_total: self.cfg.mamba_cache_capacity.unwrap_or(0),
+            mamba_used_gb: 0.0,
+            mamba_budget_gb: 0.0,
+            mamba_slot_mb: 0.0,
+            seq_running: self.running.len(),
+            seq_waiting: self.waiting.len(),
+            seq_cached: self.cached.len(),
+            seq_transferred: self.transferred.len(),
+        }
+    }
+
+    /// Per-seq PD report line for the console log. Reads the live sequence's
+    /// `pd_stats` first, then falls back to `finished_pd_lines` for seqs
+    /// already swept by `clear_finished`.
+    pub fn get_pd_line_for_seq(&self, seq_id: usize) -> Option<String> {
+        self.running
+            .iter()
+            .chain(self.waiting.iter())
+            .chain(self.cached.iter())
+            .chain(self.transferred.iter())
+            .find(|s| s.id == seq_id)
+            .and_then(|s| s.pd_stats.as_ref())
+            .and_then(|pd| crate::core::qos::format_pd_line(seq_id, pd))
+            .or_else(|| self.finished_pd_lines.get(&seq_id).cloned())
+    }
+
+    /// Per-seq PD stats for the /metrics export. Reads the live sequence's
+    /// `pd_stats` first, then falls back to `finished_pd_stats` for seqs
+    /// already swept by `clear_finished`.
+    pub fn get_pd_stats_for_seq(&self, seq_id: usize) -> Option<crate::core::qos::PdSeqStats> {
+        self.running
+            .iter()
+            .chain(self.waiting.iter())
+            .chain(self.cached.iter())
+            .chain(self.transferred.iter())
+            .find(|s| s.id == seq_id)
+            .and_then(|s| s.pd_stats.clone())
+            .or_else(|| self.finished_pd_stats.get(&seq_id).cloned())
     }
 
     /// Check if the given token is a tool call end token

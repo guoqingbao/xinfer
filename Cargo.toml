@@ -88,6 +88,7 @@ url = "2.5.7"
 tool-parser = "1.11.0"
 openai-protocol = "1.18"
 nvtx = { version = "1.3", optional = true }
+pprof = { version = "0.13", features = ["flamegraph", "prost"], optional = true }
 
 [lib]
 name = "xinfer"
@@ -107,6 +108,10 @@ metal-kernels = ["metal"]
 metal-graph = ["metal-kernels", "attention-rs/metal-graph"]
 python = ["pyo3"]
 nvtx = ["dep:nvtx"]
+# CPU flamegraph profiling (pprof). OFF by default: when off, the profiler
+# module compiles to no-op twins (no guard, no sampling, no file I/O) — zero
+# impact on the production/QA builds. Build with --features profile to enable.
+profile = ["dep:pprof"]
 
 # esaxx-rs forces /MT in its optional C++ unigram trainer. Use its Rust
 # implementation on MSVC so the trainer does not conflict with the /MD CUDA objects.

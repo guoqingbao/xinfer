@@ -558,6 +558,16 @@ pub struct EngineConfig {
     #[serde(default)]
     pub lora: LoraConfig,
     pub enable_tool_grammar: bool,
+    /// QoS profile persistence (the `--qos-profile-persist` flag): `None` =
+    /// re-measure at every boot; `Some("")` = alongside the model weights;
+    /// `Some(path)` = the given directory or file.
+    #[serde(default)]
+    pub qos_profile_persist: Option<String>,
+    /// The QoS controller configuration (the prefill/decode balancer).
+    /// When `enabled` is false (the default), the controller is inert and the
+    /// scheduler uses static chunk sizes.
+    #[serde(default)]
+    pub qos: crate::core::qos::QosConfig,
 }
 
 fn default_num_nodes() -> usize {
@@ -687,6 +697,13 @@ pub struct EngineConfig {
     pub lora: LoraConfig,
     #[pyo3(get, set)]
     pub enable_tool_grammar: bool,
+    /// QoS profile persistence (the `--qos-profile-persist` flag).
+    #[pyo3(get)]
+    #[serde(default)]
+    pub qos_profile_persist: Option<String>,
+    /// The QoS controller configuration (the prefill/decode balancer).
+    #[serde(default)]
+    pub qos: crate::core::qos::QosConfig,
 }
 
 impl EngineConfig {
@@ -749,6 +766,8 @@ impl EngineConfig {
         enable_tool_grammar: bool,
         num_speculative_tokens: Option<usize>,
         draft_model: Option<String>,
+        lora: LoraConfig,
+        qos_profile_persist: Option<String>,
     ) -> Self {
         let mut device_ids = device_ids.unwrap_or_default();
         if device_ids.is_empty() {
@@ -817,8 +836,10 @@ impl EngineConfig {
             master_port,
             num_speculative_tokens,
             draft_model,
-            lora: Default::default(),
+            lora,
             enable_tool_grammar,
+            qos_profile_persist,
+            qos: crate::core::qos::QosConfig::default(),
         }
     }
 }

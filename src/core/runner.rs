@@ -1604,9 +1604,13 @@ impl ModelRunner {
         let mut max_seqlen_q = 0;
         let mut max_seqlen_k = 0;
         let mut slot_mapping = Vec::new();
-        let chunk_size = self.config.effective_prefill_chunk_size();
         let mut max_context_len = 0;
         for (_seq_idx, seq) in seqs.iter().enumerate() {
+            // The QoS-stamped chunk (the scheduler's plan for this sequence),
+            // falling back to the static default when unstamped.
+            let chunk_size = seq
+                .active_prefill_chunk
+                .unwrap_or(self.config.effective_prefill_chunk_size());
             let num_tokens = seq.prefill_chunk_tokens(chunk_size);
             input_ids
                 .extend(&seq.token_ids[seq.num_cached_tokens..seq.num_cached_tokens + num_tokens]);

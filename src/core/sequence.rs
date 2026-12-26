@@ -42,6 +42,12 @@ pub struct Sequence {
     /// Tokens actually reused at allocation, before any chunked prefill.
     #[serde(default)]
     pub prefix_hit_tokens: usize,
+    /// The QoS-planned prefill chunk for this sequence's current admission
+    /// (the scheduler stamps it; the runner's prepare_prefill + the scheduler's
+    /// filter_prefill_finished both read it, so they agree on what was budgeted).
+    /// `None` = the static `effective_prefill_chunk_size` (QoS off or unstamped).
+    #[serde(default)]
+    pub active_prefill_chunk: Option<usize>,
     pub mamba_prefix_hash: Option<u64>,
     #[serde(skip)]
     pub mamba_prefix_warmup_tokens: Option<usize>,
@@ -59,6 +65,16 @@ pub struct Sequence {
     pub is_tool_call_end: bool,
     pub hit_stop_sequence: bool,
     pub stop_sequence: Option<String>,
+    /// Per-sequence scheduling stats (QoS, preemption, swap). Only populated
+    /// when QoS is active; the `qos_active` flag gates the report.
+    #[serde(default)]
+    pub sched_stats: crate::core::qos::SeqStats,
+    /// The QoS class assigned at admission (Latency or Throughput).
+    #[serde(default)]
+    pub qos_class: crate::core::qos::QosClass,
+    /// Per-sequence PD routing + transfer stats (only populated on PD nodes).
+    #[serde(default)]
+    pub pd_stats: Option<crate::core::qos::PdSeqStats>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -187,6 +203,7 @@ impl Sequence {
             block_table: Vec::new(),
             num_cached_tokens: 0,
             prefix_hit_tokens: 0,
+            active_prefill_chunk: None,
             mamba_prefix_hash: None,
             mamba_prefix_warmup_tokens: None,
             tool_prefix_limit: None,
@@ -200,6 +217,9 @@ impl Sequence {
             is_tool_call_end: false,
             hit_stop_sequence: false,
             stop_sequence: None,
+            sched_stats: Default::default(),
+            qos_class: Default::default(),
+            pd_stats: None,
         }
     }
 

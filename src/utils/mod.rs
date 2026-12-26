@@ -17,6 +17,7 @@ pub mod image;
 pub mod kv_backend;
 pub mod kvcache_allocator;
 pub(crate) mod muse_chat;
+pub mod profiler;
 pub use kv_backend::{CpuKvCache, GpuKvCache, KvCacheBackend};
 pub mod logits_processor;
 pub mod multi_node;

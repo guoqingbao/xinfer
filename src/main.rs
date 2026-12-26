@@ -282,6 +282,8 @@ async fn run(cli: Option<Args>) -> Result<()> {
         args.enable_tool_grammar,
         args.num_speculative_tokens,
         args.draft_model.clone(),
+        xinfer::utils::config::LoraConfig::default(),
+        args.qos_profile_persist.clone(),
     );
     econfig.gguf_paths = gguf_paths;
     #[cfg(feature = "metal")]
@@ -594,7 +596,6 @@ async fn run(cli: Option<Args>) -> Result<()> {
 
         outputs.sort_by_key(|o| o.seq_id);
 
-        let mut all_decode_time_taken = 0f32;
         let mut prompt_time_taken = 0f32;
         let mut total_decoded_tokens = 0;
         let mut total_prompt_tokens = 0;
@@ -606,10 +607,10 @@ async fn run(cli: Option<Args>) -> Result<()> {
                 prompt_length,
                 prompt_start_time,
                 decode_start_time,
-                decode_finish_time,
                 decoded_length,
                 decode_output,
                 stop_sequence: _,
+                ..
             },
         ) in outputs.iter().enumerate()
         {
@@ -624,30 +625,49 @@ async fn run(cli: Option<Args>) -> Result<()> {
                 prompt_time_taken = duration_prompt;
             }
 
-            let duration = (decode_finish_time - decode_start_time) as f32 / 1000.0; //maximum time costs for decoding
-            all_decode_time_taken += duration;
-
             if interactive {
                 let msg = Message::new("assistant".to_string(), decode_output.to_string(), 0);
                 chat_history.push(msg.clone());
             }
         }
 
-        let decode_time_taken = all_decode_time_taken / outputs.len() as f32;
-        xinfer::log_info!("--- Performance Metrics ---");
+        xinfer::log_warn!("--- Performance Metrics ---");
 
-        tracing::info!(
-            "⏱️ Prompt tokens: {} in {:.2}s ({:.2} tokens/s)",
-            total_prompt_tokens,
-            prompt_time_taken,
-            total_prompt_tokens as f32 / prompt_time_taken,
-        );
-        tracing::info!(
-            "⏱️ Decoded tokens: {} in {:.2}s ({:.2} tokens/s)",
-            total_decoded_tokens,
-            decode_time_taken,
-            total_decoded_tokens as f32 / decode_time_taken,
-        );
+        for GenerationOutput {
+            seq_id,
+            prompt_length,
+            prompt_start_time,
+            decode_start_time,
+            decode_finish_time,
+            decoded_length,
+            ..
+        } in outputs.iter()
+        {
+            let prompt_time_s = (*decode_start_time as f64 - *prompt_start_time as f64) / 1000.0;
+            let decode_time_s = (*decode_finish_time as f64 - *decode_start_time as f64) / 1000.0;
+            let report_lines = {
+                let mut e = engine.write();
+                let cached = e.get_num_cached_tokens_for_seq(*seq_id).unwrap_or(0);
+                let actual = prompt_length.saturating_sub(cached);
+                let stats = xinfer::core::qos::SeqStats {
+                    prompt_tokens_total: *prompt_length,
+                    prompt_tokens_cached: cached,
+                    prompt_tokens_actual: actual,
+                    prompt_time_s,
+                    prompt_tps_actual: if prompt_time_s > 0.0 { actual as f64 / prompt_time_s } else { 0.0 },
+                    prompt_tps_synthetic: if prompt_time_s > 0.0 { *prompt_length as f64 / prompt_time_s } else { 0.0 },
+                    decode_tokens: *decoded_length,
+                    decode_time_s,
+                    decode_tps: if decode_time_s > 0.0 { *decoded_length as f64 / decode_time_s } else { 0.0 },
+                    ..Default::default()
+                };
+                e.metrics.push(stats.clone());
+                stats.format_report(*seq_id)
+            };
+            for line in report_lines {
+                xinfer::log_info!("{line}");
+            }
+        }
 
         if !interactive {
             break;

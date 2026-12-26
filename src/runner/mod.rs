@@ -181,6 +181,13 @@ pub enum MessageType {
     /// Sent by runner in response to `Init` with initialization status.
     InitAck(bool),
 
+    /// Sent by main to query the runner's GPU hardware identity (the QoS profile
+    /// fingerprint). The runner owns the CUDA context, so it answers from its device.
+    HwFingerprint,
+
+    /// Sent by runner in response to `HwFingerprint`.
+    HwFingerprintResp(crate::core::qos::HardwareFingerprint),
+
     LoadingProgress((usize, usize)),
 
     /// Sent by main process to request prefill on sequences.
@@ -595,7 +602,8 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
     let _ = heartbeat_worker(None, true, stop_flag.clone(), &uuid_str);
 
     let msg = receive_local(&mut stream)?;
-    let runner = match msg {
+    // The device identity for the HwFingerprint answer (the Init arm carries it out).
+    let (runner, runner_dev) = match msg {
         MessageType::Init(mut init_req) => {
             crate::log_info!("Received init request: {:?}", init_req);
             #[cfg(target_os = "linux")]
@@ -742,7 +750,7 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
             send_local(
                 &mut vec![stream.try_clone()?],
                 &MessageType::InitAck(true))?;
-            runner
+            (runner, (init_req.dev_id, init_req.num_shards))
         }
         _ => {
             crate::log_error!("Unexpected message type: {:?}", msg);
@@ -758,7 +766,19 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 crate::log_info!("Runner exit");
                 break;
             }
+            Ok(MessageType::HwFingerprint) => {
+                let (dev_id, num_shards) = runner_dev;
+                let hw = crate::core::qos::HardwareFingerprint::capture(dev_id, num_shards);
+                send_local(
+                    &mut vec![stream.try_clone()?],
+                    &MessageType::HwFingerprintResp(hw),
+                )?;
+            }
             Ok(MessageType::RunPrefill((sequences, is_prefill))) => {
+                // Start the runner's profiler at the first request (not at
+                // boot — the ~50s model load would drown the decode frames).
+                // Idempotent: only the first RunPrefill starts it.
+                crate::utils::profiler::start();
                 let outputs = runner.run(
                     Seqs::SeqRefs(&sequences.iter().collect::<Vec<_>>()),
                     is_prefill,
@@ -819,6 +839,10 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
             }
             Ok(MessageType::FinishDecode(id)) => {
                 runner.finished(id);
+                // The runner-side flamegraph for this sequence (the profile
+                // feature; a no-op twin when off). The runner holds the
+                // forward/sampling/GDN frames the master's graph cannot see.
+                crate::utils::profiler::dump("runner", id);
             }
             Ok(MessageType::CaptureMambaPrefixState((seq_id, hash, preserve))) => {
                 let ret = runner.capture_mamba_prefix_state(seq_id, hash, preserve);
@@ -975,5 +999,140 @@ mod lora_tests {
             panic!("expected decode")
         };
         assert_eq!(rows[0].sampling_params.lora_adapters, names);
+    }
+}
+
+mod ipc_tests {
+    use super::*;
+    use interprocess::local_socket::traits::{Listener, Stream};
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName};
+    use interprocess::TryClone;
+
+    /// The HwFingerprint exchange round-trips through the real send/receive
+    /// protocol (the 4-byte length frame + the 1-byte ack each direction).
+    /// This is the contract the engine's boot sequence depends on: a runner
+    /// loop missing the arm hangs the master at readiness.
+    #[test]
+    fn hw_fingerprint_round_trips() {
+        let name = format!("@xinfer-ipc-test-{}", std::process::id());
+        let ns = name.to_ns_name::<GenericNamespaced>().expect("ns name");
+        let listener = ListenerOptions::new().name(ns.clone()).create_sync().expect("listener");
+        let mut runner_side = LocalStream::connect(ns).expect("connect");
+        let mut master = listener.accept().expect("accept");
+        let runner = std::thread::spawn(move || {
+            match receive_local(&mut runner_side).expect("runner receive") {
+                MessageType::HwFingerprint => {}
+                other => panic!("runner expected HwFingerprint, got {:?}", other),
+            }
+            send_local(
+                &mut vec![runner_side.try_clone().expect("clone")],
+                &MessageType::HwFingerprintResp(crate::core::qos::HardwareFingerprint::default()),
+            )
+            .expect("runner send");
+        });
+        send_local(&mut vec![master.try_clone().expect("clone")], &MessageType::HwFingerprint)
+            .expect("master send");
+        match receive_local(&mut master).expect("master receive") {
+            MessageType::HwFingerprintResp(hw) => {
+                assert_eq!(hw, crate::core::qos::HardwareFingerprint::default())
+            }
+            other => panic!("master expected HwFingerprintResp, got {:?}", other),
+        }
+        runner.join().expect("runner thread");
+    }
+
+    /// The types whose serde behavior differs between human-readable (JSON, the
+    /// removed path) and non-human-readable (MsgPack, the only wire format) —
+    /// plus the former-JSON wire message itself — round-trip losslessly.
+    /// (The full `Init` payload is exercised empirically by every container
+    /// boot in the docker QA: the runner receives it as MsgPack and loads.)
+    #[test]
+    fn former_json_payloads_round_trip_msgpack() {
+        use crate::utils::config::{EosTokenId, EngineConfig};
+
+        // EosTokenId: custom serde (untagged for human-readable, tagged for
+        // non-human-readable) — the format-dependent type.
+        for eos in [
+            EosTokenId::Single(248044),
+            EosTokenId::Multiple(vec![248046, 248044]),
+        ] {
+            let bytes = rmp_serde::to_vec(&eos).expect("serialize EosTokenId");
+            let back: EosTokenId = rmp_serde::from_slice(&bytes).expect("deserialize EosTokenId");
+            assert_eq!(
+                rmp_serde::to_vec(&back).expect("re-serialize"),
+                bytes,
+                "EosTokenId round-trip is not byte-stable"
+            );
+        }
+
+        // EngineConfig: the UsableMemoryLeft payload, via the real constructor.
+        let econfig = EngineConfig::new(
+            Some("test/model".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(4),
+            None,
+            None,
+            None,
+            None,
+            Some(1),
+            Some(vec![0]),
+            Some(crate::utils::config::GenerationConfig {
+                temperature: Some(1.0),
+                top_p: Some(0.95),
+                top_k: Some(20),
+                frequency_penalty: None,
+                presence_penalty: None,
+                bos_token_id: Some(248044),
+                eos_token_id: Some(EosTokenId::Multiple(vec![248046, 248044])),
+            }),
+            Some(42),
+            true,
+            None,
+            Some("fp8".into()),
+            Some(true),
+            Some(0.0),
+            Some(0.8),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some(8192),
+            1,
+            0,
+            None,
+            29500,
+            false,
+            Some(4),
+            Some("test/draft".into()),
+            crate::utils::config::LoraConfig::default(),
+            None,
+        );
+        let msg = MessageType::UsableMemoryLeft(econfig.clone());
+        let bytes = rmp_serde::to_vec(&msg).expect("serialize UsableMemoryLeft");
+        let back: MessageType = rmp_serde::from_slice(&bytes).expect("deserialize UsableMemoryLeft");
+        assert_eq!(
+            rmp_serde::to_vec(&back).expect("re-serialize"),
+            bytes,
+            "UsableMemoryLeft round-trip is not byte-stable"
+        );
+        match back {
+            MessageType::UsableMemoryLeft(ec) => assert_eq!(
+                rmp_serde::to_vec(&ec).expect("econfig"),
+                rmp_serde::to_vec(&econfig).expect("econfig orig"),
+                "the EngineConfig payload survives the round-trip"
+            ),
+            other => panic!("wrong variant after round-trip: {:?}", other),
+        }
     }
 }
