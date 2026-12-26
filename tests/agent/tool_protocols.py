@@ -5,7 +5,6 @@ import json
 from copy import deepcopy
 
 import anthropic
-import httpx
 import openai
 
 
@@ -54,6 +53,37 @@ def openai_roundtrip(client, model, stream):
     assert "COBALT" in final.message.content and "<tool_call" not in final.message.content, final
 
 
+def responses_roundtrip(client, model, stream):
+    tools = [dict(type="function", **TOOL, strict=True, parameters=SCHEMA)]
+    options = dict(model=model, tools=tools, parallel_tool_calls=False, temperature=0,
+                   max_output_tokens=120, reasoning={"effort": "none"})
+
+    def send(**kw):
+        if not stream:
+            return client.responses.create(**options, **kw)
+        with client.responses.stream(**options, **kw) as events:
+            seen = list(events)
+            assert seen[0].type == "response.created" and seen[-1].type == "response.completed"
+            assert [e.sequence_number for e in seen] == list(range(len(seen)))
+            return events.get_final_response()
+
+    first = send(input=QUESTION, tool_choice={"type": "allowed_tools", "mode": "required",
+                 "tools": [{"type": "function", "name": "lookup"}]}, store=stream)
+    call, = [item for item in first.output if item.type == "function_call"]
+    assert call.name == "lookup" and call.call_id != call.id and not hasattr(call, "phase")
+    assert json.loads(call.arguments) == {"city": "Paris"}, first
+    assert all(item.phase == "commentary" for item in first.output if item.type == "message")
+    result = dict(type="function_call_output", call_id=call.call_id, output=RESULT)
+    if stream:
+        final = send(input=[result], previous_response_id=first.id, tool_choice="none", store=False)
+    else:
+        history = [dict(role="user", content=QUESTION), *first.output, result]
+        final = send(input=history, tool_choice="none", store=False)
+    assert final.status == "completed" and final.usage.input_tokens > 0
+    assert final.output[-1].type == "message" and final.output[-1].phase == "final_answer"
+    assert "COBALT" in final.output_text, final
+
+
 def anthropic_roundtrip(client, model, stream):
     messages = [dict(role="user", content=QUESTION)]
     options = dict(model=model, messages=messages, tools=CLAUDE_TOOLS)
@@ -61,7 +91,7 @@ def anthropic_roundtrip(client, model, stream):
         options["thinking"] = {"type": "disabled"}
 
     def send(choice):
-        kwargs = dict(**options, temperature=0, max_tokens=100, tool_choice=choice)
+        kwargs = dict(**options, extra_body={"temperature": 0}, max_tokens=100, tool_choice=choice)
         if stream:
             with client.messages.stream(**kwargs) as events:
                 return events.get_final_message()
@@ -106,7 +136,8 @@ def check_history(client, model, claude):
         send = client.chat.completions.create
         options = dict(tools=OPENAI_TOOLS, tool_choice="none", extra_body={"thinking": False})
     messages.append(dict(role="user", content="What are the tags for Paris and Rome? Give BOTH uppercase tags."))
-    options.update(model=model, temperature=0, max_tokens=80)
+    options.update(model=model, max_tokens=80)
+    options.setdefault("extra_body", {})["temperature"] = 0
     reply = send(messages=messages, **options)
     if claude:
         assert reply.stop_reason == "end_turn" and all(b.type == "text" for b in reply.content), reply
@@ -148,12 +179,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
     url = f"http://127.0.0.1:{parser.parse_args().port}"
-    with httpx.Client(trust_env=False) as http:
-        opts = dict(api_key="local", http_client=http, max_retries=0, timeout=120)
-        chat = openai.OpenAI(base_url=url + "/v1", **opts)
-        claude = anthropic.Anthropic(base_url=url, **opts)
+    opts = dict(api_key="local", max_retries=0, timeout=120)
+    with openai.DefaultHttpxClient(trust_env=False) as http, anthropic.DefaultHttpxClient(trust_env=False) as other:
+        chat = openai.OpenAI(base_url=url + "/v1", http_client=http, **opts)
+        claude = anthropic.Anthropic(base_url=url, http_client=other, **opts)
         model = chat.models.list().data[0].id
         print(model, "openai", openai.__version__, "anthropic", anthropic.__version__)
+        for stream in (False, True):
+            responses_roundtrip(chat, model, stream)
+            print("responses_roundtrip", "stream", stream, "passed")
         for client, run in [(chat, openai_roundtrip), (claude, anthropic_roundtrip)]:
             for stream in (False, True):
                 run(client, model, stream)

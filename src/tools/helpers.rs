@@ -34,12 +34,62 @@ pub fn strict_tool_call_validation_enabled() -> bool {
     })
 }
 
+// Strict function schemas close all objects and explicitly require each field.
+// Optional values are expressed as a union with null.
+pub(crate) fn validate_strict_schema(schema: &Value) -> Result<(), String> {
+    fn check(s: &Value) -> Result<(), String> {
+        if s["type"] == "object" || s["properties"].is_object() {
+            let required = s["required"].as_array();
+            if s["additionalProperties"] != false
+                || s["properties"].as_object().is_some_and(|properties| {
+                    properties
+                        .keys()
+                        .any(|k| !required.is_some_and(|a| a.iter().any(|v| v == k)))
+                })
+            {
+                return Err(
+                    "Each object needs additionalProperties=false and all properties required"
+                        .into(),
+                );
+            }
+        }
+        for key in ["properties", "$defs", "definitions"] {
+            if let Some(fields) = s[key].as_object() {
+                for field in fields.values() {
+                    check(field)?;
+                }
+            }
+        }
+        if let Some(items) = s.get("items") {
+            check(items)?;
+        }
+        for key in ["anyOf", "allOf", "oneOf"] {
+            if let Some(branches) = s[key].as_array() {
+                for branch in branches {
+                    check(branch)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    if schema["type"] != "object" {
+        return Err("Expected object parameters".into());
+    }
+    check(schema)?;
+    jsonschema::validator_for(schema)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Build a map of tool names to their parameter schemas
 pub fn build_tool_schema_map(tools: &[Tool]) -> HashMap<String, Value> {
     tools
         .iter()
         .map(|tool| {
             let mut schema = tool.function.parameters_schema().clone();
+            if tool.function.strict == Some(true) {
+                schema["x-xinfer-strict"] = Value::Bool(true);
+            }
             if tool.function.strict == Some(false)
                 || (tool.function.strict.is_none() && !strict_tool_call_validation_enabled())
             {
@@ -211,7 +261,12 @@ pub fn filter_tool_calls(
         };
 
         let repaired_args_obj = repair_embedded_parameter_blocks(args_obj, schema);
-        let normalized_args_obj = normalize_argument_keys(&repaired_args_obj, schema);
+        let normalized_args_obj = if schema["x-xinfer-strict"] == true {
+            // Never discard unexpected fields before strict validation.
+            repaired_args_obj
+        } else {
+            normalize_argument_keys(&repaired_args_obj, schema)
+        };
         let coerced_args_obj =
             coerce_argument_types(&normalized_args_obj, schema, &call.function.name);
 
@@ -235,6 +290,13 @@ pub fn filter_tool_calls(
         }
 
         let filtered_args = Value::Object(coerced_args_obj);
+        if schema["x-xinfer-strict"] == true
+            && !jsonschema::validator_for(schema)
+                .is_ok_and(|validator| validator.is_valid(&filtered_args))
+        {
+            invalid.push(call.clone());
+            continue;
+        }
 
         let normalized_args =
             serde_json::to_string(&filtered_args).unwrap_or_else(|_| args_str.to_string());
@@ -784,6 +846,7 @@ pub fn log_tool_calls(label: &str, tool_calls: &[ToolCall]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_resolve_tools_prefers_request() {
@@ -810,6 +873,32 @@ mod tests {
             .build()];
         let map = build_tool_schema_map(&tools);
         assert!(map.contains_key("test"));
+    }
+
+    #[test]
+    fn strict_functions_validate_nested_types_and_extra_arguments() {
+        let schema = json!({"type":"object","additionalProperties":false,"required":["tags"],
+            "properties":{"tags":{"type":"array","items":{"type":"string","enum":["A","B"]}}}});
+        validate_strict_schema(&schema).unwrap();
+        assert!(validate_strict_schema(
+            &json!({"type":"object","properties":{"x":{"type":"string"}}})
+        )
+        .is_err());
+        let tool = crate::tools::function_tool("save", "save")
+            .parameters_schema(schema)
+            .strict(true)
+            .build();
+        let map = build_tool_schema_map(&[tool]);
+        for (args, ok) in [
+            (json!({"tags":["A"]}), true),
+            (json!({"tags":["C"]}), false),
+            (json!({"tags":[123]}), false),
+            (json!({"tags":[],"extra":true}), false),
+        ] {
+            let call = crate::tools::new_tool_call("one", "save", args.to_string());
+            let (valid, _) = filter_tool_calls(&[call], &map);
+            assert_eq!(!valid.is_empty(), ok, "{args}");
+        }
     }
 
     #[test]

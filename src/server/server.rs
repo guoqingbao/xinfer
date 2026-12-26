@@ -35,6 +35,19 @@ use tokio::sync::watch;
 use tokio::task;
 use uuid::Uuid;
 
+pub(super) fn chat_sse(stream: Streamer) -> impl axum::response::IntoResponse {
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_millis(
+                env::var("KEEP_ALIVE_INTERVAL")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(100),
+            ))
+            .text("keep-alive-text"),
+    )
+}
+
 /// Helper struct to manage streaming response chunks
 /// Provides clean API for sending tokens, errors, and status notifications
 struct StreamingContext {
@@ -144,6 +157,9 @@ fn validate_openai_tool_messages(messages: &[ChatMessage]) -> Result<(), String>
     let mut pending_tool_results: Option<HashSet<String>> = None;
 
     for (idx, msg) in messages.iter().enumerate() {
+        if msg.phase.is_some() && msg.role != "assistant" {
+            return Err(format!("messages[{idx}] phase requires role=assistant"));
+        }
         if msg.role != "assistant"
             && msg
                 .tool_calls
@@ -384,7 +400,26 @@ pub(super) fn select_tools(
         .map(|m| m.cached_tools())
         .unwrap_or_default();
     let mut selected = resolve_tools(tools, &mcp);
+    let mut required = matches!(choice, Some(ToolChoice::Mode(ToolChoiceMode::Required)));
     let forced = match choice {
+        Some(ToolChoice::Allowed { allowed_tools, .. }) => {
+            if allowed_tools.mode == ToolChoiceMode::None || allowed_tools.tools.is_empty() {
+                return Err(
+                    "allowed_tools needs mode auto or required and a nonempty tools list".into(),
+                );
+            }
+            let names: HashSet<_> = allowed_tools
+                .tools
+                .iter()
+                .map(|t| &t.function.name)
+                .collect();
+            selected.retain(|tool| names.contains(&tool.function.name));
+            if selected.len() != names.len() || names.len() != allowed_tools.tools.len() {
+                return Err("Unknown or duplicate function in allowed_tools".into());
+            }
+            required = allowed_tools.mode == ToolChoiceMode::Required;
+            None
+        }
         Some(ToolChoice::Function { function, .. }) => {
             selected.retain(|tool| tool.function.name == function.name);
             if selected.is_empty() {
@@ -397,8 +432,7 @@ pub(super) fn select_tools(
         }
         _ => None,
     };
-    let required =
-        forced.is_some() || matches!(choice, Some(ToolChoice::Mode(ToolChoiceMode::Required)));
+    required |= forced.is_some();
     if required && selected.is_empty() {
         return Err("tool_choice requires at least one tool but none were provided".into());
     }
@@ -519,6 +553,18 @@ pub async fn chat_completion(
         Err(err) => return ChatResponder::ValidationError(err),
     };
 
+    let single_call = request.parallel_tool_calls == Some(false) || forced_tool_name.is_some();
+    for tool in &resolved_tools {
+        if tool.function.strict == Some(true) {
+            let schema = tool.function.parameters_schema();
+            if let Err(error) = crate::tools::helpers::validate_strict_schema(schema) {
+                return ChatResponder::ValidationError(format!(
+                    "Invalid strict schema for {}: {error}",
+                    tool.function.name
+                ));
+            }
+        }
+    }
     let parser_model_id =
         super::resolve_engine_model_id(&engine_config).unwrap_or_else(|| model_id.clone());
     let enforce_parser = engine_config.enforce_parser.clone();
@@ -537,6 +583,16 @@ pub async fn chat_completion(
         // Set max_tokens on request if not already set (needed by grammar dispatcher)
         let mut grammar_request = request.clone();
         grammar_request.tools = Some(resolved_tools.clone());
+        if matches!(
+            grammar_request.tool_choice,
+            Some(ToolChoice::Allowed { .. })
+        ) {
+            grammar_request.tool_choice = Some(if tool_choice_required {
+                ToolChoice::required()
+            } else {
+                ToolChoice::auto()
+            });
+        }
         if grammar_request.max_tokens.is_none() {
             grammar_request.max_tokens = Some(max_tokens);
         }
@@ -1018,7 +1074,10 @@ pub async fn chat_completion(
                             forced_tool_name.as_deref(),
                         );
 
-                        let valid_calls = validated_calls;
+                        let mut valid_calls = validated_calls;
+                        if single_call {
+                            valid_calls.truncate(1);
+                        }
                         let tool_calls: Option<Vec<crate::server::PublicToolCall>> =
                             if valid_calls.is_empty() {
                                 None
@@ -1075,12 +1134,7 @@ pub async fn chat_completion(
                                 }
                             }
                         }
-                        if tool_choice_required && !has_any_tool_calls {
-                            crate::log_warn!(
-                                "[Seq {}] Tool choice required but no tool calls were produced",
-                                current_seq_id
-                            );
-                        }
+                        let missing_call = tool_choice_required && !has_any_tool_calls;
                         // Send final chunk
                         let final_chunk = ChatCompletionChunk {
                             id: format!("seq-{}", current_seq_id),
@@ -1095,14 +1149,23 @@ pub async fn chat_completion(
                                     reasoning_content: None,
                                     tool_calls: None,
                                 },
-                                finish_reason: if has_any_tool_calls {
+                                finish_reason: if missing_call {
+                                    None
+                                } else if has_any_tool_calls {
                                     Some("tool_calls".to_string())
                                 } else if total_decoded_tokens >= max_tokens {
                                     Some("length".to_string())
                                 } else {
                                     Some("stop".to_string())
                                 },
-                                error: None,
+                                error: missing_call.then(|| {
+                                    vec![ErrorMsg {
+                                        message: Some(
+                                            "Model did not produce a valid required tool call"
+                                                .into(),
+                                        ),
+                                    }]
+                                }),
                             }],
                             usage: include_usage.then_some({
                                 let engine = engine_clone.read();
@@ -1213,17 +1276,7 @@ pub async fn chat_completion(
             let _ = response_tx.try_send(ChatResponse::Done);
         });
 
-        ChatResponder::Streamer(
-            Sse::new(Streamer::new(client_rx, Some(disconnect_tx))).keep_alive(
-                KeepAlive::new()
-                    .interval(Duration::from_millis(
-                        env::var("KEEP_ALIVE_INTERVAL")
-                            .map(|val| val.parse::<u64>().unwrap_or(100))
-                            .unwrap_or(100),
-                    ))
-                    .text("keep-alive-text"),
-            ),
-        )
+        ChatResponder::Streamer(Streamer::new(client_rx, Some(disconnect_tx)))
     } else {
         // Non-streaming
         let mut total_prompt_tokens = 0;
@@ -1319,10 +1372,15 @@ pub async fn chat_completion(
                     forced_tool_name.as_deref(),
                 );
 
-                let valid_calls = validated_calls;
+                let mut valid_calls = validated_calls;
+                if single_call {
+                    valid_calls.truncate(1);
+                }
                 if valid_calls.is_empty() {
                     if tool_choice_required {
-                        crate::log_warn!("Tool choice required but no tool calls were produced");
+                        return ChatResponder::ModelError(
+                            "Model did not produce a valid required tool call".into(),
+                        );
                     }
                     let fallback_text = if let Some(feedback) = invalid_feedback {
                         feedback
@@ -1878,6 +1936,7 @@ mod tests {
                 role: "assistant".to_string(),
                 content: None,
                 tool_calls: Some(vec![crate::tools::new_tool_call("call_1", "lookup", "{}")]),
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1894,6 +1953,7 @@ mod tests {
                 role: "assistant".to_string(),
                 content: None,
                 tool_calls: Some(vec![crate::tools::new_tool_call("call_1", "lookup", "{}")]),
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1911,6 +1971,7 @@ mod tests {
                 role: "assistant".to_string(),
                 content: None,
                 tool_calls: Some(vec![crate::tools::new_tool_call("call_1", "lookup", "{}")]),
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1929,6 +1990,7 @@ mod tests {
                 role: "assistant".to_string(),
                 content: None,
                 tool_calls: Some(vec![crate::tools::new_tool_call("call_1", "lookup", "{}")]),
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1949,6 +2011,7 @@ mod tests {
                     crate::tools::new_tool_call("call_1", "lookup", "{}"),
                     crate::tools::new_tool_call("call_2", "lookup", "{}"),
                 ]),
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },

@@ -975,6 +975,7 @@ impl LLMEngine {
             content: "__XINFER_REPLAY_PROBE__".to_string(),
             num_images: 0,
             tool_calls: None,
+            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }];

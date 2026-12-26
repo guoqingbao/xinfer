@@ -683,6 +683,7 @@ fn system_to_chat_message(system: &ClaudeSystem) -> Result<ChatMessage, String> 
         role: "system".to_string(),
         content: Some(content),
         tool_calls: None,
+        phase: None,
         tool_call_id: None,
         reasoning_content: None,
     })
@@ -805,6 +806,7 @@ fn flush_chat_message(
             role: role.to_string(),
             content,
             tool_calls,
+            phase: None,
             tool_call_id: None,
             reasoning_content,
         });
@@ -1183,6 +1185,7 @@ fn convert_claude_message(message: &ClaudeMessage) -> Result<Vec<ChatMessage>, S
                             role: "tool".to_string(),
                             content: Some(MessageContentType::PureText(text)),
                             tool_calls: None,
+                            phase: None,
                             tool_call_id: Some(tool_use_id.clone()),
                             reasoning_content: None,
                         });

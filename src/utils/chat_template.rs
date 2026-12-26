@@ -6,6 +6,16 @@ use regex::Regex;
 use std::sync::OnceLock;
 use tokenizers::Tokenizer;
 
+pub use openai_protocol::responses::MessagePhase as AssistantPhase;
+
+pub(crate) fn assistant_phase(finish: &str) -> Option<AssistantPhase> {
+    match finish {
+        "tool_calls" => Some(AssistantPhase::Commentary),
+        "stop" => Some(AssistantPhase::FinalAnswer),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "python")]
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[pyclass]
@@ -20,6 +30,8 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<AssistantPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
 }
 
@@ -34,6 +46,8 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<AssistantPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
 }
 
@@ -45,6 +59,7 @@ impl Message {
             content,
             num_images,
             tool_calls: None,
+            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }
@@ -307,6 +322,7 @@ impl ChatTemplate {
             content,
             num_images,
             tool_calls: None,
+            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         });
@@ -941,6 +957,7 @@ You are MiniMax.
             content: "Find the latest OpenAI release.".to_string(),
             num_images: 0,
             tool_calls: None,
+            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }]);
@@ -979,6 +996,7 @@ You are MiniMax.
             content: "<think>cached reasoning</think>\nHello".to_string(),
             num_images: 0,
             tool_calls: None,
+            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }];
@@ -1001,6 +1019,7 @@ You are MiniMax.
             content: "Inspect".into(),
             num_images: 0,
             tool_calls: None,
+            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }];
@@ -1013,6 +1032,7 @@ You are MiniMax.
         messages.push(Message {
             role:"assistant".into(),content:String::new(),num_images:0,
             tool_calls:Some(vec![serde_json::json!({"id":"a","type":"function","function":{"name":"read_file","arguments":{"path":"lib.rs"}}})]),
+            phase: None,
             tool_call_id:None,reasoning_content:None,
         });
         messages.push(Message {
@@ -1020,6 +1040,7 @@ You are MiniMax.
             content: "hello".into(),
             num_images: 0,
             tool_calls: None,
+            phase: None,
             tool_call_id: Some("a".into()),
             reasoning_content: None,
         });
@@ -1043,6 +1064,7 @@ You are MiniMax.
                 content: "Search for X".to_string(),
                 num_images: 0,
                 tool_calls: None,
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1055,6 +1077,7 @@ You are MiniMax.
                     "type": "function",
                     "function": {"name": "search", "arguments": {"q": "X"}}
                 })]),
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1063,6 +1086,7 @@ You are MiniMax.
                 content: "result: found X".to_string(),
                 num_images: 0,
                 tool_calls: None,
+                phase: None,
                 tool_call_id: Some("call_1".to_string()),
                 reasoning_content: None,
             },
@@ -1149,6 +1173,7 @@ You are MiniMax.
                 content: "Hello".to_string(),
                 num_images: 0,
                 tool_calls: None,
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1157,6 +1182,7 @@ You are MiniMax.
                 content: "<think>\n</think>\nHi there!".to_string(),
                 num_images: 0,
                 tool_calls: None,
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1165,6 +1191,7 @@ You are MiniMax.
                 content: "Do something".to_string(),
                 num_images: 0,
                 tool_calls: None,
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1206,6 +1233,7 @@ You are MiniMax.
                 content: "Search for X".to_string(),
                 num_images: 0,
                 tool_calls: None,
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1216,6 +1244,7 @@ You are MiniMax.
                 tool_calls: Some(vec![serde_json::json!({
                     "function": {"name": "search", "arguments": {"q": "X"}}
                 })]),
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1224,6 +1253,7 @@ You are MiniMax.
                 content: "result: found X".to_string(),
                 num_images: 0,
                 tool_calls: None,
+                phase: None,
                 tool_call_id: Some("call_1".to_string()),
                 reasoning_content: None,
             },
@@ -1257,6 +1287,7 @@ You are MiniMax.
                 content: "Hello".to_string(),
                 num_images: 0,
                 tool_calls: None,
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1265,6 +1296,7 @@ You are MiniMax.
                 content: "<think>I need to think</think>\nHi!".to_string(),
                 num_images: 0,
                 tool_calls: None,
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1273,6 +1305,7 @@ You are MiniMax.
                 content: "Next question".to_string(),
                 num_images: 0,
                 tool_calls: None,
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1365,6 +1398,7 @@ You are MiniMax.
                 content: "Search for OpenAI release".to_string(),
                 num_images: 0,
                 tool_calls: None,
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1378,6 +1412,7 @@ You are MiniMax.
                         "arguments": {"query": "OpenAI release"}
                     }
                 })]),
+                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1386,6 +1421,7 @@ You are MiniMax.
                 content: "Found: OpenAI released GPT-5".to_string(),
                 num_images: 0,
                 tool_calls: None,
+                phase: None,
                 tool_call_id: Some("call_1".to_string()),
                 reasoning_content: None,
             },

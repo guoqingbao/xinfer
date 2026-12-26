@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 pub mod claude_server;
 pub mod logger;
 pub mod parser;
+mod responses;
 pub mod server;
 pub mod streaming;
 use crate::core::engine::LLMEngine;
@@ -17,7 +18,7 @@ use crate::utils::image::{
     ImageData, ImageProcessConfig, ImageProcessTrait, IMAGE_PLACEHOLDER,
 };
 use axum::http::{self, StatusCode};
-use axum::response::{sse::KeepAliveStream, IntoResponse, Sse};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Json;
 use axum::Router;
@@ -64,8 +65,10 @@ where
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ChatCompletionRequest {
     pub messages: Vec<ChatMessage>,
+    pub parallel_tool_calls: Option<bool>,
     pub model: Option<String>,
     pub temperature: Option<f32>,
+    #[serde(alias = "max_completion_tokens")]
     pub max_tokens: Option<usize>,
     pub top_k: Option<isize>,
     pub top_p: Option<f32>,
@@ -375,6 +378,8 @@ pub struct ChatMessage {
     /// Tool calls made by the assistant
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<crate::tools::ToolCall>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<crate::utils::chat_template::AssistantPhase>,
     /// Tool call ID when role is "tool"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
@@ -390,6 +395,7 @@ impl ChatMessage {
             role: role.into(),
             content: Some(MessageContentType::PureText(content.into())),
             tool_calls: None,
+            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }
@@ -401,6 +407,7 @@ impl ChatMessage {
             role: "assistant".to_string(),
             content: None,
             tool_calls: Some(tool_calls),
+            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }
@@ -412,6 +419,7 @@ impl ChatMessage {
             role: "tool".to_string(),
             content: Some(MessageContentType::PureText(content.into())),
             tool_calls: None,
+            phase: None,
             tool_call_id: Some(tool_call_id.into()),
             reasoning_content: None,
         }
@@ -668,7 +676,7 @@ impl JsonError {
 impl ErrorToResponse for JsonError {}
 
 pub enum ChatResponder {
-    Streamer(Sse<KeepAliveStream<Streamer>>),
+    Streamer(Streamer),
     Completion(ChatCompletionResponse),
     Usage(UsageResponse),
     Embedding(EmbeddingResponse),
@@ -682,7 +690,7 @@ pub enum ChatResponder {
 impl IntoResponse for ChatResponder {
     fn into_response(self) -> axum::response::Response {
         match self {
-            ChatResponder::Streamer(s) => s.into_response(),
+            ChatResponder::Streamer(s) => server::chat_sse(s).into_response(),
             ChatResponder::Completion(s) => Json(s).into_response(),
             ChatResponder::Usage(s) => Json(s).into_response(),
             ChatResponder::Embedding(s) => Json(s).into_response(),
@@ -1122,6 +1130,7 @@ pub fn convert_chat_message(
                 content,
                 num_images: 0,
                 tool_calls: Some(template_calls),
+                phase: msg.phase,
                 tool_call_id: None,
                 reasoning_content: msg.reasoning_content.clone(),
             });
@@ -1142,6 +1151,7 @@ pub fn convert_chat_message(
             content,
             num_images: 0,
             tool_calls: None,
+            phase: None,
             tool_call_id: msg.tool_call_id.clone(),
             reasoning_content: None,
         });
@@ -1176,6 +1186,7 @@ pub fn convert_chat_message(
     let mut message = Message::new(role.clone(), prompt.trim().to_owned(), images.len());
     if role == "assistant" {
         message.reasoning_content = msg.reasoning_content.clone();
+        message.phase = msg.phase;
     }
     Ok(message)
 }
@@ -1624,6 +1635,10 @@ pub async fn run_server(
             }),
         )
         .route("/v1/chat/completions", post(server::chat_completion))
+        .route(
+            "/v1/responses",
+            post(responses::create).layer(axum::Extension(responses::Store::default())),
+        )
         .route("/v1/grammar", post(server::grammar_completion))
         .route("/v1/messages", post(claude_server::messages))
         .route(
@@ -1742,6 +1757,7 @@ pub async fn run_server(
         format!("📡 Supported endpoints (OpenAI/Claude):").yellow()
     );
     println!("{}", format!("   - POST /v1/chat/completions").yellow());
+    println!("{}", "   - POST /v1/responses".yellow());
     println!("{}", format!("   - POST /v1/messages").yellow());
     println!(
         "{}",
@@ -1842,6 +1858,7 @@ mod tests {
             role: "user".to_string(),
             content: Some(MessageContentType::PureText("hello world".to_string())),
             tool_calls: None,
+            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }];
@@ -1874,6 +1891,7 @@ mod tests {
             role: "assistant".to_string(),
             content: None,
             tool_calls: Some(vec![tool_call]),
+            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         };

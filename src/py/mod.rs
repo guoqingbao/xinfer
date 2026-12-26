@@ -332,6 +332,7 @@ impl Message {
             content,
             num_images,
             tool_calls: None,
+            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }
