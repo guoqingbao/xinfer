@@ -258,7 +258,7 @@ impl HttpTransport {
 
     /// Parse SSE event data from response text
     /// Only extracts JSON-RPC messages (starting with '{'), filtering out ping and other non-JSON events
-    fn parse_sse_events(text: &str) -> Vec<String> {
+    pub(crate) fn parse_sse_events(text: &str) -> Vec<String> {
         let mut events = Vec::new();
         let mut current_data = String::new();
 

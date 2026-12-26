@@ -170,6 +170,8 @@ fn history_never_replays_incomplete_calls() -> Result<()> {
         system: String::new(),
         mode: Mode::Ask,
         thinking: false,
+        compact_percent: default_compact_percent(),
+        web: false,
         updated: now(),
     })?;
     let user = json!({"role":"user","content":"debug"});
@@ -191,6 +193,50 @@ fn history_never_replays_incomplete_calls() -> Result<()> {
     db.event("1", "tool", json!({"id":"a","output":"ok"}))?;
     db.event("1", "tool", json!({"id":"b","output":"second"}))?;
     assert_eq!(db.history("1")?.last().unwrap()["content"], "second");
+    Ok(())
+}
+
+#[test]
+fn compacted_history_replays_only_the_latest_checkpoint() -> Result<()> {
+    let db = Store::open(Path::new(":memory:"))?;
+    let session: Session = serde_json::from_value(json!({
+        "id":"one","title":"legacy","workspace":"/test","cwd":".","executor":"local",
+        "system":"","mode":"read","thinking":false,"updated":0
+    }))?;
+    assert_eq!(session.compact_percent, 80);
+    assert!(compact_percent(49).is_err() && compact_percent(96).is_err());
+    assert_eq!((compact_percent(50)?, compact_percent(95)?), (50, 95));
+    db.save(&session)?;
+    let answer = json!({"role":"assistant","content":"finished"});
+    db.event(
+        "one",
+        "user",
+        json!({"role":"user","content":"original prompt"}),
+    )?;
+    for summary in ["first summary", "second summary"] {
+        let current = vec![
+            json!({"role":"user","content":summary}),
+            json!({"role":"user","content":"latest"}),
+        ];
+        db.event(
+            "one",
+            "compaction",
+            json!({"before":5000,"after":850,"messages":current}),
+        )?;
+        assert_eq!(db.history("one")?, current);
+        db.event("one", "assistant", answer.clone())?;
+    }
+    db.event("one", "user", json!({"role":"user","content":"follow-up"}))?;
+    let history = db.history("one")?;
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[0]["content"], "second summary");
+    assert_eq!(history[2], answer);
+    assert_eq!(history[3]["content"], "follow-up");
+    let events = db.events("one", 0)?;
+    assert_eq!(events.len(), 6);
+    assert_eq!(events[0]["data"]["content"], "original prompt");
+    assert_eq!(events[1]["data"], json!({"before":5000,"after":850}));
+    assert_eq!(db.events_before("one", 0)?.0, events);
     Ok(())
 }
 
@@ -225,6 +271,7 @@ async fn large_reads_resume_at_utf8_boundaries_without_gaps() -> Result<()> {
             assert!(next > offset && next <= offset + 24000);
             assert!(text.is_char_boundary(next));
             assert!(info.contains(&format!("next_offset={next}")));
+            assert!(!info.contains("Continue"));
             offset = next;
         } else {
             assert!(info.contains("End of file"));
@@ -247,6 +294,8 @@ fn replay_compacts_identical_pages_without_changing_transcript() -> Result<()> {
         system: String::new(),
         mode: Mode::Smart,
         thinking: false,
+        compact_percent: default_compact_percent(),
+        web: false,
         updated: now(),
     })?;
     db.event("1", "user", json!({"role":"user","content":"inspect"}))?;
@@ -293,6 +342,8 @@ fn session_permission_applies_to_pending_and_later_calls_only_in_that_session() 
         system: "".into(),
         mode: Mode::Smart,
         thinking: false,
+        compact_percent: default_compact_percent(),
+        web: false,
         updated: now(),
     };
     let other = Session {
@@ -483,7 +534,140 @@ async fn search_one_file() -> Result<()> {
     let result = p
         .run("search", json!({"path":"main.rs","query":"fn main"}))
         .await?;
-    assert_eq!(result.output, "main.rs:2: fn main() {}\n");
+    assert!(result.output.starts_with("main.rs:2: fn main() {}\n"));
+    assert!(result.output.contains("path=\"main.rs\", start_line=2"));
+    assert!(!result.output.contains("call read_file"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn range_metadata_does_not_request_another_read() -> Result<()> {
+    let p = Project::new();
+    std::fs::write(p.0.join("long.rs"), "// code\n".repeat(750))?;
+    let page = p
+        .run(
+            "read_file",
+            json!({"path":"long.rs","start_line":501,"limit":100}),
+        )
+        .await?;
+    assert!(page
+        .output
+        .ends_with("600: // code\n[Lines 501-600 of 750]"));
+    assert!(!page.output.contains("601"));
+    assert_eq!(page.next_line, Some(601));
+    let next = p
+        .run(
+            "read_file",
+            json!({"path":"long.rs","start_line":601,"limit":1}),
+        )
+        .await?;
+    assert!(next.output.starts_with("601: // code\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn numbered_pages_and_guarded_edits_preserve_source() -> Result<()> {
+    let p = Project::new();
+    let path = p.0.join("example");
+    let input = "文件\r\n  abc\r\n  abc\r\n\r\nend";
+    std::fs::write(&path, input)?;
+    let page = p
+        .run(
+            "read_file",
+            json!({"path":"example","start_line":2,"limit":2}),
+        )
+        .await?;
+    assert_eq!(page.output, "2:   abc\r\n3:   abc\r\n[Lines 2-3 of 5]");
+    assert_eq!(page.next_line, Some(4));
+    assert_eq!(page.next_offset, None);
+    let page = p
+        .run("read_file", json!({"path":"example","start_line":4}))
+        .await?;
+    assert!(page.output.starts_with("4: \r\n5: end\n[End of file."));
+    assert!(p
+        .run("read_file", json!({"path":"example","start_line":6}))
+        .await
+        .is_err());
+    assert!(p
+        .run(
+            "read_file",
+            json!({"path":"example","start_line":1,"offset":0})
+        )
+        .await
+        .is_err());
+    for args in [
+        json!({"path":"example","old":"abc","new":"xyz"}),
+        json!({"path":"example","old":"abc","new":"xyz","start_line":1}),
+        json!({"path":"example","old":"2:   abc","new":"xyz","start_line":2}),
+    ] {
+        assert!(p.run("edit_file", args).await.is_err());
+    }
+    assert_eq!(std::fs::read_to_string(&path)?, input);
+    p.run(
+        "edit_file",
+        json!({"path":"example","start_line":3,"old":"  abc\n","new":"  xyz\n  more\n"}),
+    )
+    .await?;
+    assert_eq!(
+        std::fs::read_to_string(&path)?,
+        "文件\r\n  abc\r\n  xyz\r\n  more\r\n\r\nend"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_context_is_not_repeated_and_legacy_byte_offsets_resume() -> Result<()> {
+    let p = Project::new();
+    let head = "文件\r\n// preface\r\n";
+    let target = "fn start() {\r\n    call();\r\n}\r\n";
+    let text = format!("{head}{target}fn stop() {{}}\n");
+    std::fs::write(p.0.join("src.rs"), &text)?;
+    let matches = p
+        .run(
+            "search",
+            json!({"path":"src.rs","query":"^fn (start|stop)","mode":"regex","context":2}),
+        )
+        .await?
+        .output;
+    assert!(matches.contains("src.rs:3: fn start() {"));
+    assert_eq!(matches.matches("call();").count(), 1);
+    assert!(matches.contains("src.rs:6: fn stop"));
+    let first = p
+        .run(
+            "read_file",
+            json!({"path":"src.rs","offset":head.len(),"limit":3}),
+        )
+        .await?;
+    assert!(first.output.starts_with(target));
+    assert_eq!(first.next_offset, Some(head.len() + target.len()));
+    let next = p
+        .run(
+            "read_file",
+            json!({"path":"src.rs","offset":first.next_offset}),
+        )
+        .await?;
+    assert!(next.output.starts_with("fn stop"));
+    assert_eq!(next.next_offset, None);
+    let one = p.run("search", json!({"query":"fn ","limit":1})).await?;
+    assert!(one.output.contains("truncated") && !one.output.contains("fn stop"));
+    let literal = p.run("search", json!({"query":"^fn"})).await?;
+    assert!(literal.output.starts_with("No matches"));
+    for args in [
+        json!({"offset":1}),
+        json!({"limit":0}),
+        json!({"limit":501}),
+    ] {
+        let mut args = args;
+        args["path"] = json!("src.rs");
+        assert!(p.run("read_file", args).await.is_err());
+    }
+    for args in [
+        json!({"query":"[","mode":"regex"}),
+        json!({"query":"fn","limit":101}),
+        json!({"query":"fn","context":6}),
+    ] {
+        assert!(p.run("search", args).await.is_err());
+    }
     Ok(())
 }
 
@@ -500,6 +684,8 @@ fn open_latest_page_then_recover_every_earlier_event_once() -> Result<()> {
             system: String::new(),
             mode: Mode::Smart,
             thinking: false,
+            compact_percent: default_compact_percent(),
+            web: false,
             updated: now(),
         })?;
     }
@@ -544,5 +730,76 @@ fn open_latest_page_then_recover_every_earlier_event_once() -> Result<()> {
         before = page[0]["id"].as_i64().unwrap();
     }
     assert_eq!(count, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn glob_scopes_paths_and_respects_workspace() -> Result<()> {
+    let p = Project::new();
+    for file in [
+        "a.rs",
+        "src/a.rs",
+        "src/z/b.rs",
+        "src/z/b.rsx",
+        "src/z/bb.rs",
+        "target/out.rs",
+        "node_modules/skip.rs",
+    ] {
+        let f = p.0.join(file);
+        std::fs::create_dir_all(f.parent().unwrap())?;
+        std::fs::write(f, "")?;
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(p.0.join("src"), p.0.join("link"))?;
+    let all = executor::execute(
+        &p.0,
+        ".",
+        call("glob", json!({"pattern":"**/*.rs"})),
+        false,
+        false,
+    )
+    .await?;
+    assert_eq!(all.output, "a.rs\nsrc/a.rs\nsrc/z/b.rs\nsrc/z/bb.rs");
+    let scoped = p
+        .run("glob", json!({"path":"src","pattern":"*/?.rs"}))
+        .await?;
+    assert_eq!(scoped.output, "src/z/b.rs");
+    assert!(p
+        .run("glob", json!({"pattern":"**","limit":1}))
+        .await?
+        .output
+        .contains("truncated"));
+    for args in [
+        json!({"pattern":"../*"}),
+        json!({"pattern":"**","path":"../"}),
+        json!({"pattern":"/etc/*"}),
+        json!({"pattern":"*","limit":101}),
+    ] {
+        assert!(p.run("glob", args).await.is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn web_tools_are_opt_in_per_session() -> Result<()> {
+    let db = Store::open(Path::new(":memory:"))?;
+    let mut session: Session = serde_json::from_value(json!({
+        "id":"legacy", "title":"", "workspace":"/test", "cwd":".", "executor":"local", "mode":"read", "thinking":false, "updated":0
+    }))?;
+    assert!(!session.web);
+    db.save(&session)?;
+    session.id = "second".into();
+    session.web = true;
+    db.save(&session)?;
+    assert!(db.get("second")?.web && !db.get("legacy")?.web);
+    for local in [true, false] {
+        for web in [true, false] {
+            let tools = executor::tools(false, local, web);
+            for name in ["web_search", "web_fetch"] {
+                assert_eq!(tools.iter().any(|t| t["function"]["name"] == name), web);
+            }
+            assert!(!tools.iter().any(|t| t["function"]["name"] == "run"));
+        }
+    }
     Ok(())
 }

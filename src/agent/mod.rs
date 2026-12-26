@@ -40,6 +40,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod turn;
+mod web;
 mod workspaces;
 use executor::{Call, Mode, Outcome};
 use store::{Session, Store};
@@ -81,6 +82,7 @@ type App = Arc<Workspace>;
 struct Job {
     steer: tokio::sync::mpsc::Sender<String>,
     status: String,
+    compacting_tokens: Option<usize>,
     partial: String,
     decode: Option<metrics::Decode>,
     stop: CancellationToken,
@@ -321,8 +323,23 @@ async fn state(State(app): State<App>) -> Reply {
         "instance":app.instance,"restored":app.restored,"managed":app.control.available(),"presets":turn::presets(),"limit":app.limit,"chat_port":app.chat_port,"model":app.model,"root":app.root}),
     ))
 }
+fn default_compact_percent() -> u8 {
+    80
+}
+fn compact_percent(percent: u8) -> Result<u8> {
+    ensure!(
+        (50..=95).contains(&percent),
+        "Auto-compaction must be between 50% and 95%"
+    );
+    Ok(percent)
+}
+
 #[derive(Deserialize)]
 struct Create {
+    #[serde(default = "default_compact_percent")]
+    compact_percent: u8,
+    #[serde(default)]
+    web: bool,
     workspace: Option<PathBuf>,
     system: Option<String>,
     cwd: String,
@@ -332,6 +349,7 @@ struct Create {
     thinking: bool,
 }
 async fn create(State(app): State<App>, Json(c): Json<Create>) -> Reply {
+    let compact_percent = compact_percent(c.compact_percent)?;
     let workspace = c.workspace.unwrap_or_else(|| app.root.clone());
     app.db.check_root(&workspace, &app.data)?;
     let cwd = if c.executor == "local" {
@@ -364,6 +382,8 @@ async fn create(State(app): State<App>, Json(c): Json<Create>) -> Reply {
         executor: c.executor,
         mode: c.mode,
         thinking: c.thinking,
+        web: c.web,
+        compact_percent,
         updated: now(),
     };
     app.db.save(&s)?;
@@ -408,12 +428,15 @@ async fn events(
     let job = jobs.get(&id);
     Ok(Json(json!({
         "events":events, "older":older, "context":context, "more":more, "decode_tps":decode_tps,
+        "compacting_tokens":job.and_then(|j|j.compacting_tokens),
         "partial":job.map(|j|&j.partial), "status":job.map(|j|&j.status),
         "approval":job.and_then(|j|j.approval.as_ref().map(|p|&p.0))
     })))
 }
 #[derive(Deserialize)]
 struct Update {
+    compact_percent: Option<u8>,
+    web: Option<bool>,
     system: Option<String>,
     mode: Option<Mode>,
     title: Option<String>,
@@ -428,6 +451,12 @@ async fn update(
     ensure!(!jobs.contains_key(&id), "Session running");
     let _lease = workspaces::reserve(&app.data, &id)?;
     let mut s = app.db.get(&id)?;
+    if let Some(web) = opts.web {
+        s.web = web;
+    }
+    if let Some(p) = opts.compact_percent {
+        s.compact_percent = compact_percent(p)?;
+    }
     if let Some(t) = opts.system {
         s.system = t;
     }
@@ -507,6 +536,11 @@ impl Workspace {
     }
     async fn invoke(&self, s: &Session, call: Call) -> Result<Outcome> {
         ensure!(!call.writes() || s.mode != Mode::Read, "Read-only session");
+        if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+            // Always execute on the operator host, even for a paired workspace.
+            ensure!(s.web, "Web access is disabled");
+            return web::execute(&self.client, &call).await;
+        }
         if s.executor == "local" {
             let _guard = self.gate.lock().await;
             executor::execute(&s.workspace, &s.cwd, call, s.mode != Mode::Read, true).await
@@ -540,6 +574,7 @@ async fn git(State(app): State<App>, Param(id): Param<String>, Json(args): Json<
             Job {
                 steer: tokio::sync::mpsc::channel(1).0,
                 status: "git".into(),
+                compacting_tokens: None,
                 partial: String::new(),
                 decode: None,
                 stop: CancellationToken::new(),

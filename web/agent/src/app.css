@@ -934,6 +934,21 @@ details[open] summary svg:last-child {
   transform: rotate(180deg);
 }
 details > pre,
+.webSources {
+  display: grid;
+  gap: 5px;
+  margin-block: 8px;
+  overflow-wrap: anywhere;
+}
+.webSources a {
+  color: var(--accent);
+  font-size: 12px;
+}
+@media (max-width: 520px) {
+  .webToggle span {
+    display: none;
+  }
+}
 .tooloutput {
   margin: 7px;
 }
@@ -1118,9 +1133,33 @@ small {
   height: 100%;
   transition: width 0.5s;
 }
+.contextTrack {
+  position: relative;
+}
+.contextTrack::after {
+  content: '';
+  position: absolute;
+  left: var(--threshold);
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  background: var(--fg);
+  box-shadow: 0 0 0 1px var(--card);
+}
 .contextbar {
   height: 10px;
-  gap: 2px;
+}
+.compactHint {
+  color: var(--accent);
+}
+.compactSetting {
+  display: block;
+  margin-top: 16px;
+}
+.compactSetting input[type='range'] {
+  padding: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 .legend {
   margin-bottom: 9px;

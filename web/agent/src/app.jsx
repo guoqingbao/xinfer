@@ -67,6 +67,7 @@ import {
   timestamp,
   usePoll,
   base,
+  num,
   short,
 } from './lib'
 import { Inspector, Review, KV } from './inspector'
@@ -452,11 +453,14 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
       cwd: '.',
       mode: 'smart',
       thinking: false,
+      web: false,
+      compact_percent: 80,
       system: db.presets.Engineer,
     },
   )
   const id = s?.id,
     opts = s || prefs
+  const compactPercent = opts.compact_percent ?? 80
   const remote = db.executors.find((e) => e.id === opts.executor)
   const [edit, setEdit] = useState(opts)
   const last = useRef(null),
@@ -467,7 +471,12 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
   const [savedThrough, setSavedThrough] = useState(null)
   const [older, setOlder] = useState(false)
   const [loadingOlder, setLoadingOlder] = useState(false)
-  const [ctx, setContext] = useState(null)
+  const [lastContext, setContext] = useState(null)
+  const ctx = job.compacting_tokens
+    ? { usage: { total_tokens: job.compacting_tokens } }
+    : lastContext
+  const usage = (100 * (ctx?.usage?.total_tokens || 0)) / db.limit
+  const compactHint = t(`Auto-compact at ${compactPercent}%`, `达到 ${compactPercent}% 时自动压缩`)
   const ready = !id || savedThrough !== null
   const rows = React.useMemo(() => timeline(events, older), [events, older])
   const busy = !!job.status || waiting || !ready
@@ -490,8 +499,10 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
       setOlder(!!data.older)
     }
     if (batch.length) append((list) => [...list, ...batch])
-    const context = batch.findLast((e) => e.kind === 'context')?.data ?? data.context
-    if (context) setContext(context)
+    const latest = batch.findLast((e) => ['context', 'compaction'].includes(e.kind))
+    if (latest?.kind === 'compaction') {
+      setContext({ compacted: true, usage: { total_tokens: latest.data.after } })
+    } else if (latest || data.context) setContext(latest?.data ?? data.context)
     setJob({ ...data, events: batch })
   }
   usePoll(poll, id ? (job.status || waiting ? 320 : 1300) : 0, [id])
@@ -664,6 +675,17 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
             <Brain />
             {t('Thinking', '思考')}
           </button>
+          <button
+            disabled={busy}
+            className={'chip webToggle' + (opts.web ? ' active' : '')}
+            aria-label={t('Web search', '联网搜索')}
+            aria-pressed={!!opts.web}
+            title={opts.web ? t('Disable web search', '关闭联网搜索') : t('Enable web search via Exa', '通过 Exa 启用联网搜索')}
+            onClick={() => change({ web: !opts.web })}
+          >
+            <Globe />
+            <span>{t('Web', '联网')}</span>
+          </button>
           {settingsButton}
           <div className="spacer" />
           {job.status && (
@@ -711,8 +733,15 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
         <div className="sessionMetrics">
           {id && <DecodeSpeed job={job} last={ctx?.decode_tps} />}
           {ctx ? (
-            <button onClick={() => panel(true)}>
+            <button onClick={() => panel(true)} title={compactHint}>
               {short(ctx.usage?.total_tokens)} / {short(db.limit)} {t('context', '上下文')}
+              {usage >= compactPercent - 5 && job.status !== 'compacting' && (
+                <span className="compactHint">
+                  {usage >= compactPercent
+                    ? t('Compaction threshold reached', '已达到压缩阈值')
+                    : compactHint}
+                </span>
+              )}
             </button>
           ) : (
             <span className="hint">Shift + Enter {t('for newline', '换行')}</span>
@@ -806,7 +835,8 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
                       <div className="answer" data-saved={saved} key={e.id}>
                         <div className="inline byline">
                           <Logo />
-                          xInfer <time>{timestamp(e.ts)}</time>
+                          xInfer {d.phase === 'commentary' && t('· Progress', '· 进展')}
+                          <time>{timestamp(e.ts)}</time>
                           <CopyButton text={d.content} />
                         </div>
                         <Markdown text={d.content} />
@@ -826,6 +856,14 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
                         )}
                       </div>
                     )
+                  if (e.kind === 'compaction')
+                    return (
+                      <p className="event compactHint" key={e.id} role="status">
+                        {t('Context compacted', '上下文已压缩')} · {num(d.before)} → {num(d.after)}{' '}
+                        {t('tokens', '词元')}
+                        {d.fallback && t(' · Used excerpts', ' · 已使用原文摘录')}
+                      </p>
+                    )
                   if (['error', 'stopped', 'git'].includes(e.kind))
                     return (
                       <p className={'event ' + e.kind} key={e.id}>
@@ -842,13 +880,15 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
                 {job.status && (
                   <div className="status">
                     <Logo />
-                    {job.status === 'approval'
-                      ? t('Waiting for your approval', '等待您的批准')
-                      : job.status === 'working'
-                        ? t('Running tool', '正在运行工具')
-                        : job.partial
-                          ? t('Writing', '生成中')
-                          : t('Thinking', '思考中')}
+                    {job.status === 'compacting'
+                      ? t('Compacting context', '正在压缩上下文')
+                      : job.status === 'approval'
+                        ? t('Waiting for your approval', '等待您的批准')
+                        : job.status === 'working'
+                          ? t('Running tool', '正在运行工具')
+                          : job.partial
+                            ? t('Writing', '生成中')
+                            : t('Thinking', '思考中')}
                     <i />
                     <i />
                     <i />
@@ -868,6 +908,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
             refresh,
             stats,
             context: ctx,
+            compacting: job.status === 'compacting',
             ready,
             tick: events.findLast((e) => e.id > savedThrough && (e.kind === 'tool' || e.kind === 'git'))
               ?.id,
@@ -976,6 +1017,35 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
             value={edit.system}
             onChange={(e) => setEdit({ ...edit, system: e.target.value })}
           />
+          <label className="compactSetting">
+            <span className="row">
+              {t('Auto-compact context at', '自动压缩上下文阈值')}
+              <strong>{edit.compact_percent ?? 80}%</strong>
+            </span>
+            <input
+              type="range"
+              min="50"
+              max="95"
+              step="1"
+              disabled={busy}
+              value={edit.compact_percent ?? 80}
+              onChange={(e) => setEdit({ ...edit, compact_percent: e.target.valueAsNumber })}
+            />
+            <span className="row tiny muted">
+              <span>50%</span>
+              <span>
+                {num(Math.ceil((db.limit * (edit.compact_percent ?? 80)) / 100))} / {num(db.limit)}{' '}
+                {t('tokens', '词元')}
+              </span>
+              <span>95%</span>
+            </span>
+          </label>
+          <p className="small muted">
+            {t(
+              'Before the next model call, summarize earlier messages and tool results. The full transcript stays here.',
+              '达到阈值后，下次调用模型前会自动总结早期消息和工具结果。完整记录仍可查看。',
+            )}
+          </p>
           <ModeInfo mode={opts.mode} />
           <div className="row">
             {s && (
@@ -988,7 +1058,11 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
               className="primary"
               disabled={busy}
               onClick={async () => {
-                await change({ title: edit.title, system: edit.system })
+                await change({
+                  title: edit.title,
+                  system: edit.system,
+                  compact_percent: edit.compact_percent ?? 80,
+                })
                 configure(false)
               }}
             >
@@ -1023,7 +1097,7 @@ function ToolGroup({ items, saved, active, approval, decision, review }) {
   const skipped = items.filter((x) => x.result?.skipped).length
   const incomplete = !active && !last.result
   const { name, args } = last.d.call
-  const detail = args.command || args.path || args.query || args.action
+  const detail = args.command || args.url || args.pattern || args.path || args.query || args.action
   const label = waiting
     ? t('Awaiting approval', '等待批准')
     : active
@@ -1178,7 +1252,25 @@ function ToolOutput({ name, args, result }) {
         <strong>{t('Result', '返回结果')}</strong>
         <CopyButton text={text} />
       </div>
-      {name === 'read_file' && args.path?.endsWith('.md') && !result.error ? (
+      {['web_search', 'web_fetch'].includes(name) && !!result.sources?.length && (
+        <nav className="webSources" aria-label={t('Sources', '来源')}>
+          {result.sources.map(({ title, url }) => {
+            let source
+            try {
+              source = new URL(url)
+            } catch {
+              return null
+            }
+            if (!['http:', 'https:'].includes(source.protocol) || source.username || source.password) return null
+            return (
+              <a key={url} href={source.href} target="_blank" rel="noopener noreferrer">
+                {source.hostname} · {title}
+              </a>
+            )
+          })}
+        </nav>
+      )}
+      {name === 'read_file' && args.path?.endsWith('.md') && !result.error && !/^\d+: /.test(text) ? (
         <Markdown text={text} />
       ) : name === 'git' && args.action === 'diff' ? (
         <Diff diff={text} />
@@ -1208,6 +1300,9 @@ function Tool({ d, result, approval, decision, review, busy, approved, scope }) 
       write_file: FilePenLine,
       edit_file: FilePenLine,
       search: Search,
+      glob: FolderOpen,
+      web_search: Globe,
+      web_fetch: Globe,
       run: Terminal,
       start_process: Terminal,
       process_status: Terminal,
@@ -1222,8 +1317,10 @@ function Tool({ d, result, approval, decision, review, busy, approved, scope }) 
           <I />
           <b>{name}</b>
           <span>
-            {args.command || args.query || args.path || args.action || '.'}
-            {args.offset && ' · +' + args.offset}
+            {args.command || args.url || args.pattern || args.query || args.path || args.action || '.'}
+            {args.start_line != null && ' · ' + t('line ', '行 ') + args.start_line}
+            {args.offset != null && ' · ' + t('byte ', '字节 ') + args.offset}
+            {name === 'read_file' && args.limit != null && ' · ' + args.limit + t(' lines', ' 行')}
           </span>
           {approved !== undefined && (
             <time>

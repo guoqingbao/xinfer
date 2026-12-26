@@ -154,6 +154,11 @@ const serve = async (r) => {
   if (url.endsWith('/git')) return done({ repo: { files: [], branch: 'main', branches: [] } })
   if (url.startsWith('/api/sessions/')) {
     const id = url.split('/').pop()
+    if (req.method() === 'PATCH') {
+      const session = sessions.find((e) => e.id === id)
+      Object.assign(session, req.postDataJSON())
+      return done(session)
+    }
     if (req.method() === 'DELETE') {
       if (shouldFail) return r.fulfill({ status: 400, json: { error: 'Stop the session first' } })
       assert(sessions.some((e) => e.id === id))
@@ -171,6 +176,13 @@ const serve = async (r) => {
           { id: 2 * i + 2, kind: 'tool', data: { id: name, name, output: result, ms: 32 } },
         ]
       })
+      events.push(
+        { id: 9, kind: 'call', data: { id: 'web', call: { name: 'web_search', args: { query: 'Rust Option' } } } },
+        { id: 10, kind: 'tool', data: { id: 'web', name: 'web_search', output: 'untrusted <img>', sources: [
+          { url: 'https://doc.rust-lang.org/', title: 'Rust <em>docs</em>' },
+          { url: 'javascript:alert(1)', title: 'unsafe' },
+        ] } },
+      )
       return done({ events })
     }
     if (id === 'session2') {
@@ -325,7 +337,30 @@ const serve = async (r) => {
         .evaluate((el) => getComputedStyle(el).animationName),
       'none',
     )
+    const web = p.getByRole('button', { name: 'Web search', exact: true })
+    assert.equal(await web.getAttribute('aria-pressed'), 'false')
+    const webDialogs = []
+    const recordDialog = async (dialog) => {
+      webDialogs.push(dialog.message())
+      await dialog.dismiss()
+    }
+    p.on('dialog', recordDialog)
+    await web.click()
+    assert.deepEqual(webDialogs, [])
+    await p.locator('.webToggle[aria-pressed=true]').waitFor()
+    assert.equal(sessions[2].web, true)
     await snap('history-latest')
+    await p.getByRole('button', { name: 'Session settings' }).first().click()
+    const threshold = p.getByRole('slider')
+    assert.equal(await threshold.inputValue(), '80')
+    await threshold.press('End')
+    assert.equal(await threshold.inputValue(), '95')
+    await threshold.press('Home')
+    assert.equal(await threshold.inputValue(), '50')
+    await snap('compact-settings')
+    await p.getByRole('button', { name: 'Save settings' }).click()
+    await p.locator('.inspector .compactHint').getByText('50%').waitFor()
+    assert.equal(sessions[2].compact_percent, 50)
     await timeline.evaluate((el) => {
       el.scrollTop = 0
     })
@@ -354,10 +389,24 @@ const serve = async (r) => {
     await p.getByText('Response 140', { exact: true }).waitFor()
     assert(await atBottom())
     assert.equal(await readContext(), '42.7%')
+    assert.equal(await web.getAttribute('aria-pressed'), 'true')
+    await web.click()
+    p.off('dialog', recordDialog)
+    assert.deepEqual(webDialogs, [])
+    await p.locator('.webToggle[aria-pressed=false]').waitFor()
+    assert.equal(sessions[2].web, false)
     console.log('Open at latest reply, stable context, anchored older pages and forward polling OK')
     await group('/workspace').locator('.session').nth(1).click()
+    assert.equal(await web.getAttribute('aria-pressed'), 'false')
     await click('.grouphead')
     const tools = p.locator('.toolgroup .tool')
+    await tools.nth(4).locator('summary').click()
+    const source = p.locator('.webSources a')
+    await source.waitFor()
+    assert.equal(await source.count(), 1)
+    assert.equal(await source.textContent(), 'doc.rust-lang.org · Rust <em>docs</em>')
+    assert.equal(await source.getAttribute('rel'), 'noopener noreferrer')
+    await tools.nth(4).locator('summary').click()
     await tools.nth(0).locator('summary').click()
     assert.equal(await tools.nth(0).locator('pre.terminal').textContent(), '<em>literal text</em>')
     assert.equal(await tools.nth(0).locator('pre.terminal em').count(), 0)
@@ -488,6 +537,20 @@ const serve = async (r) => {
     streaming = { status: 'thinking', decode_tps: 88.5 }
     await p.getByText('88.5 tok/s', { exact: true }).waitFor()
     console.log('Decode speed hold, timeout and resume OK')
+    streaming = {
+      status: 'working',
+      events: [{ id: 3, kind: 'context', data: { usage: { total_tokens: 26500 } } }],
+    }
+    await p.locator('.sessionMetrics').getByText('Compaction threshold reached').waitFor()
+    streaming = { status: 'compacting', compacting_tokens: 27000 }
+    await p.locator('.status').filter({ hasText: 'Compacting context' }).waitFor()
+    streaming = {
+      status: 'thinking',
+      events: [{ id: 4, kind: 'compaction', data: { before: 27000, after: 4000, fallback: true } }],
+    }
+    await p.getByText('Context compacted · 27,000 → 4,000 tokens · Used excerpts').waitFor()
+    assert.equal(await p.locator('.sessionMetrics .compactHint').count(), 0)
+    console.log('Compaction setting, threshold hint and timeline OK')
     await p.getByRole('button', { name: 'Navigation' }).click()
     await group('/other').locator('.chosen').waitFor()
     assert(
@@ -549,7 +612,8 @@ const serve = async (r) => {
     assert.match(await directoryHelp.textContent(), /保留“\.”.*子目录.*添加工作区/)
     await p.locator('dialog select[name=executor]').selectOption('remote')
     assert.match(await directoryHelp.textContent(), /远程执行器的根目录/)
-    await p.keyboard.press('Escape')
+    await click('dialog .primary')
+    await p.getByRole('button', { name: '联网搜索' }).waitFor()
     await p.locator('.navitem').nth(2).click()
     await p.getByText('活动日志', { exact: true }).waitFor()
     await snap('activityzh')

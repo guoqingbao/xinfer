@@ -17,6 +17,10 @@ pub(super) struct Session {
     pub system: String,
     pub mode: Mode,
     pub thinking: bool,
+    #[serde(default = "default_compact_percent")]
+    pub compact_percent: u8,
+    #[serde(default)]
+    pub web: bool,
     pub updated: i64,
 }
 
@@ -126,9 +130,17 @@ impl Store {
         Ok(())
     }
     fn event_row(row: &rusqlite::Row<'_>) -> Result<Value> {
+        let kind: String = row.get(2)?;
+        let mut data: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
+        // Checkpoint messages are for model replay only. The original transcript
+        // is already available to the UI, including all tool results.
+        if kind == "compaction" {
+            if let Some(fields) = data.as_object_mut() {
+                fields.remove("messages");
+            }
+        }
         Ok(json!({"id":row.get::<_,i64>(0)?,"ts":row.get::<_,i64>(1)?,
-            "kind":row.get::<_,String>(2)?,
-            "data":serde_json::from_str::<Value>(&row.get::<_,String>(3)?)?}))
+            "kind":kind, "data":data}))
     }
 
     // Forward cursor used by live polling and existing API clients.
@@ -197,23 +209,28 @@ impl Store {
     // Only complete model turns are replayed. Interrupted tool calls are never re-executed.
     pub fn history(&self, id: &str) -> Result<Vec<Value>> {
         let db = self.0.lock();
-        let mut stmt=db.prepare("SELECT kind,data FROM events WHERE session=? AND kind IN ('user','assistant','tool','error','stopped') ORDER BY id DESC LIMIT 192")?;
+        let mut stmt=db.prepare("SELECT kind,data FROM events WHERE session=? AND kind IN ('user','assistant','tool','error','stopped','compaction') ORDER BY id DESC")?;
         let mut rows = stmt.query([id])?;
         // Reconstruct complete exchanges in chronological order. Keep valid earlier
         // turns after an interruption, and discard a dangling assistant tool batch
         // (e.g. the server restarted during an approval). Never retry side effects.
+        let mut history = vec![];
         let mut tail = vec![];
         let mut size = 0;
         while let Some(row) = rows.next()? {
             let kind: String = row.get(0)?;
             let raw: String = row.get(1)?;
+            if kind == "compaction" {
+                let mut checkpoint: Value = serde_json::from_str(&raw)?;
+                history = serde_json::from_value(checkpoint["messages"].take())?;
+                break;
+            }
             size += raw.len();
             if size > 1024 * 1024 && !tail.is_empty() {
                 break;
             }
             tail.push((kind, serde_json::from_str::<Value>(&raw)?));
         }
-        let mut history = vec![];
         let mut pending = vec![];
         let mut batch = 0;
         for (kind, data) in tail.into_iter().rev() {

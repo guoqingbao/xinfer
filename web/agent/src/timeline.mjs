@@ -24,9 +24,9 @@ export function timeline(events, older = false) {
       }
       activity?.push(data)
     } else if (kind === 'assistant' && data.content?.trim()) {
-      rows.push({ ...event, activity: data.tool_calls?.length ? null : activity?.slice() })
+      rows.push({ ...event, activity: data.phase === 'commentary' || data.tool_calls?.length ? null : activity?.slice() })
       group = pending = undefined
-    } else if (['user', 'stopped', 'error', 'git'].includes(kind)) {
+    } else if (['user', 'stopped', 'error', 'git', 'compaction'].includes(kind)) {
       if (kind === 'user') activity = []
       rows.push(event)
       group = pending = undefined
