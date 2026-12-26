@@ -202,7 +202,7 @@ fn request(
     let mut body = json!({"model":model,"messages":history,"stream":true,
         "stream_options":{"include_usage":true},"thinking":thinking,"temperature":0});
     if wrap_up {
-        // Only repeated duplicate batches reach this path. Do not advertise
+        // After repeated stalled batches, do not advertise
         // tools in a prompt whose parser is disabled.
         body["tool_choice"] = json!("none");
         body["messages"]
@@ -303,6 +303,82 @@ mod tests {
             .sum())
     }
 
+    fn test_turn() -> Result<(Store, Vec<Value>)> {
+        let db = Store::open(Path::new(":memory:"))?;
+        db.save(&serde_json::from_value::<Session>(json!({
+            "id":"one","title":"test","workspace":"/test","cwd":".","executor":"local",
+            "mode":"ask","thinking":false,"updated":0
+        }))?)?;
+        let user = json!({"role":"user","content":"Print the working directory"});
+        db.event("one", "user", user.clone())?;
+        Ok((db, vec![user]))
+    }
+
+    #[test]
+    fn unknown_tool_returns_feedback_and_allows_a_corrected_call() -> Result<()> {
+        let (db, mut messages) = test_turn()?;
+        let tools = executor::tools(true, true, false);
+        let mut progress = Progress::default();
+        let proposal = |id: &str, name: &str| {
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"type":"function","id":id,"function":{"name":name,"arguments":r#"{"command":"pwd"}"#}}
+            ]})
+        };
+        assert!(
+            record_batch(&db, "one", &mut messages, proposal("a", "run_file"), &tools)?.is_none()
+        );
+        progress.finish_batch(false);
+        assert_eq!(db.history("one")?, messages);
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[2]["tool_call_id"], "a");
+        let feedback = messages[2]["content"].as_str().unwrap();
+        assert!(feedback.contains("Unknown tool run_file"));
+        assert!(feedback.contains("read_file") && feedback.contains(", run"));
+        assert!(!feedback.contains("web_search"));
+
+        let body = request("model", false, &messages, &tools, progress.wrap_up());
+        assert_eq!(body["tools"], json!(tools));
+        let req: ChatCompletionRequest = serde_json::from_value(body)?;
+        build_messages_and_images(&req.messages, None)?;
+        let corrected =
+            record_batch(&db, "one", &mut messages, proposal("b", "run"), &tools)?.unwrap();
+        assert_eq!(corrected[0].arg("command")?, "pwd");
+        assert!(!progress.duplicate(&corrected[0]));
+        assert!(corrected[0].needs_approval(&Mode::Ask, &HashSet::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_arguments_skip_all_calls_and_leave_no_pending_approvals() -> Result<()> {
+        let (db, mut messages) = test_turn()?;
+        let tools = executor::tools(true, true, false);
+        let batch = json!({"role":"assistant","content":"","tool_calls":[
+            {"id":"a","function":{"name":"run","arguments":{"command":"pwd"}}},
+            {"id":"b","function":{"name":"read_file","arguments":"{"}}
+        ]});
+        assert!(record_batch(&db, "one", &mut messages, batch.clone(), &tools)?.is_none());
+        assert_eq!(messages[2]["tool_call_id"], "a");
+        assert_eq!(messages[3]["tool_call_id"], "b");
+        assert!(messages[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid JSON arguments for read_file"));
+        assert_eq!(messages[1]["tool_calls"][1]["function"]["arguments"], "{}");
+        assert_eq!(db.history("one")?, messages);
+        let events = db.events("one", 0)?;
+        assert_eq!(events.len(), 6);
+        for pair in events[2..].chunks_exact(2) {
+            assert_eq!(pair[0]["kind"], "call");
+            assert_eq!(pair[0]["data"]["pending"], false);
+            assert_eq!(pair[1]["kind"], "tool");
+            assert_eq!(pair[1]["data"]["skipped"], true);
+        }
+        // Reused IDs cannot form another valid exchange.
+        assert!(record_batch(&db, "one", &mut messages, batch, &tools).is_err());
+        assert_eq!(db.events("one", 0)?, events);
+        Ok(())
+    }
+
     #[test]
     fn productive_batches_keep_tools_after_step_48_and_compaction() -> Result<()> {
         let mut progress = Progress::default();
@@ -330,7 +406,8 @@ mod tests {
                 json!({"id":id,"type":"function","function":{"name":"read_file",
                 "arguments":{"path":format!("file{step}")}}}),
             ];
-            let calls = validate_calls(&batch, &tools, &messages)?;
+            validate_call_ids(&batch, &messages)?;
+            let calls = validate_calls(&batch, &tools)?;
             assert!(!progress.duplicate(&calls[0]));
             progress.record(&calls[0]);
             progress.finish_batch(true);

@@ -137,23 +137,36 @@ fn composition(
     }
     Ok(parts)
 }
-// Validate the whole batch before executing even the first action. Parser
-// backends can supply a JSON object or an OpenAI-encoded argument string.
-fn validate_calls(calls: &[Value], tools: &[Value], history: &[Value]) -> Result<Vec<Call>> {
-    // A reused ID would make the next request invalid after the tool has
-    // already run. Reject the entire batch before any side effects.
+// Invalid IDs cannot be paired with results in the next request. Check them
+// before recording any part of the batch, even a rejected one.
+fn validate_call_ids(calls: &[Value], history: &[Value]) -> Result<()> {
     let mut ids: HashSet<_> = history
         .iter()
         .filter_map(|m| m["tool_call_id"].as_str().map(str::trim))
         .collect();
+    for item in calls {
+        let id = item["id"].as_str().context("Missing tool call ID")?;
+        ensure!(
+            !id.trim().is_empty() && ids.insert(id.trim()),
+            "Empty or repeated tool call ID"
+        );
+    }
+    Ok(())
+}
+
+// Parser backends can supply an object or an OpenAI-encoded argument string.
+fn arguments(function: &Value) -> Result<Value> {
+    match &function["arguments"] {
+        Value::String(raw) => Ok(serde_json::from_str(raw)?),
+        args => Ok(args.clone()),
+    }
+}
+
+// Validate the whole batch before executing even the first action.
+fn validate_calls(calls: &[Value], tools: &[Value]) -> Result<Vec<Call>> {
     calls
         .iter()
         .map(|item| {
-            let id = item["id"].as_str().context("Missing tool call ID")?;
-            ensure!(
-                !id.trim().is_empty() && ids.insert(id.trim()),
-                "Empty or repeated tool call ID"
-            );
             let name = item["function"]["name"]
                 .as_str()
                 .context("Missing tool name")?;
@@ -162,12 +175,8 @@ fn validate_calls(calls: &[Value], tools: &[Value], history: &[Value]) -> Result
                 .find(|t| t["function"]["name"] == name)
                 .with_context(|| format!("Unknown tool {name}"))?;
             let schema = &tool["function"]["parameters"];
-            let args = &item["function"]["arguments"];
-            let mut args = if let Some(raw) = args.as_str() {
-                serde_json::from_str(raw)?
-            } else {
-                args.clone()
-            };
+            let mut args = arguments(&item["function"])
+                .with_context(|| format!("Invalid JSON arguments for {name}"))?;
             let fields = args
                 .as_object_mut()
                 .context("Tool arguments must be an object")?;
@@ -206,6 +215,93 @@ fn validate_calls(calls: &[Value], tools: &[Value], history: &[Value]) -> Result
             Ok(call)
         })
         .collect()
+}
+
+// Invalid proposals still need a renderable assistant message. Keep simple
+// arguments for the transcript and UI, but never execute this fallback.
+fn rejected_call(raw: &Value) -> Call {
+    fn identifier(s: &str) -> bool {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+    }
+    let function = &raw["function"];
+    let name = function["name"]
+        .as_str()
+        .filter(|s| identifier(s))
+        .unwrap_or("invalid_tool");
+    let mut args = arguments(function).unwrap_or_default();
+    if let Some(fields) = args.as_object_mut() {
+        fields.retain(|k, v| identifier(k) && v.is_string());
+    } else {
+        args = json!({});
+    }
+    Call {
+        name: name.into(),
+        args,
+    }
+}
+
+fn record_batch(
+    db: &Store,
+    session: &str,
+    messages: &mut Vec<Value>,
+    mut assistant: Value,
+    tools: &[Value],
+) -> Result<Option<Vec<Call>>> {
+    let calls = assistant["tool_calls"]
+        .as_array_mut()
+        .context("Missing tool calls")?;
+    validate_call_ids(calls, messages)?;
+    let (batch, error) = match validate_calls(calls, tools) {
+        Ok(batch) => (batch, None),
+        Err(error) => (calls.iter().map(rejected_call).collect(), Some(error)),
+    };
+    for (raw, call) in calls.iter_mut().zip(&batch) {
+        if error.is_some() {
+            raw["type"] = json!("function");
+            raw["function"] = json!({"name":call.name});
+        }
+        raw["function"]["arguments"] = json!(call.args.to_string());
+    }
+    db.event(session, "assistant", assistant.clone())?;
+    let index = messages.len();
+    messages.push(assistant);
+    let Some(error) = error else {
+        return Ok(Some(batch));
+    };
+
+    // Pair every ID, including valid siblings. Give the model one correction
+    // at the end of the batch and list only tools enabled for this session.
+    let available = tools
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let feedback = format!(
+        "No calls in this batch ran. {error:#}. Available tools: {available}. \
+         Correct the tool name or arguments using the provided schemas and retry if needed."
+    );
+    for (i, call) in batch.iter().enumerate() {
+        let id = &messages[index]["tool_calls"][i]["id"];
+        let output = if i + 1 == batch.len() {
+            feedback.as_str()
+        } else {
+            "Skipped because the batch was invalid. No action was taken."
+        };
+        db.event(
+            session,
+            "call",
+            json!({"call":call,"ticket":uuid(),"id":id,"pending":false,"inspection":false}),
+        )?;
+        db.event(
+            session,
+            "tool",
+            json!({"name":call.name,"id":id,"output":output,"skipped":true,"error":true,"ms":0}),
+        )?;
+        messages.push(json!({"role":"tool","tool_call_id":id,"content":output}));
+    }
+    Ok(None)
 }
 
 // Track progress within a user instruction. Never silently repeat a side
@@ -412,7 +508,7 @@ async fn turn(
             if wrap_up { &[] } else { &tools },
             &mut counts,
         )?;
-        let (mut assistant, usage, finish) = tokio::select! {
+        let (assistant, usage, finish) = tokio::select! {
             biased;
             Some(text)=pending.recv()=>{instruction=Some(text); continue}
             response=generate(app,Some(&s.id),body)=>response?,
@@ -455,12 +551,11 @@ async fn turn(
             !wrap_up && finish == "tool_calls",
             "Unexpected or incomplete tool calls"
         );
-        let validated = validate_calls(&calls, &tools, &messages)?;
-        for (i, call) in validated.iter().enumerate() {
-            assistant["tool_calls"][i]["function"]["arguments"] = json!(call.args.to_string());
-        }
-        app.db.event(&s.id, "assistant", assistant.clone())?;
-        messages.push(assistant);
+        let Some(validated) = record_batch(&app.db, &s.id, &mut messages, assistant, &tools)?
+        else {
+            progress.finish_batch(false);
+            continue;
+        };
         let mut made_progress = false;
         for (raw, call) in calls.iter().zip(validated) {
             let id = raw["id"].as_str().context("Missing tool call ID")?;
@@ -718,12 +813,9 @@ mod tests {
         let mut batch: Vec<_> = (0..24).map(|i| json!({
             "id":format!("call_{i}"), "function":{"name":"read_file","arguments":{"path":format!("{i}.rs")}}
         })).collect();
-        assert_eq!(
-            validate_calls(&batch, &tools, &[]).unwrap().len(),
-            batch.len()
-        );
+        assert_eq!(validate_calls(&batch, &tools).unwrap().len(), batch.len());
         batch.last_mut().unwrap()["function"]["arguments"]["path"] = json!(false);
-        assert!(validate_calls(&batch, &tools, &[]).is_err());
+        assert!(validate_calls(&batch, &tools).is_err());
     }
 
     #[test]
@@ -731,17 +823,17 @@ mod tests {
         let tools = executor::tools(true, true, false);
         let read = json!({"id":"1","function":{"name":"read_file","arguments":{"path":"lib.rs","offset":10}}});
         let list = json!({"id":"2","function":{"name":"list_files","arguments":"{}"}});
-        let batch = validate_calls(&[read.clone(), list.clone()], &tools, &[]).unwrap();
+        let batch = validate_calls(&[read.clone(), list.clone()], &tools).unwrap();
         assert_eq!(batch[0].args["offset"], 10);
         let quoted = json!({"id":"3","function":{"name":"read_file","arguments":{"path":"lib.rs","offset":"10","limit":"40"}}});
-        let normalized = validate_calls(&[quoted], &tools, &[]).unwrap();
+        let normalized = validate_calls(&[quoted], &tools).unwrap();
         assert_eq!(
             normalized[0].args,
             json!({"path":"lib.rs","offset":10,"limit":40})
         );
         let history = [json!({"role":"tool","tool_call_id":"1","content":"done"})];
-        assert!(validate_calls(&[list.clone(), read.clone()], &tools, &history).is_err());
-        assert!(validate_calls(&[read.clone(), read], &tools, &[]).is_err());
+        assert!(validate_call_ids(&[list.clone(), read.clone()], &history).is_err());
+        assert!(validate_call_ids(&[read.clone(), read], &[]).is_err());
         for invalid in [
             json!({"name":"git","arguments":{"action":"stage"}}),
             json!({"name":"write_file","arguments":{"path":"x"}}),
@@ -752,7 +844,6 @@ mod tests {
             assert!(validate_calls(
                 &[list.clone(), json!({"id":"3","function":invalid})],
                 &tools,
-                &[]
             )
             .is_err());
         }
