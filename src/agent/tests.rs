@@ -29,14 +29,19 @@ fn call(name: &str, args: Value) -> Call {
 #[test]
 fn bearer_required() {
     let mut h = HeaderMap::new();
-    let t = token();
+    let t = login_token();
+    assert_eq!(t.len(), 16);
+    assert!(t
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')));
     assert!(!authorized(&h, &t));
     h.insert(
         header::AUTHORIZATION,
         format!("Bearer {t}").parse().unwrap(),
     );
     assert!(authorized(&h, &t));
-    assert!(!authorized(&h, &token()));
+    assert!(!authorized(&h, &login_token()));
+    assert!(!authorized(&h, &t[..15]));
 }
 #[test]
 fn grants_are_scoped_to_file_and_mode() {
@@ -145,6 +150,7 @@ fn history_never_replays_incomplete_calls() -> Result<()> {
     db.save(&Session {
         id: "1".into(),
         title: String::new(),
+        workspace: "/test".into(),
         cwd: ".".into(),
         executor: "local".into(),
         system: String::new(),
@@ -221,6 +227,7 @@ fn replay_compacts_identical_pages_without_changing_transcript() -> Result<()> {
     db.save(&Session {
         id: "1".into(),
         title: String::new(),
+        workspace: "/test".into(),
         cwd: ".".into(),
         executor: "local".into(),
         system: String::new(),
@@ -253,6 +260,7 @@ fn session_permission_applies_to_pending_and_later_calls_only_in_that_session() 
     let mut s = Session {
         id: uuid(),
         title: "".into(),
+        workspace: "/test".into(),
         cwd: ".".into(),
         executor: "local".into(),
         system: "".into(),

@@ -552,9 +552,9 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 | `--f` | 单独使用时为本地 GGUF 文件；配合 `--m <model_id>` 时为远程 GGUF 文件名 |
 | `--d` | 设备 ID（如 `--d 0,1`） |
 | `--agent` | 启动推理 API、Chat UI 和需要令牌的智能体工作区 |
-| `--agent-root` | 本地执行器的可信项目目录，默认为当前目录 |
+| `--agent-root` | 初始工作区和可选的共享执行器根目录，默认为当前目录 |
 | `--agent-bind` | 工作区 IPv4 监听地址，默认为 `0.0.0.0` |
-| `--agent-data` | 保存历史记录和设置的目录，必须位于项目目录之外 |
+| `--agent-data` | 指定独立的数据目录，必须位于所有项目之外。默认情况下，切换端口后，工作区侧栏仍保留各项目及其会话 |
 | `--ui-server` | 仅启动 API 和 Chat UI |
 | `--server` | API 服务器。无参数：`0.0.0.0:8000`；或 `host[:port]`、`file:///path`、`socket:///path`、`unix:///path` |
 | `--i` | 交互式 CLI 对话 |

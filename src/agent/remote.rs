@@ -96,7 +96,8 @@ pub(super) async fn expose(State(app): State<App>, Json(opts): Json<Expose>) -> 
     let der = cert.cert.der().to_vec();
     let config =
         RustlsConfig::from_der(vec![der.clone()], cert.signing_key.serialize_der()).await?;
-    let secret = token();
+    // Pairing credentials use the existing 64-character hex format.
+    let secret = format!("{}{}", uuid(), uuid());
     let credential = format!("{secret}.{}", B64.encode(der));
     let stop = CancellationToken::new();
     let service = Service {

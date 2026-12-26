@@ -29,6 +29,12 @@ The browser test redirects a pending write, confirms the original file is absent
 
 The parallel test creates six read-only sessions with a shared long prefix. It checks all 12 responses against distinct tags and requires at least 75% prompt reuse on each follow-up. Run with prefix caching enabled and enough free capacity for the batch. This threshold is a regression check for the fixture.
 
+## Workspace persistence
+
+For a restart check, launch with a fresh `XDG_DATA_HOME` on Linux, omitting `--agent-data`. Use **Add workspace** to register a second disposable repository with a different Git branch. Create a file named `marker.txt` with a distinct value in each repository. Use each folder's **+** to ask the model to read its marker. Check both answers and branch names. Add an empty third workspace and delete a test session.
+
+Stop xInfer. Keep the same `XDG_DATA_HOME`, change the API port and launch directory, and open the new link in a fresh browser. Verify all three groups, both answers, both branches, and the absence of the deleted session. The Rust workspace tests also cover migration from older per-port profiles and isolation with `--agent-data`.
+
 ## Coding task
 
 Open a new session in `ledger-app`, select **Ask to write**, then send the following request.

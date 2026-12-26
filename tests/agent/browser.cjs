@@ -119,6 +119,6 @@ const snap = async (page, name) => {
     await browser.close()
   }
 })().catch((e) => {
-  console.error(e.message.replace(/#token=[a-f0-9]+/g, '#token=[redacted]').slice(0, 450))
+  console.error(e.message.replace(/#token=[A-Za-z0-9_-]+/g, '#token=[redacted]').slice(0, 450))
   process.exitCode = 1
 })

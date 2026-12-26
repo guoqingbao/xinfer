@@ -40,6 +40,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod turn;
+mod workspaces;
 use executor::{Call, Mode, Outcome};
 use store::{Session, Store};
 
@@ -49,8 +50,9 @@ fn now() -> i64 {
 fn uuid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
-fn token() -> String {
-    format!("{}{}", uuid(), uuid())
+fn login_token() -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    URL_SAFE_NO_PAD.encode(rand::random::<[u8; 12]>())
 }
 fn authorized(headers: &HeaderMap, token: &str) -> bool {
     headers
@@ -96,6 +98,7 @@ struct Workspace {
     limit: usize,
     tokenizer: tokenizers::Tokenizer,
     root: PathBuf,
+    data: PathBuf,
     api: String,
     chat_port: u16,
     secret: String,
@@ -111,6 +114,7 @@ pub struct Prepared {
     listener: tokio::net::TcpListener,
     api: SocketAddr,
     root: PathBuf,
+    data: PathBuf,
     db: Arc<Store>,
 }
 
@@ -142,53 +146,13 @@ pub async fn prepare(
         root.is_dir() && root.parent().is_some(),
         "Choose a workspace directory"
     );
-    let data = data.unwrap_or(
-        dirs::data_local_dir()
-            .context("No user data directory")?
-            .join("xinfer")
-            .join(format!("agent-{}", api.port())),
-    );
-    std::fs::create_dir_all(&data)?;
-    let data = data.canonicalize()?;
-    ensure!(
-        !data.starts_with(&root),
-        "Use --agent-data outside the executor workspace"
-    );
-    let private = data.join("private");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        if !private.exists() {
-            std::fs::DirBuilder::new().mode(0o700).create(&private)?;
-        }
-        ensure!(
-            private.symlink_metadata()?.is_dir()
-                && private.metadata()?.permissions().mode() & 0o077 == 0,
-            "Agent private directory must be owner-only"
-        );
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(&private)?;
-    let db = Arc::new(Store::open(&private.join("workspace.sqlite"))?);
-    {
-        let conn = db.0.lock();
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS model_folders(path TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY, root TEXT)",
-        )?;
-        let key = root.to_str().context("Expected a UTF-8 workspace path")?;
-        conn.execute("INSERT OR IGNORE INTO workspace VALUES(1,?)", [key])?;
-        let saved: String =
-            conn.query_row("SELECT root FROM workspace WHERE id=1", [], |r| r.get(0))?;
-        ensure!(
-            key == saved,
-            "This history belongs to a different workspace. Choose another --agent-data path."
-        );
-    }
+    let (db, data) = workspaces::open(&root, data)?;
     Ok(Prepared {
         before: catalog::snapshot().await,
         listener,
         api,
         root,
+        data,
         db,
     })
 }
@@ -230,6 +194,7 @@ impl Prepared {
             limit: engine.read().econfig.max_model_len.unwrap_or(32768),
             tokenizer: engine.read().tokenizer.clone(),
             root: self.root,
+            data: self.data,
             db: self.db,
             engine: engine.clone(),
             model,
@@ -294,6 +259,7 @@ fn routes(app: App) -> Router {
         .route("/state", get(state))
         .route("/models", get(catalog::list).post(catalog::folder))
         .route("/server", post(control::change))
+        .route("/workspaces", post(workspaces::add))
         .route("/sessions", post(create))
         .route("/sessions/{id}", get(events).delete(remove).patch(update))
         .route("/sessions/{id}/run", post(turn::run))
@@ -335,6 +301,7 @@ async fn auth(
 async fn state(State(app): State<App>) -> Reply {
     let executors: Vec<_> = app.db.executors()?.iter().map(|e| e.public()).collect();
     let sessions = app.db.list()?;
+    let workspaces = app.db.roots()?;
     let share = app
         .sharing
         .lock()
@@ -348,12 +315,13 @@ async fn state(State(app): State<App>) -> Reply {
         .map(|(k, j)| (k.clone(), j.status.clone()))
         .collect();
     Ok(Json(
-        json!({"sessions":sessions,"executors":executors,"sharing":share,"jobs":jobs,
+        json!({"sessions":sessions,"workspaces":workspaces,"executors":executors,"sharing":share,"jobs":jobs,
         "instance":app.instance,"restored":app.restored,"managed":app.control.available(),"presets":turn::presets(),"limit":app.limit,"chat_port":app.chat_port,"model":app.model,"root":app.root}),
     ))
 }
 #[derive(Deserialize)]
 struct Create {
+    workspace: Option<PathBuf>,
     system: Option<String>,
     cwd: String,
     executor: String,
@@ -362,8 +330,10 @@ struct Create {
     thinking: bool,
 }
 async fn create(State(app): State<App>, Json(c): Json<Create>) -> Reply {
+    let workspace = c.workspace.unwrap_or_else(|| app.root.clone());
+    app.db.check_root(&workspace, &app.data)?;
     let cwd = if c.executor == "local" {
-        executor::directory(&app.root, &c.cwd)?
+        executor::directory(&workspace, &c.cwd)?
             .to_string_lossy()
             .into_owned()
     } else {
@@ -384,6 +354,7 @@ async fn create(State(app): State<App>, Json(c): Json<Create>) -> Reply {
         c.cwd
     };
     let s = Session {
+        workspace,
         system: c.system.unwrap_or_else(|| turn::CODER.into()),
         id: uuid(),
         title: "".into(),
@@ -442,6 +413,7 @@ async fn update(
 ) -> Reply {
     let jobs = app.jobs.lock();
     ensure!(!jobs.contains_key(&id), "Session running");
+    let _lease = workspaces::reserve(&app.data, &id)?;
     let mut s = app.db.get(&id)?;
     if let Some(t) = opts.system {
         s.system = t;
@@ -464,6 +436,7 @@ async fn update(
 async fn remove(State(app): State<App>, Param(id): Param<String>) -> Reply {
     let jobs = app.jobs.lock();
     ensure!(!jobs.contains_key(&id), "Stop the session first");
+    let _lease = workspaces::reserve(&app.data, &id)?;
     app.db
         .0
         .lock()
@@ -523,7 +496,7 @@ impl Workspace {
         ensure!(!call.writes() || s.mode != Mode::Read, "Read-only session");
         if s.executor == "local" {
             let _guard = self.gate.lock().await;
-            executor::execute(&self.root, &s.cwd, call, s.mode != Mode::Read, true).await
+            executor::execute(&s.workspace, &s.cwd, call, s.mode != Mode::Read, true).await
         } else {
             self.remote(&s.executor)?.execute(s.cwd.clone(), call).await
         }
@@ -564,7 +537,14 @@ async fn git(State(app): State<App>, Param(id): Param<String>, Json(args): Json<
     } else {
         None
     };
+    let _lease = _reservation
+        .as_ref()
+        .map(|_| workspaces::reserve(&app.data, &id))
+        .transpose()?;
     let s = app.db.get(&id)?;
+    if s.executor == "local" {
+        app.db.check_root(&s.workspace, &app.data)?;
+    }
     let result = app.invoke(&s, call.clone()).await?;
     if call.writes() {
         app.db.event(

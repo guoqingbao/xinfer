@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react'
+import { WorkspaceList } from './workspaces'
 import { createRoot } from 'react-dom/client'
 import {
   Activity,
@@ -12,7 +13,6 @@ import {
   ChevronRight,
   ArrowUp,
   ArrowRight,
-  MessageCircle,
   MessagesSquare,
   Square,
   Settings2,
@@ -161,17 +161,20 @@ function Home(prefs) {
   }
   const session = db?.sessions.find((s) => s.id === id)
   const [generation, next] = useState(0)
-  const create = () => {
+  const [draftRoot, setDraftRoot] = useState(null)
+  const workspace = session?.workspace || draftRoot || db?.root
+  const create = (root = workspace) => {
+    setDraftRoot(root)
     open('')
     next((x) => x + 1)
   }
-  const [query, filter] = useState('')
   const [deleteId, confirmDelete] = useState(null)
   const target = db?.sessions.find((s) => s.id === deleteId)
   function removed(deleted) {
     historyVersion.current++
     setDb((prev) => ({ ...prev, sessions: prev.sessions.filter((s) => s.id !== deleted) }))
     if (id === deleted) {
+      setDraftRoot(workspace)
       select('')
       sessionStorage.removeItem('session')
     }
@@ -234,97 +237,56 @@ function Home(prefs) {
       <nav className="rail">
         <div className="brand">
           <Logo />
-          xInfer<span>Workspace</span>
+          xInfer
+          <button
+            className="newsession"
+            title={t('New session', '新建会话') + ' (Ctrl/⌘ K)'}
+            onClick={() => create()}
+          >
+            <Plus />
+            {t('New session', '新建会话')}
+          </button>
           <IconButton title={t('Close', '关闭')} onClick={() => setDrawer(false)}>
             <X />
           </IconButton>
         </div>
-        <button className="newsession" onClick={create}>
-          <Plus />
-          {t('New session', '新建会话')}
-          <kbd>⌘ K</kbd>
-        </button>
-        {nav.map(([p, I, name]) => (
-          <button
-            className={'navitem ' + (page === p ? 'selected' : '')}
-            key={p}
-            onClick={() => navigate(p)}
+        <div className="railNav">
+          {nav.map(([p, I, name]) => (
+            <button
+              className={'navitem ' + (page === p ? 'selected' : '')}
+              key={p}
+              onClick={() => navigate(p)}
+            >
+              <I />
+              {name}
+            </button>
+          ))}
+          <a
+            className="navitem"
+            href={`http://${location.hostname}:${db.chat_port}/`}
+            target="_blank"
+            rel="noreferrer"
           >
-            <I />
-            {name}
-          </button>
-        ))}
-        <a
-          className="navitem"
-          href={`http://${location.hostname}:${db.chat_port}/`}
-          target="_blank"
-          rel="noreferrer"
-        >
-          <MessagesSquare />
-          {t('Chat', '聊天')}
-          <ExternalLink />
-        </a>
-        <div className="rule" />
-        <div className="row recent">
-          <span>{t('SESSIONS', '会话')}</span>
-          <Search />
+            <MessagesSquare />
+            {t('Chat', '聊天')}
+            <ExternalLink />
+          </a>
         </div>
-        <input
-          className="search"
-          placeholder={t('Find a session…', '搜索会话…')}
-          value={query}
-          onChange={(e) => filter(e.target.value)}
+        <WorkspaceList
+          {...{ db, workspace, drawer, create, open, refresh, confirmDelete }}
+          active={page === 'agent' ? id : null}
         />
-        <div className="sessions">
-          {db.sessions
-            .filter((s) => (s.title + s.cwd).toLowerCase().includes(query.toLowerCase()))
-            .map((s) => (
-              <div
-                key={s.id}
-                className={'sessionRow ' + (page === 'agent' && id === s.id ? 'chosen' : '')}
-              >
-                <button className="session" onClick={() => open(s.id)} title={s.title || s.cwd}>
-                  {db.jobs[s.id] ? (
-                    db.jobs[s.id] === 'approval' ? (
-                      <ShieldAlert />
-                    ) : (
-                      <LoaderCircle className="spin" />
-                    )
-                  ) : (
-                    <MessageCircle />
-                  )}
-                  <span>{s.title || base(s.cwd)}</span>
-                </button>
-                <IconButton
-                  title={
-                    db.jobs[s.id]
-                      ? t('Stop the session before deleting it', '请先停止会话再删除')
-                      : t('Delete session', '删除会话')
-                  }
-                  aria-label={t('Delete session', '删除会话') + ' · ' + (s.title || s.cwd)}
-                  disabled={!!db.jobs[s.id]}
-                  onClick={() => confirmDelete(s.id)}
-                >
-                  <Trash2 />
-                </IconButton>
-              </div>
-            ))}
-          {!db.sessions.length && (
-            <p className="muted small">{t('Your sessions will appear here.', '会话将显示在这里。')}</p>
-          )}
-        </div>
-        <button
-          className={'navitem ' + (page === 'settings' ? 'selected' : '')}
-          onClick={() => navigate('settings')}
-        >
-          <Settings />
-          {t('Settings', '设置')}
-        </button>
-        <div className="host">
-          <i className={offline ? 'offline' : 'live'} />
-          <div>
+        <div className="railFooter">
+          <button
+            className={'navitem ' + (page === 'settings' ? 'selected' : '')}
+            onClick={() => navigate('settings')}
+          >
+            <Settings />
+            {t('Settings', '设置')}
+          </button>
+          <div className="host" title={db.model}>
+            <i className={offline ? 'offline' : 'live'} />
             {offline ? t('Reconnecting', '正在重新连接') : t('Server online', '服务在线')}
-            <div className="muted small">{db.model}</div>
           </div>
         </div>
       </nav>
@@ -336,8 +298,10 @@ function Home(prefs) {
           <div className="breadcrumb">
             {page === 'agent' ? (
               <>
-                <SquareTerminal />
-                {t('Agent', '智能体')}
+                <FolderOpen />
+                <span className="workspaceCrumb" title={workspace}>
+                  {base(workspace)}
+                </span>
                 <ChevronRight />
                 <b>{session?.title || t('New session', '新会话')}</b>
               </>
@@ -356,7 +320,7 @@ function Home(prefs) {
         {page === 'agent' && (
           <Agent
             key={(session?.id || 'new') + generation}
-            {...{ ...common, session, open, confirmDelete }}
+            {...{ ...common, session, workspace, open, confirmDelete }}
           />
         )}
         {page === 'stats' && <Stats {...{ ...common, range, setRange }} />}
@@ -469,7 +433,7 @@ function DecodeSpeed({ job, last }) {
   )
 }
 
-function Agent({ db, session: s, refresh, stats, open, confirmDelete, notify }) {
+function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete, notify }) {
   const t = useT(),
     [show, setShow] = useState(false),
     [settings, configure] = useState(false),
@@ -480,7 +444,14 @@ function Agent({ db, session: s, refresh, stats, open, confirmDelete, notify }) 
     [draft, write] = useState(''),
     [waiting, wait] = useState(false)
   const [prefs, setPrefs] = useState(
-    s || { executor: 'local', cwd: '.', mode: 'smart', thinking: false, system: db.presets.Engineer },
+    s || {
+      workspace,
+      executor: 'local',
+      cwd: '.',
+      mode: 'smart',
+      thinking: false,
+      system: db.presets.Engineer,
+    },
   )
   const id = s?.id,
     opts = s || prefs
@@ -691,10 +662,10 @@ function Agent({ db, session: s, refresh, stats, open, confirmDelete, notify }) 
           <button
             className="cwd"
             onClick={() => setShow(true)}
-            title={opts.cwd === '.' ? db.root : opts.cwd}
+            title={opts.cwd === '.' ? workspace : opts.cwd}
           >
             <FolderOpen />
-            {opts.cwd === '.' ? (opts.executor === 'local' ? base(db.root) : '.') : base(opts.cwd)}
+            {opts.cwd === '.' ? (opts.executor === 'local' ? base(workspace) : '.') : base(opts.cwd)}
           </button>
         </div>
         <div className="sessionMetrics">
@@ -889,7 +860,7 @@ function Agent({ db, session: s, refresh, stats, open, confirmDelete, notify }) 
                     '输入所选执行器根目录下的路径。可在设置中添加远程执行器。',
                   )}
               <br />
-              {t('Local root', '本地根目录')} · {db.root}
+              {t('Local root', '本地根目录')} · {workspace}
             </div>
             <button className="primary full">
               {s ? t('Done', '完成') : t('Use workspace', '使用工作区')}

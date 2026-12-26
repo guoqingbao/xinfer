@@ -41,6 +41,7 @@ pub(super) async fn run(
     );
     let stop = CancellationToken::new();
     let (steer, mut pending) = tokio::sync::mpsc::channel(8);
+    let lease = workspaces::reserve(&app.data, &id)?;
     let mut session = {
         let mut jobs = app.jobs.lock();
         ensure!(
@@ -54,6 +55,9 @@ pub(super) async fn run(
         let mut s = app.db.get(&id)?;
         if s.executor != "local" {
             app.remote(&s.executor)?;
+        } else {
+            app.db.check_root(&s.workspace, &app.data)?;
+            executor::directory(&s.workspace, &s.cwd)?;
         }
         if s.title.is_empty() {
             s.title = input.prompt.trim().chars().take(66).collect();
@@ -76,6 +80,7 @@ pub(super) async fn run(
         s
     };
     tokio::spawn(async move {
+        let _lease = lease;
         let result = tokio::select! {
             biased;
             _=stop.cancelled()=>app.db.event(&id,"stopped",json!({})),
@@ -489,14 +494,14 @@ async fn turn(
                 let automatic = inspection.is_some();
                 let result = if let Some(plan) = inspection {
                     let _guard = app.gate.lock().await;
-                    plan.execute(&app.root, &s.cwd).await
+                    plan.execute(&s.workspace, &s.cwd).await
                 } else {
                     match call.name.as_str() {
                         #[cfg(unix)]
                         "start_process" | "process_status" | "stop_process"
                             if s.executor == "local" && write =>
                         {
-                            process.handle(&app.root, &s.cwd, &call).await
+                            process.handle(&s.workspace, &s.cwd, &call).await
                         }
                         _ => app.invoke(s, call.clone()).await,
                     }

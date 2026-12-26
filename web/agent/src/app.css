@@ -265,12 +265,12 @@ kbd {
 }
 .rail {
   background: var(--rail);
-  width: 242px;
+  width: clamp(252px, 20vw, 292px);
   flex: none;
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 0 14px 14px;
+  padding: 0 12px 6px;
   border-right: 1px solid var(--border);
   z-index: 4;
 }
@@ -283,17 +283,11 @@ kbd {
   gap: 9px;
 }
 .brand {
-  padding: 0 7px;
-  font-size: 21px;
+  padding: 0 3px;
+  gap: 6px;
+  font-size: 20px;
   letter-spacing: -0.9px;
   font-weight: 650;
-}
-.brand span {
-  font-size: 11px;
-  color: var(--muted);
-  font-weight: 500;
-  letter-spacing: 0;
-  margin-top: 5px;
 }
 .logo {
   width: 32px;
@@ -305,18 +299,35 @@ kbd {
   display: none;
 }
 .newsession {
+  margin-left: auto;
+  gap: 5px;
   background: var(--card);
-  justify-content: flex-start;
-  gap: 10px;
   border: 1px solid var(--border);
   box-shadow: 0 2px 4px #16332506;
-  margin: 8px 0 15px;
-  padding: 10px 12px;
+  padding: 7px 10px;
+  white-space: nowrap;
 }
-kbd {
-  margin-left: auto;
-  color: var(--muted);
-  font-size: 11px;
+.railNav {
+  display: grid;
+  grid-template-columns: 1fr 1.16fr 1fr 1fr;
+  flex: none;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 6px;
+}
+.railNav .navitem {
+  position: relative;
+  flex-direction: column;
+  padding: 7px 1px;
+  gap: 4px;
+  font-size: 11.5px;
+}
+.railNav a svg:last-child {
+  position: absolute;
+  top: 5px;
+  left: calc(50% + 10px);
+  width: 10px;
+  height: 10px;
 }
 .navitem,
 .session {
@@ -328,19 +339,11 @@ kbd {
   font-size: 14px;
   text-decoration: none !important;
 }
-.navitem svg:last-child:not(:first-child) {
-  margin-left: auto;
-  width: 14px;
-}
 .selected,
 .selected:hover {
   background: var(--light);
   color: var(--accent);
   font-weight: 600;
-}
-.rule {
-  border-top: 1px solid var(--border);
-  margin: 16px 6px;
 }
 .recent,
 .eyebrow {
@@ -351,7 +354,7 @@ kbd {
   text-transform: uppercase;
 }
 .recent {
-  padding: 2px 10px;
+  padding: 0 0 0 7px;
 }
 .recent svg {
   width: 14px;
@@ -418,7 +421,6 @@ kbd {
 .breadcrumb b,
 .tool summary span,
 .revision span,
-.host > div > div,
 .files button span {
   white-space: nowrap;
   overflow: hidden;
@@ -429,23 +431,25 @@ kbd {
   color: var(--fg);
   background: var(--hover);
 }
-.host {
-  border-top: 1px solid var(--border);
+.railFooter {
+  flex: none;
   display: flex;
-  gap: 10px;
-  margin: 9px 4px 0;
-  padding: 15px 8px 3px;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid var(--border);
+  padding: 6px 4px 0 0;
+}
+.railFooter .navitem {
   font-size: 13px;
-  font-weight: 550;
+  padding: 8px;
+  gap: 7px;
 }
-.host > div {
-  min-width: 0;
-}
-.host .small {
-  font-weight: 400;
-}
-.host i {
-  margin-top: 6px;
+.host {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
 }
 .live,
 .offline,
@@ -480,6 +484,7 @@ kbd {
 }
 .breadcrumb {
   display: flex;
+  flex: 1;
   align-items: center;
   gap: 10px;
   color: var(--muted);
@@ -1451,12 +1456,45 @@ dialog.wide {
   background: var(--fg);
   transform: translateX(-50%);
 }
+@media (max-width: 1320px) {
+  .brand {
+    padding: 0;
+    font-size: 18px;
+  }
+  .brand .logo {
+    width: 26px;
+    height: 26px;
+  }
+  .newsession {
+    padding: 8px;
+    gap: 3px;
+    font-size: 12px;
+  }
+}
+@media (max-height: 480px) {
+  .rail {
+    gap: 1px;
+    padding-bottom: 0;
+  }
+  .brand {
+    height: 44px;
+  }
+  .railNav,
+  .sessions {
+    padding-bottom: 0;
+    margin-bottom: 0;
+  }
+  .railNav .navitem {
+    padding-block: 4px;
+    gap: 0;
+  }
+  .railFooter {
+    padding-top: 0;
+  }
+}
 @media (max-width: 1080px) {
   .rail {
-    width: 210px;
-  }
-  .brand span {
-    display: none;
+    width: 244px;
   }
   .inspector {
     position: absolute;
@@ -1488,7 +1526,7 @@ dialog.wide {
     display: flex;
   }
   .brand .icon {
-    margin-left: auto;
+    flex: none;
   }
   .sessionRow .icon {
     width: 42px;
@@ -1498,7 +1536,7 @@ dialog.wide {
     display: flex;
     position: absolute;
     inset: 0 auto 0 0;
-    width: 258px;
+    width: min(320px, 90vw);
   }
   .overlay {
     position: fixed;
@@ -1511,7 +1549,6 @@ dialog.wide {
     height: 54px;
   }
   .breadcrumb {
-    flex: 1;
     font-size: 12px;
   }
   .breadcrumb > svg:first-child {

@@ -1,14 +1,14 @@
 # xInfer agent workspace
 
-Start xInfer with a trusted project directory and a separate history directory. The workspace is intended for one trusted operator. Use a dedicated unprivileged account or an isolated container with only the needed project mounted.
+Start xInfer from a trusted project directory or specify one with `--agent-root`. The workspace is intended for one trusted operator. Use a dedicated unprivileged account or an isolated container with only the needed project mounted.
 
 ```bash
 ./target/release/xinfer --m /data/Qwen4-35B-A3B-FP8 \
-  --agent --agent-root /path/to/project --agent-data /path/to/private-history \
+  --agent --agent-root /path/to/project \
   --server 127.0.0.1:8000
 ```
 
-Open the highlighted **Agent UI** link immediately below the Chat UI link. The default listener prints the LAN link first and the loopback link second. Both include the same required access token in the URL fragment (`#token=…`). The browser removes its secret fragment from the address bar and stores the bearer token in session storage. Starting a new CLI process generates a new URL. Restarts and model switches from Settings retain the current token. Protect terminal output and service logs. Anyone with the URL can change permissions and run commands as the service account.
+Open the highlighted **Agent UI** link immediately below the Chat UI link. The default listener prints the LAN link first and the loopback link second. Both include the same 16-character access token in the URL fragment (`#token=…`). The browser removes its secret fragment from the address bar and stores the bearer token in session storage. Starting a new CLI process generates a new URL. Restarts and model switches from Settings retain the current token. Protect terminal output and service logs. Anyone with the URL can change permissions and run commands as the service account.
 
 | Port | Role | Access |
 | --- | --- | --- |
@@ -38,6 +38,12 @@ Expand **Model details** to check the architecture, disk size, path and planned 
 Open **Logs** to see the most recent 150 matching events. The chart counts only the events currently displayed. Search the recorded message or select an event type. Expand a row to inspect and copy the original record. API timings measure time to response headers. Inference rows show time to first token and decode speed.
 
 Use **Pause** to freeze the list. Loading **Older events** also pauses live updates. **Resume** returns to the latest matching page.
+
+## Workspaces
+
+The **Workspaces** sidebar groups saved sessions by project folder. The initial folder is the current directory or the one passed to `--agent-root`. Starting from another directory adds it to the same list. Use **Add workspace** (the folder with a plus) to register an existing absolute directory on the server. Expand a folder to reopen a session, use its **+** to start one there, or search by path or session title.
+
+Each local session keeps its original workspace and working directory, including for Git and background processes. If a folder goes missing, you can still read its history. Restore the folder before running tools. Remote sessions use the paired executor's directory. When you enable executor sharing, only the initial workspace is shared.
 
 ## Sessions and actions
 
@@ -80,7 +86,11 @@ A paired client has access to the entire shared root. The sharing host enforces 
 
 The server records completed inference sequences for the active model, including calls made outside the agent. Recent logs include HTTP status and header latency, inference times, token counts, tool timing and errors. They omit request bodies. Session history contains prompts, model text, command output, file contents and diffs. Paired credentials are stored locally in the same SQLite database without application-level encryption.
 
-The default root is the current directory. History defaults to the platform's local data directory under `xinfer/agent-<api-port>/private`. Choose `--agent-data` outside the root and use a distinct directory for each workspace. The private directory must be owner-only on Unix. Protect SQLite WAL files and backups too. Delete individual sessions from session settings. Usage aggregates persist and the activity log retains approximately 10,000 entries. Monitor disk usage.
+The default profile is stored under `xinfer/agent/private` in the OS user's local data directory. Workspaces, transcripts, paired executors, model folders, logs and usage are shared across API ports. Every operator login for this profile can access all its workspaces. To isolate them, use a separate `--agent-data` directory outside all project folders.
+
+On startup the default profile imports each older `xinfer/agent-<api-port>/private/workspace.sqlite` once. Original databases remain on disk. Stop older versions before migrating so their last changes are included. Explicit profiles upgrade in place and skip the port scan.
+
+The private directory must be owner-only on Unix. Protect SQLite WAL files and backups too. Delete individual sessions from session settings. Usage aggregates persist and the activity log retains approximately 10,000 entries. Monitor disk usage.
 
 - Traffic uses UTC hours, days, Monday-based weeks and calendar months. The current bucket is partial. The hit rate divides reused input tokens by all input tokens.
 - Prefill uses uncached prompt tokens divided by request time to first token, including queue time. Decode excludes the first token. Aggregate rates are weighted by request duration. Active rates and hardware readings are live snapshots. The UI reports telemetry dropped if the bounded queue fills or storage fails.

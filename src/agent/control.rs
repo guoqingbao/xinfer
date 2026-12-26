@@ -27,6 +27,38 @@ mod unix {
     const CHANNEL: &str = "XINFER_AGENT_CONTROL_FD";
     pub(super) static CHILD: OnceLock<(Mutex<UnixStream>, String, bool)> = OnceLock::new();
 
+    // Keep the fixed-size handoff so a running supervisor can reload an
+    // upgraded server without invalidating its existing 64-character login.
+    const SECRET_SIZE: usize = 64;
+    fn send_login(mut writer: impl Write, secret: &str, restored: bool) -> Result<()> {
+        let mut frame = [0; 1 + SECRET_SIZE];
+        frame[0] = u8::from(restored);
+        frame[1..][..secret.len()].copy_from_slice(secret.as_bytes());
+        writer.write_all(&frame)?;
+        Ok(())
+    }
+
+    fn read_login(mut reader: impl Read) -> Result<(String, bool)> {
+        let mut frame = [0; 1 + SECRET_SIZE];
+        reader.read_exact(&mut frame)?;
+        let secret = std::str::from_utf8(&frame[1..])?.trim_end_matches('\0');
+        ensure!(!secret.is_empty(), "Missing workspace login");
+        Ok((secret.to_owned(), frame[0] != 0))
+    }
+
+    #[test]
+    fn login_survives_restart_and_supervisor_upgrade() -> Result<()> {
+        let key = login_token();
+        let mut frame = Vec::new();
+        send_login(&mut frame, &key, true)?;
+        assert_eq!(read_login(frame.as_slice())?, (key, true));
+        let legacy = "a".repeat(64);
+        let frame = format!("\0{legacy}");
+        assert_eq!(read_login(frame.as_bytes())?, (legacy, false));
+        assert!(read_login(&[0; 65][..]).is_err());
+        Ok(())
+    }
+
     // Called before Tokio starts. The private socket never reaches a runner or tool.
     pub fn supervise() -> Result<()> {
         let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -42,25 +74,21 @@ mod unix {
                 fd >= 3 && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0,
                 "Invalid control socket"
             );
-            let mut socket = unsafe { UnixStream::from_raw_fd(fd) };
+            let socket = unsafe { UnixStream::from_raw_fd(fd) };
             socket.peer_addr()?;
-            let mut init = [0; 65];
-            socket.read_exact(&mut init)?;
-            let secret = String::from_utf8(init[1..].to_vec())?;
+            let (secret, restored) = read_login(&socket)?;
             ensure!(
-                CHILD
-                    .set((Mutex::new(socket), secret, init[0] != 0))
-                    .is_ok(),
+                CHILD.set((Mutex::new(socket), secret, restored)).is_ok(),
                 "Duplicate controller"
             );
             return Ok(());
         }
         let exe = std::env::current_exe()?;
-        let secret = token();
+        let secret = login_token();
         let mut previous = None;
         let mut restored = false;
         loop {
-            let (mut parent, child) = UnixStream::pair()?;
+            let (parent, child) = UnixStream::pair()?;
             let fd = child.as_raw_fd();
             let mut cmd = Command::new(&exe);
             cmd.args(&args).env(CHANNEL, fd.to_string());
@@ -80,8 +108,7 @@ mod unix {
             }
             let mut server = cmd.spawn()?;
             drop(child);
-            parent.write_all(&[restored as u8])?;
-            parent.write_all(secret.as_bytes())?;
+            send_login(&parent, &secret, restored)?;
             let status = server.wait()?;
             let mut lines = BufReader::new(parent).lines();
             let ready = matches!(lines.next(), Some(Ok(line)) if line == "ready");
@@ -171,7 +198,7 @@ pub(super) fn credentials() -> (String, bool) {
     if let Some((_, secret, restored)) = unix::CHILD.get() {
         return (secret.clone(), *restored);
     }
-    (token(), false)
+    (login_token(), false)
 }
 impl Control {
     pub fn mark_ready(&self) {

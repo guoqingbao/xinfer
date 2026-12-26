@@ -561,9 +561,9 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 | `--f` | Local GGUF file when used alone; remote GGUF filename when paired with `--m <model_id>` |
 | `--d` | Device IDs (e.g. `--d 0,1`) |
 | `--agent` | Start the inference API, Chat UI and token-protected agent workspace |
-| `--agent-root` | Trusted project directory for the local executor. Defaults to the current directory |
+| `--agent-root` | Initial workspace and optional shared executor root. Defaults to the current directory |
 | `--agent-bind` | Workspace IPv4 bind address. Defaults to `0.0.0.0` |
-| `--agent-data` | Directory outside the project for history and settings |
+| `--agent-data` | Separate profile outside all projects. By default, the Workspaces sidebar remembers folders and sessions across ports |
 | `--ui-server` | Start the API and Chat UI only |
 | `--server` | API server. Bare: `0.0.0.0:8000`; or `host[:port]`, `file:///path`, `socket:///path`, `unix:///path` |
 | `--i` | Interactive CLI chat |

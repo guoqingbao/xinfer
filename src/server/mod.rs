@@ -849,11 +849,11 @@ pub struct Args {
     #[arg(long, requires = "agent", default_value = "0.0.0.0")]
     pub agent_bind: Ipv4Addr,
 
-    /// Trusted workspace directory for the local executor (defaults to the current directory)
+    /// Initial local workspace and root for optional executor sharing (default current directory)
     #[arg(long, requires = "agent")]
     pub agent_root: Option<std::path::PathBuf>,
 
-    /// Private directory for agent history and metrics (outside the workspace)
+    /// Separate agent profile for workspaces, history and metrics (outside all project folders)
     #[arg(long, requires = "agent")]
     pub agent_data: Option<std::path::PathBuf>,
 

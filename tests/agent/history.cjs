@@ -23,7 +23,8 @@ const mock = [
 let sessions = mock.map((title, i) => ({
   id: 'session' + i,
   title,
-  cwd: '/workspace/test-service',
+  workspace: i === 3 ? '/other' : '/workspace',
+  cwd: i === 3 ? '/other' : '/workspace/test-service',
   mode: 'smart',
   executor: 'local',
   updated: Date.now() - 3600 * 1000 * (i + 1),
@@ -50,6 +51,7 @@ let state = {
   jobs: { session3: 'working' },
   limit: 32768,
   root: '/workspace',
+  workspaces: ['/workspace', '/other'],
   chat_port: 8201,
   presets: { Engineer: 'Test' },
   executors: [],
@@ -63,6 +65,13 @@ const serve = async (r) => {
     return r.fulfill({ path: 'web/agent/' + (url === '/' ? 'index.html' : 'dist' + url) })
   const done = (json) => r.fulfill({ json })
   if (url === '/api/state') return done({ ...state, sessions })
+  if (url === '/api/workspaces') {
+    const { path } = req.postDataJSON()
+    if (!path.startsWith('/'))
+      return r.fulfill({ status: 400, json: { error: 'Enter an absolute path' } })
+    state.workspaces.push(path)
+    return done({ root: path })
+  }
   if (url === '/api/models') {
     if (req.method() === 'POST') {
       const { path, remove } = req.postDataJSON()
@@ -130,6 +139,55 @@ const serve = async (r) => {
     }
     const click = async (s) => p.locator(s).first().click()
     const logsOpen = () => p.getByText('Logs', { exact: true }).first().click()
+    const group = (root) => p.locator('.workspaceGroup[aria-label="' + root + '"]')
+    await group('/other').waitFor()
+    for (const [width, height] of [
+      [1440, 920],
+      [1280, 720],
+      [1024, 768],
+      [390, 844],
+      [320, 568],
+      [740, 360],
+    ]) {
+      await p.setViewportSize({ width, height })
+      if (width <= 800 && !(await p.locator('.rail').isVisible()))
+        await p.getByRole('button', { name: 'Navigation' }).click()
+      const layout = await p.locator('.rail').evaluate((rail) => ({
+        height: rail.querySelector('.sessions').clientHeight,
+        overflow: rail.scrollWidth > rail.clientWidth || rail.scrollHeight > rail.clientHeight,
+      }))
+      assert(!layout.overflow, 'Sidebar overflow at ' + width)
+      assert(
+        layout.height >= height * (height < 480 ? 0.35 : 0.5),
+        'Workspace list too short at ' + width,
+      )
+    }
+    await click('.brand .icon')
+    await p.setViewportSize({ width: 1440, height: 920 })
+    assert.equal(await group('/workspace').locator('.session').count(), 3)
+    assert.equal(await group('/other').locator('.session').count(), 1)
+    await group('/workspace').locator('.workspaceToggle').click()
+    assert.equal(await p.locator('.session').count(), 1)
+    await p.locator('.workspaceSearch input').fill('Qwen4')
+    assert.equal(await p.locator('.workspaceGroup').count(), 1)
+    assert.equal(await group('/workspace').locator('.session').count(), 1)
+    await p.locator('.workspaceSearch input').fill('')
+    await group('/workspace').locator('.workspaceToggle').click()
+    await p.getByTitle('New session in /other').click()
+    await p.locator('.workspaceCrumb[title="/other"]').waitFor()
+    await p.getByTitle('Add workspace', { exact: true }).click()
+    await p.locator('dialog input').fill('relative')
+    await click('dialog .primary')
+    await p.locator('dialog [role=alert]').waitFor()
+    await p.locator('dialog input').fill('/projects/other')
+    await click('dialog .primary')
+    await p.locator('.workspaceCrumb[title="/projects/other"]').waitFor()
+    await snap('workspaces')
+    await p.reload()
+    await group('/projects/other').locator('.emptyWorkspace').waitFor()
+    await group('/other').locator('.session').click()
+    await p.locator('.workspaceCrumb[title="/other"]').waitFor()
+    console.log('Workspace grouping, search, add, validation and reopen OK')
     await p.getByText('Settings', { exact: true }).first().click()
     await p.locator('.modelEntry').first().waitFor()
     assert.equal(await p.locator('.modelEntry button').count(), 1)
@@ -205,6 +263,16 @@ const serve = async (r) => {
     await p.getByText('88.5 tok/s', { exact: true }).waitFor()
     console.log('Decode speed hold, timeout and resume OK')
     await p.getByRole('button', { name: 'Navigation' }).click()
+    await group('/other').locator('.chosen').waitFor()
+    assert(
+      await group('/other')
+        .locator('.chosen')
+        .evaluate((row) => {
+          const area = row.closest('.sessions').getBoundingClientRect()
+          const bounds = row.getBoundingClientRect()
+          return bounds.top >= area.top && bounds.bottom <= area.bottom + 1
+        }),
+    )
     await p.locator('.session').first().click()
     await p.getByText('Last 61.8 tok/s', { exact: true }).waitFor()
     assert.equal(await p.locator('.decodeSpeed.decoding').count(), 0)

@@ -8,6 +8,7 @@ pub(super) struct Store(pub Mutex<Connection>);
 pub(super) struct Session {
     pub id: String,
     pub title: String,
+    pub workspace: PathBuf,
     pub cwd: String,
     pub executor: String,
     #[serde(default)]
