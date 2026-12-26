@@ -13,6 +13,9 @@ use tool_parser::{
     ParserFactory, ToolParser as ExternalToolParser,
 };
 
+const ATEM_START: &str = "<atem:function_calls>";
+const ATEM_END: &str = "</atem:function_calls>";
+
 /// Look up the JSON schema for a parameter from a tool's properties definition.
 /// Supports `anyOf`, `oneOf`, `allOf`, direct `type`, and `enum` fields.
 fn extract_schema_types(schema: &Value) -> Vec<String> {
@@ -412,8 +415,8 @@ impl ToolConfig {
             ModelType::MuseGlimmer => ToolConfig {
                 start_token_ids: start_ids,
                 end_token_ids: end_ids,
-                start_token_str: "<atem:function_calls>".to_string(),
-                end_token_str: "</atem:function_calls>".to_string(),
+                start_token_str: ATEM_START.to_string(),
+                end_token_str: ATEM_END.to_string(),
                 start_is_special: false,
                 end_is_special: false,
             },
@@ -946,6 +949,44 @@ impl StreamToolParser {
         std::mem::take(&mut self.saw_buffer_parse_activity)
     }
 
+    // Muse removes the recipient headers between commentary and calls. An
+    // opener can therefore start anywhere, even in the last token of prose.
+    // In Normal mode hold only a possible split opener. Once confirmed, keep
+    // the XML out of content and use the ATEM parser, not incremental JSON.
+    async fn process_atem_chunk(&mut self, text: &str) -> StreamResult {
+        self.buffer.push_str(text);
+        if self.state == ParserState::Normal {
+            if self.in_code_block || (self.in_reasoning() && !self.detect_tools_in_reasoning) {
+                return StreamResult::Content(std::mem::take(&mut self.buffer));
+            }
+            if let Some(start) = self.buffer.find(ATEM_START) {
+                self.state = ParserState::Buffering;
+                if start > 0 {
+                    return StreamResult::Content(self.buffer.drain(..start).collect());
+                }
+            } else {
+                let end = self
+                    .buffer
+                    .rfind('<')
+                    .filter(|&i| ATEM_START.starts_with(&self.buffer[i..]))
+                    .unwrap_or(self.buffer.len());
+                return StreamResult::Content(self.buffer.drain(..end).collect());
+            }
+        }
+
+        // A chunk may join the close of one call to the start of the next.
+        // Retain both until a complete boundary so neither tag is split off.
+        if self.buffer.trim_end().ends_with(ATEM_END) && self.has_complete_tool_envelope() {
+            let calls = self.parse_complete_with_fallback(&self.buffer).await;
+            if !calls.is_empty() {
+                self.buffer.clear();
+                self.state = ParserState::Normal;
+                return StreamResult::ToolCalls(calls);
+            }
+        }
+        StreamResult::Buffering
+    }
+
     /// Process a single incoming token.
     /// Returns StreamResult indicating what action to take.
     pub async fn process_token(&mut self, token_id: u32, token_text: &str) -> StreamResult {
@@ -960,6 +1001,10 @@ impl StreamToolParser {
         if !matches!(self.state, ParserState::Buffering) {
             self.update_code_block_state(token_text);
             self.update_reasoning_state(token_text);
+        }
+
+        if self.config.start_token_str == ATEM_START {
+            return self.process_atem_chunk(token_text).await;
         }
 
         match self.state.clone() {
@@ -1103,6 +1148,12 @@ impl StreamToolParser {
     /// Tries to build tool calls first; if unsuccessful, returns buffered text for flushing.
     pub async fn finalize_buffered_tool_calls(&mut self) -> Option<BufferedFinalizeResult> {
         if !matches!(self.state, ParserState::Buffering) {
+            // A trailing "<" or other unconfirmed ATEM prefix is still prose.
+            if self.config.start_token_str == ATEM_START && !self.buffer.is_empty() {
+                return Some(BufferedFinalizeResult::FlushBuffer(std::mem::take(
+                    &mut self.buffer,
+                )));
+            }
             return None;
         }
 
@@ -1497,7 +1548,7 @@ impl StreamToolParser {
                 && inner.matches("<tool_call:opensource>").count()
                     == parse_hy_tool_calls(inner, &self.tools).len();
         }
-        if self.config.start_token_str == "<atem:function_calls>" {
+        if self.config.start_token_str == ATEM_START {
             return inner.contains("<atem:invoke ")
                 && inner.ends_with("</atem:invoke>")
                 && inner.matches("<atem:parameter ").count()
@@ -1610,7 +1661,7 @@ impl StreamToolParser {
         if self.config.start_token_str == "<tool_calls:opensource>" {
             return parse_hy_tool_calls(text, &self.tools);
         }
-        if self.config.start_token_str == "<atem:function_calls>" {
+        if self.config.start_token_str == ATEM_START {
             // ATEM uses the same invoke/parameter attributes with an XML namespace.
             let xml = text.replace("<atem:", "<").replace("</atem:", "</");
             return parse_minimax_xml_tool_calls(&xml, &self.tools);
@@ -2686,6 +2737,93 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("Beijing"));
+    }
+
+    async fn muse_stream(chunks: &[&str]) -> (String, Vec<ToolCall>) {
+        let model = ModelType::MuseGlimmer;
+        let search = crate::tools::function_tool("search", "Search files")
+            .param("query", "string", "Pattern", true)
+            .param("context", "integer", "Lines", false)
+            .build();
+        let mut parser = StreamToolParser::new_with_config(
+            &model,
+            String::new(),
+            ToolConfig::for_model_type(&model),
+            vec![search],
+            None,
+        );
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        for chunk in chunks {
+            match parser.process_token(0, chunk).await {
+                StreamResult::Content(s) | StreamResult::FlushBuffer(s) => text.push_str(&s),
+                StreamResult::Buffering => {}
+                StreamResult::ToolCalls(batch) => calls.extend(batch),
+            }
+        }
+        match parser.finalize_buffered_tool_calls().await {
+            Some(BufferedFinalizeResult::ToolCalls(batch)) => calls.extend(batch),
+            Some(BufferedFinalizeResult::FlushBuffer(s)) => text.push_str(&s),
+            None => {}
+        }
+        (text, calls)
+    }
+
+    #[tokio::test]
+    async fn muse_stream_separates_inline_atem_calls_from_progress() {
+        let progress = "Checking the diff — searching for both markers.";
+        let query =
+            "x-xinfer-lenient|x-candle-vllm-lenient|build_tool_schema_map|filter_tool_calls";
+        let search = |q: &str| {
+            format!(
+                r#"<atem:function_calls>
+<atem:invoke name="search">
+<atem:parameter name="query">{q}</atem:parameter>
+<atem:parameter name="context">3</atem:parameter>
+</atem:invoke>
+</atem:function_calls>"#
+            )
+        };
+        let input = format!("{progress}{}{}", search("lenient"), search(query));
+        // Split both tags, join commentary to '<', and join the end of one
+        // envelope to the next. Also cover a whole response in one chunk.
+        for width in [1, 4, 11, progress.len() + 1, input.len()] {
+            let chars: Vec<_> = input
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([input.len()])
+                .collect();
+            let chunks: Vec<_> = (0..chars.len() - 1)
+                .step_by(width)
+                .map(|i| &input[chars[i]..chars[(i + width).min(chars.len() - 1)]])
+                .collect();
+            let (text, calls) = muse_stream(&chunks).await;
+            assert_eq!(text, progress, "width {width}");
+            assert_eq!(calls.len(), 2, "width {width}");
+            for (call, pattern) in calls.iter().zip(["lenient", query]) {
+                assert_eq!(call.function.name, "search");
+                let args: Value =
+                    serde_json::from_str(call.function.arguments.as_deref().unwrap()).unwrap();
+                assert_eq!(args, serde_json::json!({"query":pattern,"context":3}));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn muse_stream_releases_false_prefixes_and_keeps_literal_text() {
+        let chunks = [
+            "if x <",
+            " 2 and <",
+            "at",
+            "em:other>\n",
+            "```xml\n",
+            ATEM_START,
+            "\n```",
+            "\ntrailing <",
+        ];
+        let (text, calls) = muse_stream(&chunks).await;
+        assert!(calls.is_empty());
+        assert_eq!(text, chunks.concat());
     }
 
     #[tokio::test]

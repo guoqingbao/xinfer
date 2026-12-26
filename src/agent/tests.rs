@@ -198,6 +198,48 @@ fn history_never_replays_incomplete_calls() -> Result<()> {
 }
 
 #[test]
+fn muse_history_shows_commentary_and_replays_structured_calls_once() -> Result<()> {
+    let db = Store::open(Path::new(":memory:"))?;
+    db.save(&serde_json::from_value(json!({
+        "id":"one","title":"","workspace":"/test","cwd":".","executor":"local",
+        "mode":"read","thinking":false,"updated":0
+    }))?)?;
+    let xml =
+        r#"<atem:function_calls><atem:invoke name="search"></atem:invoke></atem:function_calls>"#;
+    db.event("one", "user", json!({"role":"user","content":xml}))?;
+    for (i, suffix) in [
+        xml,
+        "<\u{200c}>\n<atem:parameter name=\"search\">\n</atem:invoke>\n<atem",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = i.to_string();
+        let calls = json!([{"id":id,"function":{"name":"search","arguments":"{}"}}]);
+        db.event(
+            "one",
+            "assistant",
+            json!({"role":"assistant","content":format!("Searching.{suffix}"),"tool_calls":calls}),
+        )?;
+        db.event("one", "tool", json!({"id":id,"output":"found"}))?;
+        let history = db.history("one")?;
+        assert_eq!(history[0]["content"], xml);
+        let message = &history[history.len() - 2];
+        assert_eq!(message["content"], "Searching.");
+        assert_eq!(message["tool_calls"], calls);
+        let page = db.events_before("one", 0)?.0;
+        assert_eq!(page[page.len() - 2]["data"], *message);
+    }
+    db.event(
+        "one",
+        "assistant",
+        json!({"role":"assistant","content":xml}),
+    )?;
+    assert_eq!(db.history("one")?.last().unwrap()["content"], xml);
+    Ok(())
+}
+
+#[test]
 fn compacted_history_replays_only_the_latest_checkpoint() -> Result<()> {
     let db = Store::open(Path::new(":memory:"))?;
     let session: Session = serde_json::from_value(json!({

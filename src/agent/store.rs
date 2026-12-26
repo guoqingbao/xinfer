@@ -26,6 +26,32 @@ pub(super) struct Session {
     pub updated: i64,
 }
 
+// Older Muse streams stored ATEM calls both as commentary and as structured
+// calls. Clean only the read view, so the UI and model see the same message.
+fn clean_muse_commentary(message: &mut Value) {
+    if message["role"] != "assistant"
+        || !message["tool_calls"]
+            .as_array()
+            .is_some_and(|calls| !calls.is_empty())
+    {
+        return;
+    }
+    let Some(text) = message["content"].as_str() else {
+        return;
+    };
+    // Replayed, escaped markup can also start with a damaged recipient tag.
+    let damaged = "<\u{200c}>\n<atem:parameter name=";
+    let start = text.find(damaged).or_else(|| {
+        let (prefix, xml) = text.split_once("<atem:function_calls>")?;
+        (xml.trim_start().starts_with("<atem:invoke ")
+            && xml.trim_end().ends_with("</atem:function_calls>"))
+        .then_some(prefix.len())
+    });
+    if let Some(i) = start {
+        message["content"] = json!(&text[..i]);
+    }
+}
+
 // Older transcripts may contain many identical truncated pages. Only drop
 // whole consecutive, text-free read exchanges. Keep the audit log unchanged.
 fn duplicate_page(history: &[Value], batch: usize, result: &Value) -> bool {
@@ -134,6 +160,9 @@ impl Store {
     fn event_row(row: &rusqlite::Row<'_>) -> Result<Value> {
         let kind: String = row.get(2)?;
         let mut data: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
+        if kind == "assistant" {
+            clean_muse_commentary(&mut data);
+        }
         // Checkpoint messages are for model replay only. The original transcript
         // is already available to the UI, including all tool results.
         if kind == "compaction" {
@@ -283,6 +312,9 @@ impl Store {
         }
         if !pending.is_empty() {
             history.truncate(batch);
+        }
+        for message in &mut history {
+            clean_muse_commentary(message);
         }
         Ok(history)
     }
