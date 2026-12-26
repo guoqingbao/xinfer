@@ -1,6 +1,7 @@
 // src/models/qwen4.rs
 // Qwen4 text decoder with hyper-connections, QSA attention, and GatedDeltaNet layers
 use crate::models::layers::deltanet::GatedDeltaNet;
+use crate::core::lora::apply_embedding_lora;
 use crate::models::layers::distributed::{Comm, VocabParallelLinear};
 use crate::models::layers::linear::LinearX as Linear;
 use crate::models::layers::mask::get_attention_causal_mask;
@@ -691,7 +692,7 @@ impl Qwen4ForCausalLM {
                 comm.clone(),
                 vocab_size,
                 dtype,
-            )?
+            )?.with_lora_module("lm_head".to_string())
         } else {
             let lm_head_vb = if tie_word_embeddings.is_some_and(|x| x) {
                 if is_qvar_builder {
@@ -712,7 +713,7 @@ impl Qwen4ForCausalLM {
                 &model_config.quantization_config,
                 &None,
                 dtype,
-            )?
+            )?.with_lora_module("lm_head".to_string())
         };
 
         let hybrid = resolve_qwen3_hybrid_config(&model_config);
@@ -775,13 +776,16 @@ impl Qwen4ForCausalLM {
 
     pub fn embed_forward(&self, xs: &Tensor) -> Result<Tensor> {
         let xs = self.embed_tokens.forward(xs)?;
-        if self.is_qvar_builder {
-            xs.to_dtype(self.dtype)
+        let xs = if self.is_qvar_builder {
+            xs.to_dtype(self.dtype)?
         } else if self.config.quant.is_some() && xs.dtype() != DType::F32 {
-            xs.to_dtype(DType::F32)
+            xs.to_dtype(DType::F32)?
         } else {
-            Ok(xs)
-        }
+            xs
+        };
+        // The embedding LoRA (the active tenant's embedding delta).
+        let xs = apply_embedding_lora(&xs)?;
+        Ok(xs)
     }
 
     pub fn embed_weight(&self) -> &Tensor {

@@ -53,5 +53,6 @@ pub fn build_econfig() -> EngineConfig {
         false,                 // enable_tool_grammar
         None,                  // num_speculative_tokens
         None,                  // draft_model
+        xinfer::utils::config::LoraConfig::default(), // lora
     )
 }

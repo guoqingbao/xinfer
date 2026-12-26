@@ -6,7 +6,7 @@ use crate::server::{ensure_server_bindings_available, resolve_server_addr, run_s
 use crate::transfer::{PdConfig, PdMethod, PdRole};
 use crate::utils::chat_template::Message;
 use crate::utils::config::ReasoningEffort;
-use crate::utils::config::{EngineConfig, GenerationConfig, SamplingParams};
+use crate::utils::config::{EngineConfig, GenerationConfig, LoraConfig, SamplingParams};
 use crate::utils::get_dtype;
 use llguidance::api::TopLevelGrammar;
 use parking_lot::RwLock;
@@ -353,7 +353,7 @@ impl EngineConfig {
         disable_reasoning=false, disable_cuda_graph=false, prefill_chunk_size=Some(8192),
         num_nodes=1, node_rank=0, master_addr=None, master_port=29500,
         enable_tool_grammar=false, num_speculative_tokens=None,
-        draft_model=None,))]
+        draft_model=None, lora=LoraConfig::default(),))]
     pub fn new(
         model_id: Option<String>,
         weight_path: Option<String>,
@@ -395,6 +395,7 @@ impl EngineConfig {
         enable_tool_grammar: bool,
         num_speculative_tokens: Option<usize>,
         draft_model: Option<String>,
+        lora: LoraConfig,
     ) -> Self {
         let mut device_ids = device_ids.unwrap_or_default();
         if device_ids.is_empty() {
@@ -457,6 +458,7 @@ impl EngineConfig {
             master_port,
             num_speculative_tokens,
             draft_model,
+            lora,
             enable_tool_grammar,
         }
     }
@@ -503,6 +505,8 @@ impl SamplingParams {
             grammar,
             reasoning_effort: None,
             guidance_reasoning_end_ids: Vec::new(),
+            lora_tenant: None,
+            lora_tenants: Vec::new(),
         }
     }
 
@@ -525,6 +529,8 @@ impl SamplingParams {
             grammar: None,
             reasoning_effort: None,
             guidance_reasoning_end_ids: Vec::new(),
+            lora_tenant: None,
+            lora_tenants: Vec::new(),
         }
     }
 

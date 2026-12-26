@@ -74,7 +74,7 @@ pub fn run_runner() -> anyhow::Result<()> {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let _ = heartbeat_worker(None, true, stop_flag.clone(), &uuid_str);
 
-    let msg = receive_local(&mut stream, true)?;
+    let msg = receive_local(&mut stream)?;
     let runner = match msg {
         MessageType::Init(mut init_req) => {
             xinfer::log_info!("Received init request: {:?}", init_req);
@@ -244,9 +244,7 @@ pub fn run_runner() -> anyhow::Result<()> {
 
             send_local(
                 &mut vec![stream.try_clone()?],
-                &MessageType::InitAck(true),
-                false,
-            )?;
+                &MessageType::InitAck(true))?;
             runner
         }
         _ => {
@@ -258,7 +256,7 @@ pub fn run_runner() -> anyhow::Result<()> {
     // mark model as loaded
     model_loaded.store(true, Ordering::SeqCst);
     loop {
-        match receive_local(&mut stream, false) {
+        match receive_local(&mut stream) {
             Ok(MessageType::Shutdown) => {
                 xinfer::log_info!("Runner exit");
                 break;
@@ -273,9 +271,7 @@ pub fn run_runner() -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::RunResponse(outputs.unwrap_or(vec![])),
-                    false,
-                )?;
+                    &MessageType::RunResponse(outputs.unwrap_or(vec![])))?;
             }
             Ok(MessageType::RunDecode((sequences, is_prefill))) => {
                 let outputs = runner.run(Seqs::DecodeVec(&sequences), is_prefill);
@@ -284,9 +280,7 @@ pub fn run_runner() -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::RunResponse(outputs.unwrap_or(vec![])),
-                    false,
-                )?;
+                    &MessageType::RunResponse(outputs.unwrap_or(vec![])))?;
             }
             Ok(MessageType::RunDecodeMTP(sequences)) => {
                 let outputs = runner.run_mtp_decode(Seqs::DecodeVec(&sequences));
@@ -294,17 +288,13 @@ pub fn run_runner() -> anyhow::Result<()> {
                     Ok(multi_tokens) => {
                         send_local(
                             &mut vec![stream.try_clone()?],
-                            &MessageType::RunResponseMTP(multi_tokens),
-                            false,
-                        )?;
+                            &MessageType::RunResponseMTP(multi_tokens))?;
                     }
                     Err(e) => {
                         xinfer::log_error!("Runner MTP decode error: {:?}", e);
                         send_local(
                             &mut vec![stream.try_clone()?],
-                            &MessageType::RunResponseMTP(vec![]),
-                            false,
-                        )?;
+                            &MessageType::RunResponseMTP(vec![]))?;
                     }
                 }
             }
@@ -314,17 +304,13 @@ pub fn run_runner() -> anyhow::Result<()> {
                     Ok(multi_tokens) => {
                         send_local(
                             &mut vec![stream.try_clone()?],
-                            &MessageType::RunResponseDFlash(multi_tokens),
-                            false,
-                        )?;
+                            &MessageType::RunResponseDFlash(multi_tokens))?;
                     }
                     Err(e) => {
                         xinfer::log_error!("Runner DFlash decode error: {:?}", e);
                         send_local(
                             &mut vec![stream.try_clone()?],
-                            &MessageType::RunResponseDFlash(vec![]),
-                            false,
-                        )?;
+                            &MessageType::RunResponseDFlash(vec![]))?;
                     }
                 }
             }
@@ -338,9 +324,7 @@ pub fn run_runner() -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::RunResponseEmbed(outputs.unwrap_or(vec![vec![]])),
-                    false,
-                )?;
+                    &MessageType::RunResponseEmbed(outputs.unwrap_or(vec![vec![]])))?;
             }
             Ok(MessageType::LoadingProgress(_)) => {
                 xinfer::log_info!("Received loading progress message");
@@ -357,9 +341,7 @@ pub fn run_runner() -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::KVCacheSwapResponse(ret.is_ok()),
-                    false,
-                )?;
+                    &MessageType::KVCacheSwapResponse(ret.is_ok()))?;
             }
             Ok(MessageType::FinishDecode(id)) => {
                 runner.finished(id);
@@ -377,9 +359,7 @@ pub fn run_runner() -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::CaptureMambaPrefixStateResponse(ret.unwrap_or(false)),
-                    false,
-                )?;
+                    &MessageType::CaptureMambaPrefixStateResponse(ret.unwrap_or(false)))?;
             }
             Ok(MessageType::HasMambaPrefixState(hash)) => {
                 let ret = runner.has_mamba_prefix_state(hash);
@@ -388,9 +368,7 @@ pub fn run_runner() -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::HasMambaPrefixStateResponse(ret.unwrap_or(false)),
-                    false,
-                )?;
+                    &MessageType::HasMambaPrefixStateResponse(ret.unwrap_or(false)))?;
             }
             Ok(MessageType::RemoveMambaPrefixState(hash)) => {
                 let ret = runner.remove_mamba_prefix_state(hash);
@@ -403,9 +381,7 @@ pub fn run_runner() -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::RemoveMambaPrefixStateResponse(ret.unwrap_or(false)),
-                    false,
-                )?;
+                    &MessageType::RemoveMambaPrefixStateResponse(ret.unwrap_or(false)))?;
             }
             Ok(MessageType::TransferPrefill(sequence)) => {
                 let ret = runner.transfer_prefill(&sequence);
@@ -414,17 +390,13 @@ pub fn run_runner() -> anyhow::Result<()> {
                 // }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::TransferPrefillResponse(ret.is_ok()),
-                    false,
-                )?;
+                    &MessageType::TransferPrefillResponse(ret.is_ok()))?;
             }
             Ok(MessageType::ReceivePrefill(id)) => {
                 let ret = runner.try_receive_prefill(id);
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::ReceivePrefillResponse(ret.unwrap_or((false, None))),
-                    false,
-                )?;
+                    &MessageType::ReceivePrefillResponse(ret.unwrap_or((false, None))))?;
             }
             Ok(MessageType::CheckPrefillStatus(id)) => {
                 let status = runner.check_prefill_status(id);
@@ -432,9 +404,7 @@ pub fn run_runner() -> anyhow::Result<()> {
                     &mut vec![stream.try_clone()?],
                     &MessageType::CheckPrefillStatusResponse(
                         status.is_ok() && status.unwrap_or(false),
-                    ),
-                    false,
-                )?;
+                    ))?;
             }
             Ok(MessageType::KvCacheSend((sequence, token))) => {
                 let ret = runner.send_kvcache(&sequence, token);
@@ -443,9 +413,7 @@ pub fn run_runner() -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::KvCacheSendResponse(ret.is_ok()),
-                    false,
-                )?;
+                    &MessageType::KvCacheSendResponse(ret.is_ok()))?;
             }
             Ok(MessageType::KvCacheReceive(sequence)) => {
                 let ret = runner.receive_kvcache(&sequence);
@@ -454,17 +422,13 @@ pub fn run_runner() -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::KvCacheReceiveResponse(ret.unwrap_or((false, 0, 0, 0))),
-                    false,
-                )?;
+                    &MessageType::KvCacheReceiveResponse(ret.unwrap_or((false, 0, 0, 0))))?;
             }
             Ok(MessageType::KvCacheRelease(id)) => {
                 let status = runner.release_remote_kvcache(id);
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::KvCacheReleaseResponse(status.is_ok() && status.unwrap_or(false)),
-                    false,
-                )?;
+                    &MessageType::KvCacheReleaseResponse(status.is_ok() && status.unwrap_or(false)))?;
             }
             Ok(MessageType::CheckKvCacheRelease(id)) => {
                 let status = runner.check_kvcache_release(id);
@@ -472,9 +436,7 @@ pub fn run_runner() -> anyhow::Result<()> {
                     &mut vec![stream.try_clone()?],
                     &MessageType::CheckKvCacheReleaseResponse(
                         status.is_ok() && status.unwrap_or(false),
-                    ),
-                    false,
-                )?;
+                    ))?;
             }
             Ok(MessageType::ClearBlocks(block_ids)) => {
                 let ret = runner.clear_blocks(block_ids);
@@ -483,9 +445,7 @@ pub fn run_runner() -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::ClearBlocksResponse(ret.is_ok()),
-                    false,
-                )?;
+                    &MessageType::ClearBlocksResponse(ret.is_ok()))?;
             }
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::UnexpectedEof {

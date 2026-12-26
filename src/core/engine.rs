@@ -1052,9 +1052,7 @@ impl LLMEngine {
                 for stream in runner_streams {
                     send_local(
                         &mut vec![stream.try_clone()?],
-                        &MessageType::FinishDecode(id),
-                        false,
-                    )?;
+                        &MessageType::FinishDecode(id))?;
                 }
                 Ok(())
             }
@@ -1064,9 +1062,9 @@ impl LLMEngine {
             } => {
                 let msg = MessageType::FinishDecode(id);
                 for stream in local_streams.iter_mut() {
-                    send_local(&mut vec![stream.try_clone()?], &msg, false)?;
+                    send_local(&mut vec![stream.try_clone()?], &msg)?;
                 }
-                let serialized = bincode::serialize(&msg).expect("Bincode serialization failed");
+                let serialized = rmp_serde::to_vec(&msg).expect("MsgPack serialization failed");
                 for tcp_stream in remote_streams.iter_mut() {
                     crate::utils::multi_node::send_tcp(tcp_stream, &serialized)?;
                 }
@@ -1206,7 +1204,7 @@ impl LLMEngine {
             } => {
                 let request = inputs.into_request();
                 let serialized =
-                    bincode::serialize(&request).expect("Bincode serialization failed");
+                    rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
 
                 // Send to remote worker nodes via TCP (fire-and-forget the responses;
                 // NCCL all-reduce synchronizes the actual computation)
@@ -1223,7 +1221,7 @@ impl LLMEngine {
                 for tcp_stream in remote_streams.iter_mut() {
                     match crate::utils::multi_node::recv_tcp(tcp_stream) {
                         Ok(data) => {
-                            let resp: MessageType = bincode::deserialize(&data)
+                            let resp: MessageType = rmp_serde::from_slice::<MessageType>(&data)
                                 .expect("Failed to deserialize remote worker response");
                             match resp {
                                 MessageType::RunResponse(ref ids) if ids.is_empty() => {
@@ -1258,8 +1256,8 @@ impl LLMEngine {
         let all_outputs: Result<Vec<Vec<u32>>> = cloned_streams
             .into_par_iter()
             .map(|mut stream| {
-                send_local(&mut vec![stream.try_clone()?], request, false)?;
-                let response = receive_local(&mut stream, false)?;
+                send_local(&mut vec![stream.try_clone()?], request)?;
+                let response = receive_local(&mut stream)?;
 
                 match response {
                     MessageType::RunResponse(output_ids) => {
@@ -1300,8 +1298,8 @@ impl LLMEngine {
         let all_outputs: Result<Vec<Vec<Vec<u32>>>> = cloned_streams
             .into_par_iter()
             .map(|mut stream| {
-                send_local(&mut vec![stream.try_clone()?], request, false)?;
-                match receive_local(&mut stream, false)? {
+                send_local(&mut vec![stream.try_clone()?], request)?;
+                match receive_local(&mut stream)? {
                     MessageType::RunResponseMTP(multi_tokens) if !multi_tokens.is_empty() => {
                         Ok(multi_tokens)
                     }
@@ -1346,7 +1344,7 @@ impl LLMEngine {
 
                 let request = MessageType::RunDecodeMTP(sequences);
                 let serialized =
-                    bincode::serialize(&request).expect("Bincode serialization failed");
+                    rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
 
                 for tcp_stream in remote_streams.iter_mut() {
                     if let Err(e) = crate::utils::multi_node::send_tcp(tcp_stream, &serialized) {
@@ -1376,8 +1374,8 @@ impl LLMEngine {
         let all_outputs: Result<Vec<Vec<Vec<u32>>>> = cloned_streams
             .into_par_iter()
             .map(|mut stream| {
-                send_local(&mut vec![stream.try_clone()?], request, false)?;
-                match receive_local(&mut stream, false)? {
+                send_local(&mut vec![stream.try_clone()?], request)?;
+                match receive_local(&mut stream)? {
                     MessageType::RunResponseDFlash(tokens) if !tokens.is_empty() => Ok(tokens),
                     MessageType::RunResponseDFlash(_) => {
                         candle_core::bail!("DFlash runner returned empty response")
@@ -1411,7 +1409,7 @@ impl LLMEngine {
             } => {
                 let request = MessageType::RunDecodeDFlash(sequences);
                 let serialized =
-                    bincode::serialize(&request).expect("Bincode serialization failed");
+                    rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
                 for stream in remote_streams.iter_mut() {
                     crate::utils::multi_node::send_tcp(stream, &serialized)?;
                 }
@@ -2131,8 +2129,8 @@ impl LLMEngine {
                             .into_par_iter()
                             .map(|mut stream| {
                                 let msg = request.clone();
-                                send_local(&mut vec![stream.try_clone()?], &msg, false)?;
-                                let response = receive_local(&mut stream, false)?;
+                                send_local(&mut vec![stream.try_clone()?], &msg)?;
+                                let response = receive_local(&mut stream)?;
 
                                 match response {
                                     MessageType::RunResponseEmbed(output_embed) => {
@@ -2163,7 +2161,7 @@ impl LLMEngine {
                     } => {
                         let request = MessageType::RunEmbed((vec![seq.clone()], strategy.clone()));
                         let serialized =
-                            bincode::serialize(&request).expect("Bincode serialization failed");
+                            rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
 
                         for tcp_stream in remote_streams.iter_mut() {
                             crate::utils::multi_node::send_tcp(tcp_stream, &serialized)?;
@@ -2178,8 +2176,8 @@ impl LLMEngine {
                             .into_par_iter()
                             .map(|mut stream| {
                                 let msg = request.clone();
-                                send_local(&mut vec![stream.try_clone()?], &msg, false)?;
-                                let response = receive_local(&mut stream, false)?;
+                                send_local(&mut vec![stream.try_clone()?], &msg)?;
+                                let response = receive_local(&mut stream)?;
 
                                 match response {
                                     MessageType::RunResponseEmbed(output_embed) => {
@@ -2199,7 +2197,7 @@ impl LLMEngine {
 
                         for tcp_stream in remote_streams.iter_mut() {
                             let data = crate::utils::multi_node::recv_tcp(tcp_stream)?;
-                            let response: MessageType = bincode::deserialize(&data)
+                            let response: MessageType = rmp_serde::from_slice::<MessageType>(&data)
                                 .expect("Failed to deserialize remote worker response");
                             match response {
                                 MessageType::RunResponseEmbed(output_embed) => {
