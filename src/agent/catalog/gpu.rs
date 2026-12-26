@@ -47,11 +47,52 @@ fn ordinals() -> HashMap<String, usize> {
     }
     map
 }
-#[cfg(not(feature = "cuda"))]
-fn ordinals() -> HashMap<String, usize> {
-    HashMap::new()
+
+#[cfg(not(any(feature = "cuda", feature = "metal")))]
+pub(in crate::agent) async fn snapshot() -> Snapshot {
+    Snapshot::default()
 }
 
+#[cfg(any(feature = "metal", test))]
+fn metal_budget(total: u64, allocated: u64, available: u64) -> Gpu {
+    // Metal reports this process's allocations. The supervised worker exits
+    // on switch, releasing those buffers, but never other apps' allocations.
+    let reclaim = allocated.min(total);
+    Gpu {
+        total,
+        free: (total - reclaim).min(available),
+        reclaim,
+        ..Default::default()
+    }
+}
+
+#[cfg(all(feature = "metal", not(feature = "cuda")))]
+pub(in crate::agent) async fn snapshot() -> Snapshot {
+    let Some(device) = metal::Device::system_default() else {
+        return Snapshot::default();
+    };
+    let mut total = device.recommended_max_working_set_size();
+    let mut available = total;
+    if device.has_unified_memory() {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        total = total.min(sys.total_memory());
+        available = sys.available_memory();
+    }
+    if total == 0 {
+        return Snapshot::default();
+    }
+    Snapshot {
+        gpus: vec![metal_budget(
+            total,
+            device.current_allocated_size(),
+            available,
+        )],
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "cuda")]
 pub(in crate::agent) async fn snapshot() -> Snapshot {
     let ids = ordinals();
     if ids.is_empty() {
@@ -113,7 +154,7 @@ pub(super) fn ownership(before: Snapshot, after: Snapshot, ranks: &[usize]) -> O
             })
             .map(|(pid, _)| pid.clone())
             .collect();
-        if new.len() <= 2 {
+        if !new.is_empty() && new.len() <= 2 {
             owned.insert(g.id, (new, old.free.saturating_sub(g.free)));
         }
     }
@@ -189,6 +230,19 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn metal_switch_is_bounded_by_working_set_and_available_ram() {
+        let card = metal_budget(12 * GIB, 4 * GIB, 3 * GIB);
+        assert_eq!((card.free, card.reclaim), (3 * GIB, 4 * GIB));
+        let cards = [card];
+        assert_eq!(plan(&model(5), &cards, true), Some(vec![0]));
+        assert_eq!(plan(&model(6), &cards, true), None);
+        let card = metal_budget(12 * GIB, 4 * GIB, 14 * GIB);
+        assert_eq!(card.free + card.reclaim, card.total);
+        let card = metal_budget(12 * GIB, 14 * GIB, 1 * GIB);
+        assert_eq!((card.free, card.reclaim), (0, 12 * GIB));
+    }
+
     #[test]
     fn capacity_and_live_placement_are_independent() {
         let cards = [gpu(0, 10, 55), gpu(1, 20, 0)];

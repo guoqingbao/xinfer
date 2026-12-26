@@ -2,11 +2,13 @@ import argparse
 import multiprocessing as mp
 import os
 import signal
+import socket
 import sys
+import time
 from ipaddress import IPv4Address
 from xinfer import Engine, EngineConfig, GenerationConfig, PdConfig, PdMethod, PdRole
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Run Chat Server")
     parser.add_argument("--host", help="API host (default 127.0.0.1 with --agent, otherwise 0.0.0.0)")
     parser.add_argument(
@@ -67,7 +69,7 @@ def parse_args():
         help="external DFlash/DFlash2 draft model (HuggingFace id or local path)",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.pd_server and (args.ui_server or args.agent):
         parser.error("--pd-server cannot be combined with --ui-server or --agent")
     if not args.agent and any(v is not None for v in (args.agent_bind, args.agent_root, args.agent_data)):
@@ -102,7 +104,12 @@ def parse_args():
             args.enforce_parser = enforce_parser
     return args
 
-def run_server(args):
+def run_server(args, control=None):
+    if control is not None:
+        from xinfer.xinfer import _AgentSupervisor
+        with control:
+            _AgentSupervisor.connect(control.fileno())
+
     # Build and run the engine in a child process so the parent can handle Ctrl+C.
     max_num_seqs = 1 if sys.platform == "darwin" else args.max_num_seqs
 
@@ -166,11 +173,12 @@ def run_server(args):
     )
 
 
-def main():
-    args = parse_args()
+def _run_worker(args, control=None):
     ctx = mp.get_context("spawn")
-    server_proc = ctx.Process(target=run_server, args=(args,))
+    server_proc = ctx.Process(target=run_server, args=(args, control))
     server_proc.start()
+    if control is not None:
+        control.close()
 
     def _shutdown(signum, frame):
         if server_proc.is_alive():
@@ -192,7 +200,28 @@ def main():
     except KeyboardInterrupt:
         _shutdown(signal.SIGINT, None)
 
-    sys.exit(server_proc.exitcode or 0)
+    return server_proc.exitcode or 0
+
+
+def main():
+    args = parse_args()
+    if not args.agent or os.name != "posix":
+        sys.exit(_run_worker(args))
+
+    # Keep multiprocessing's spawn and signal handling. The native supervisor
+    # owns the private login, model arguments and one-shot rollback policy.
+    from xinfer.xinfer import _AgentSupervisor
+    supervisor = _AgentSupervisor(sys.argv[1:])
+    while True:
+        parent, child = socket.socketpair()
+        with parent, child:
+            supervisor.login(parent.fileno())
+            status = _run_worker(args, child)
+            argv = supervisor.next_args(parent.fileno())
+        if argv is None:
+            sys.exit(status)
+        args = parse_args(argv)
+        time.sleep(2)  # Allow GPU runners to release resources before reloading.
 
 
 if __name__ == "__main__":

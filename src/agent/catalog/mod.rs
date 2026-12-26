@@ -56,6 +56,7 @@ pub(super) struct Catalog {
     hub: PathBuf,
     folders: Vec<PathBuf>,
     gpus: Vec<Gpu>,
+    metal: bool,
     pub models: Vec<Model>,
     truncated: bool,
     single_node: bool,
@@ -75,7 +76,14 @@ fn hub() -> PathBuf {
         .unwrap_or_else(|| {
             std::env::var_os("HF_HOME")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| dirs::cache_dir().unwrap_or_default().join("huggingface"))
+                .unwrap_or_else(|| {
+                    // Hugging Face uses ~/.cache on macOS, not ~/Library/Caches.
+                    #[cfg(target_os = "macos")]
+                    let cache = dirs::home_dir().unwrap_or_default().join(".cache");
+                    #[cfg(not(target_os = "macos"))]
+                    let cache = dirs::cache_dir().unwrap_or_default();
+                    cache.join("huggingface")
+                })
                 .join("hub")
         })
 }
@@ -120,6 +128,7 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
         folders,
         models,
         gpus,
+        metal: cfg!(feature = "metal"),
         truncated,
         single_node: inv.single_node,
     })

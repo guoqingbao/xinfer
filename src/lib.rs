@@ -27,6 +27,8 @@ use crate::utils::config::{EngineConfig, GenerationConfig, SamplingParams};
 #[cfg(feature = "python")]
 #[pymodule]
 fn xinfer(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(unix)]
+    m.add_class::<agent::control::Supervisor>()?;
     m.add_class::<Engine>()?;
     m.add_class::<EngineConfig>()?;
     m.add_class::<SamplingParams>()?;

@@ -180,7 +180,11 @@ const serve = async (r) => {
 ;(async () => {
   const b = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
   try {
-    const p = await b.newPage({ timezoneId: 'Asia/Shanghai', viewport: { width: 1440, height: 920 } })
+    const p = await b.newPage({
+      locale: 'en-US',
+      timezoneId: 'Asia/Shanghai',
+      viewport: { width: 1440, height: 920 },
+    })
     const errors = []
     p.on('pageerror', (e) => {
       errors.push(e.message)
@@ -338,6 +342,10 @@ const serve = async (r) => {
     await p.locator('.modelEntry').first().waitFor()
     assert.equal(await p.locator('.modelEntry button').count(), 1)
     await p.getByText('62.0 GiB available after unload').waitFor()
+    library.metal = true
+    await p.getByRole('button', { name: 'Rescan models' }).click()
+    await p.getByText('Metal memory budget').waitFor()
+    assert.equal(await p.getByText(/GPU capacity unavailable/).count(), 0)
     await p.getByText('Add model cache folder', { exact: true }).click()
     await p.locator('.library form input').fill('/models')
     await click('.library form button')

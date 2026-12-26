@@ -1,5 +1,5 @@
-//! Only the standalone --agent CLI owns its process lifecycle. Keep a small
-//! supervisor outside the CUDA runtime so failed switches can be rolled back.
+//! The native and Python --agent launchers supervise a disposable worker.
+//! Embedded engines have no control socket and never exit on a UI request.
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -59,9 +59,104 @@ mod unix {
         Ok(())
     }
 
+    fn attach(socket: UnixStream) -> Result<()> {
+        socket.peer_addr()?;
+        let (secret, restored) = read_login(&socket)?;
+        ensure!(
+            CHILD.set((Mutex::new(socket), secret, restored)).is_ok(),
+            "Duplicate controller"
+        );
+        Ok(())
+    }
+
+    #[cfg_attr(feature = "python", pyo3::pyclass(name = "_AgentSupervisor"))]
+    pub(crate) struct Supervisor {
+        args: Vec<String>,
+        previous: Option<Vec<String>>,
+        secret: String,
+        restored: bool,
+    }
+
+    impl Supervisor {
+        fn new(args: Vec<String>) -> Self {
+            Self {
+                args,
+                previous: None,
+                secret: login_token(),
+                restored: false,
+            }
+        }
+
+        // Both launchers wait for the worker to exit before reading its decision.
+        fn advance(&mut self, parent: UnixStream) -> Result<bool> {
+            let mut lines = BufReader::new(parent).lines();
+            self.restored = false;
+            if !matches!(lines.next(), Some(Ok(line)) if line == "ready") {
+                let Some(old) = self.previous.take() else {
+                    return Ok(false);
+                };
+                eprintln!("Model failed to start. Restoring the previous xInfer launch.");
+                self.args = old;
+                self.restored = true;
+                return Ok(true);
+            }
+            self.previous = None;
+            let Some(Ok(line)) = lines.next() else {
+                return Ok(false);
+            };
+            match serde_json::from_str(&line)? {
+                Action::Stop => return Ok(false),
+                Action::Restart => {}
+                Action::Switch { path, devices } => {
+                    let next = switched_args(&self.args, &path, &devices)?;
+                    self.previous = Some(std::mem::replace(&mut self.args, next));
+                }
+            }
+            Ok(true)
+        }
+    }
+
+    #[cfg(feature = "python")]
+    fn python_socket(fd: i32) -> std::io::Result<UnixStream> {
+        // SAFETY: Python owns the original socket. Take ownership only of
+        // the new, close-on-exec descriptor returned by a successful fcntl.
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if copy < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { UnixStream::from_raw_fd(copy) })
+    }
+
+    #[cfg(feature = "python")]
+    #[pyo3::pymethods]
+    impl Supervisor {
+        #[new]
+        fn from_argv(args: Vec<String>) -> Self {
+            Self::new(args)
+        }
+
+        fn login(&self, fd: i32) -> pyo3::PyResult<()> {
+            send_login(python_socket(fd)?, &self.secret, self.restored)
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        }
+
+        #[staticmethod]
+        fn connect(fd: i32) -> pyo3::PyResult<()> {
+            attach(python_socket(fd)?)
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        }
+
+        fn next_args(&mut self, fd: i32) -> pyo3::PyResult<Option<Vec<String>>> {
+            let again = self
+                .advance(python_socket(fd)?)
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+            Ok(again.then(|| self.args.clone()))
+        }
+    }
+
     // Called before Tokio starts. The private socket never reaches a runner or tool.
     pub fn supervise() -> Result<()> {
-        let mut args: Vec<String> = std::env::args().skip(1).collect();
+        let args: Vec<String> = std::env::args().skip(1).collect();
         if !args.iter().any(|a| a == "--agent") || args.first().is_some_and(|a| a == "runner") {
             return Ok(());
         }
@@ -75,23 +170,15 @@ mod unix {
                 "Invalid control socket"
             );
             let socket = unsafe { UnixStream::from_raw_fd(fd) };
-            socket.peer_addr()?;
-            let (secret, restored) = read_login(&socket)?;
-            ensure!(
-                CHILD.set((Mutex::new(socket), secret, restored)).is_ok(),
-                "Duplicate controller"
-            );
-            return Ok(());
+            return attach(socket);
         }
         let exe = std::env::current_exe()?;
-        let secret = login_token();
-        let mut previous = None;
-        let mut restored = false;
+        let mut supervisor = Supervisor::new(args);
         loop {
             let (parent, child) = UnixStream::pair()?;
             let fd = child.as_raw_fd();
             let mut cmd = Command::new(&exe);
-            cmd.args(&args).env(CHANNEL, fd.to_string());
+            cmd.args(&supervisor.args).env(CHANNEL, fd.to_string());
             // SAFETY: only async-signal-safe syscalls before exec. The child's
             // copy alone inherits the socket, leaving stdin and the TTY intact.
             unsafe {
@@ -108,32 +195,10 @@ mod unix {
             }
             let mut server = cmd.spawn()?;
             drop(child);
-            send_login(&parent, &secret, restored)?;
+            send_login(&parent, &supervisor.secret, supervisor.restored)?;
             let status = server.wait()?;
-            let mut lines = BufReader::new(parent).lines();
-            let ready = matches!(lines.next(), Some(Ok(line)) if line == "ready");
-            restored = false;
-            if !ready {
-                if let Some(old) = previous.take() {
-                    eprintln!("Model failed to start. Restoring the previous xInfer launch.");
-                    args = old;
-                    restored = true;
-                } else {
-                    std::process::exit(status.code().unwrap_or(1))
-                }
-            } else {
-                let Some(Ok(line)) = lines.next() else {
-                    std::process::exit(status.code().unwrap_or(1))
-                };
-                previous = None;
-                match serde_json::from_str(&line)? {
-                    Action::Stop => std::process::exit(0),
-                    Action::Restart => {}
-                    Action::Switch { path, devices } => {
-                        let next = switched_args(&args, &path, &devices)?;
-                        previous = Some(std::mem::replace(&mut args, next));
-                    }
-                }
+            if !supervisor.advance(parent)? {
+                std::process::exit(status.code().unwrap_or(1))
             }
             // IPC disconnect terminates GPU runners. Allow driver cleanup.
             std::thread::sleep(Duration::from_secs(2));
@@ -147,6 +212,8 @@ mod unix {
 }
 #[cfg(unix)]
 pub use unix::supervise;
+#[cfg(all(unix, feature = "python"))]
+pub(crate) use unix::Supervisor;
 
 #[cfg(any(unix, test))]
 fn switched_args(args: &[String], path: &Path, devices: &[usize]) -> Result<Vec<String>> {
