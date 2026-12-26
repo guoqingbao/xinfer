@@ -84,3 +84,15 @@ In a fresh local session for that directory, send the request without naming the
 > Start server.py in the background. Its startup takes a couple of seconds. Once it is ready, send two separate HTTP requests to its /check endpoint in separate commands. Show both actual responses, verify the process ID matches and then shut it down. Do not edit the code.
 
 Check that the agent calls `start_process` with a foreground command. Expect two HTTP 200 responses and matching PIDs in `requests.log`. Verify the port is released after the turn. Repeat with **Stop** during startup and check the port again. A final response alone is insufficient evidence of cleanup.
+
+## Tool protocols
+
+Start an isolated, tool-capable model on localhost. The test uses the model reported by `/v1/models` and sends synthetic messages through the official SDKs. It supplies local fixture results without executing model-generated commands.
+
+```bash
+python3 -m venv /tmp/xinfer-sdk-tests
+/tmp/xinfer-sdk-tests/bin/python -m pip install openai anthropic httpx
+/tmp/xinfer-sdk-tests/bin/python tests/agent/tool_protocols.py --port 19100
+```
+
+This exercises streaming and non-streaming requests, named and required tools, automatic and disabled choices, quoted control markers, Anthropic token counting, parallel results in reverse order and invalid histories. The answer checks require a model that can follow the fixture instructions. Tested with Qwen3.5-4B and Qwen3-0.6B.

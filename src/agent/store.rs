@@ -26,6 +26,9 @@ fn duplicate_page(history: &[Value], batch: usize, result: &Value) -> bool {
     if batch < 2
         || history.len() != batch + 1
         || result["name"] != "read_file"
+        // Current agents suppress duplicate calls during execution and record
+        // that decision. Identical pages can be legitimate at different offsets.
+        || result.get("skipped").is_some()
         || result["error"] == true
     {
         return false;

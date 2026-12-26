@@ -136,6 +136,10 @@ impl PrefixCache {
         blocks
     }
 
+    pub(super) fn parent_hash(&self, hash: u64) -> Option<u64> {
+        self.entries.get(&hash)?.parent
+    }
+
     pub fn hashes_for_match(&self, last_hash: u64) -> Vec<u64> {
         let mut hashes = Vec::new();
         let mut current = Some(last_hash);
@@ -262,7 +266,9 @@ impl PrefixCache {
             .len()
             .saturating_sub(self.config.max_cached_blocks);
         let evicted = if excess > 0 {
-            self.evict_blocks(excess)
+            // Prefer older branches when the new path fits in the cache.
+            let keep = parent_hash.filter(|_| max_blocks <= self.config.max_cached_blocks);
+            self.evict_blocks_except(excess, keep)
         } else {
             Vec::new()
         };
@@ -270,8 +276,19 @@ impl PrefixCache {
         PrefixCacheUpdate { inserted, evicted }
     }
 
-    pub fn evict_blocks(&mut self, mut num_blocks: usize) -> Vec<usize> {
+    pub fn evict_blocks(&mut self, num_blocks: usize) -> Vec<usize> {
+        self.evict_blocks_except(num_blocks, None)
+    }
+
+    // Protecting one boundary also protects its ancestors: eviction only
+    // removes leaves. Its descendants remain eligible for eviction.
+    pub(super) fn evict_blocks_except(
+        &mut self,
+        mut num_blocks: usize,
+        keep: Option<u64>,
+    ) -> Vec<usize> {
         let mut evicted = Vec::new();
+        let mut deferred = None;
         while num_blocks > 0 {
             let Some((hash, access_id)) = self.leaf_lru.pop_front() else {
                 break;
@@ -283,6 +300,10 @@ impl PrefixCache {
                 continue;
             };
             if entry.access_id != access_id || entry.children > 0 {
+                continue;
+            }
+            if keep == Some(hash) {
+                deferred = Some((hash, access_id));
                 continue;
             }
             let entry = self.entries.remove(&hash).unwrap();
@@ -300,6 +321,9 @@ impl PrefixCache {
                     }
                 }
             }
+        }
+        if let Some(leaf) = deferred {
+            self.leaf_lru.push_back(leaf);
         }
         evicted
     }
@@ -399,6 +423,25 @@ mod tests {
 
         let matched_blocks = cache.blocks_for_match(match_info.last_hash.unwrap());
         assert_eq!(matched_blocks, blocks);
+    }
+
+    #[test]
+    fn keep_new_branch_and_protect_only_the_reusable_boundary() {
+        let mut cache = PrefixCache::new(
+            1,
+            PrefixCacheConfig {
+                enabled: true,
+                max_cached_blocks: 3,
+            },
+        );
+        cache.insert_prefix(&[1, 2, 3], &[10, 11, 12]);
+        let update = cache.insert_prefix(&[1, 4, 5], &[10, 13, 14]);
+        assert_eq!(update.evicted, [12, 11]);
+        let keep = cache.match_prefix(&[1, 4]).last_hash;
+        assert_eq!(cache.evict_blocks_except(3, keep), [14]);
+        assert_eq!(cache.match_prefix(&[1, 4, 5]).matched_blocks, 2);
+        // A deferred leaf must become evictable again after admission.
+        assert_eq!(cache.evict_blocks(3), [13, 10]);
     }
 
     #[test]

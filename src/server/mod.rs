@@ -1199,7 +1199,8 @@ fn extract_text_content(content: &MessageContentType) -> String {
 }
 
 fn to_template_tool_call(call: &crate::tools::ToolCall) -> serde_json::Value {
-    let args = parse_template_tool_arguments(call.function.arguments.as_deref());
+    let args = parse_template_tool_arguments(call.function.arguments.as_deref())
+        .unwrap_or_else(|| serde_json::json!({}));
 
     serde_json::json!({
         "id": call.id.clone(),
@@ -1211,23 +1212,13 @@ fn to_template_tool_call(call: &crate::tools::ToolCall) -> serde_json::Value {
     })
 }
 
-fn parse_template_tool_arguments(arguments: Option<&str>) -> serde_json::Value {
-    let Some(raw) = arguments.map(str::trim).filter(|s| !s.is_empty()) else {
-        return serde_json::json!({});
-    };
-
-    match serde_json::from_str::<serde_json::Value>(raw).ok() {
-        Some(serde_json::Value::Object(obj)) => serde_json::Value::Object(obj),
-        // Some clients double-encode arguments as a JSON string. Handle that
-        // shape so chat templates expecting a mapping still receive one.
-        Some(serde_json::Value::String(inner)) => {
-            match serde_json::from_str::<serde_json::Value>(inner.trim()).ok() {
-                Some(serde_json::Value::Object(obj)) => serde_json::Value::Object(obj),
-                _ => serde_json::json!({}),
-            }
-        }
-        _ => serde_json::json!({}),
+fn parse_template_tool_arguments(arguments: Option<&str>) -> Option<serde_json::Value> {
+    let mut args: serde_json::Value = serde_json::from_str(arguments.unwrap_or("{}")).ok()?;
+    // Some OpenAI clients double-encode the JSON object.
+    if let Some(inner) = args.as_str() {
+        args = serde_json::from_str(inner).ok()?;
     }
+    args.is_object().then_some(args)
 }
 
 fn append_message_item(
@@ -1283,10 +1274,34 @@ pub fn build_messages_and_images(
 
     let mut images: Vec<(Tensor, Vec<(usize, usize)>)> = vec![];
 
-    let messages: Vec<Message> = messages
+    let messages_for_order = messages;
+    let mut messages: Vec<Message> = messages
         .iter()
         .map(|m| convert_chat_message(m, &mut processor, &mut images))
         .collect::<Result<Vec<_>>>()?;
+
+    // Many templates omit IDs and associate parallel results positionally.
+    // Canonicalize the render copy only, preserving each result's own ID.
+    for (index, source) in messages_for_order.iter().enumerate() {
+        let Some(calls) = source.tool_calls.as_ref().filter(|calls| calls.len() > 1) else {
+            continue;
+        };
+        let Some(results) = messages.get_mut(index + 1..index + 1 + calls.len()) else {
+            continue;
+        };
+        if results.iter().all(|m| m.role == "tool") {
+            let positions: std::collections::HashMap<_, _> = calls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.id.trim(), i))
+                .collect();
+            results.sort_by_key(|m| {
+                positions
+                    .get(m.tool_call_id.as_deref().unwrap_or_default().trim())
+                    .copied()
+            });
+        }
+    }
 
     let image_data = if !images.is_empty() && img_cfg.is_some() {
         let mut image_sizes = Vec::new();
@@ -1874,6 +1889,22 @@ mod tests {
         assert_eq!(calls[0]["function"]["name"], "Read");
         assert!(calls[0]["function"]["arguments"].is_object());
         assert_eq!(calls[0]["function"]["arguments"]["file_path"], "ReadMe.md");
+    }
+
+    #[test]
+    fn parallel_results_follow_call_order_in_render_copy() {
+        let messages = vec![
+            ChatMessage::with_tool_calls(vec![
+                crate::tools::new_tool_call("c1", "Read", "{}"),
+                crate::tools::new_tool_call("c2", "Read", "{}"),
+            ]),
+            ChatMessage::tool_result("c2", "second"),
+            ChatMessage::tool_result("c1", "first"),
+        ];
+        let (ordered, _) = build_messages_and_images(&messages, None).unwrap();
+        assert_eq!(ordered[1].content, "first");
+        assert_eq!(ordered[2].tool_call_id.as_deref(), Some("c2"));
+        assert_eq!(messages[1].tool_call_id.as_deref(), Some("c2"));
     }
 
     #[test]

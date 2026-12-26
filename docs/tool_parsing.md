@@ -66,9 +66,16 @@ Python server example (`server.py` or `xinfer.server`):
 --enforce-parser qwen_coder
 ```
 
-### Environment Variables
+### Tool choice and validation
 
-- `XINFER_STRICT_TOOL_CALL`:
-  - `1` or `true`: Strict validation. Dropping invalid tool calls (calls that do not match the schema) effectively preventing them from being sent to the client. The server logs a warning for dropped calls.
-  - `0` or `false` (default): Lenient validation. Invalid tool calls are kept and sent to the client, but a warning is logged by the server. This allows models to output "hallucinated" or malformed calls if desired.
+OpenAI `required` and named function choices, and Anthropic `any` and named tool choices, automatically use guided decoding with the Qwen, Qwen Coder, MiniMax M2 and GLM 4.7 parsers. Other parsers depend on model output. The server still checks a requested function name. The `--enable-tool-grammar` flag also enables grammar generation for automatic tool selection.
 
+Streaming and non-streaming use the same checks. Unknown tools, repeated or blank IDs and arguments that cannot be decoded to an object are rejected. Required keys are checked by default. This is a change from the previous permissive streaming default. To allow incomplete objects for a retry loop, set `strict: false` on an OpenAI tool or set `XINFER_STRICT_TOOL_CALL=0` for tools with no explicit strictness. Applications should validate arguments against their complete schema and authorize actions before execution.
+
+### History and prefix reuse
+
+Send the assistant's structured calls back with their IDs. Follow each OpenAI call batch with one `role: tool` message per ID. For Anthropic, put the matching `tool_result` blocks first in the next user message. Results are paired by ID and rendered in call order for templates that omit IDs.
+
+The server escapes literal model control markers in the render copy of user text, tool results and argument values. It inserts a zero-width non-joiner inside the marker. Stored messages and structured protocol delimiters stay intact. Send the original history on each turn. Changing earlier content, tool definitions or reasoning settings can still shorten the shared token prefix.
+
+The local SDK regression test is described in [the agent test guide](../tests/agent/README.md#tool-protocols).

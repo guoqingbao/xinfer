@@ -703,7 +703,8 @@ pub struct StreamToolParser {
     // Reasoning block tracking
     active_reasoning_end: Option<String>,
     // Code block tracking
-    in_code_block: bool,
+    code_delimiter: usize,
+    pending_backticks: usize,
     // Set when incremental parsing found ToolCallItem(s) for the latest processed token.
     saw_buffer_parse_activity: bool,
     // Set when any parsing activity occurs during the current buffering window.
@@ -840,7 +841,8 @@ impl StreamToolParser {
             streaming_calls: Vec::new(),
             accumulated_output: String::new(),
             active_reasoning_end: None,
-            in_code_block: false,
+            code_delimiter: 0,
+            pending_backticks: 0,
             saw_buffer_parse_activity: false,
             buffer_had_parse_activity: false,
             pending_end_marker_candidate: false,
@@ -879,7 +881,7 @@ impl StreamToolParser {
 
     /// Check if currently inside a code block
     pub fn in_code_block(&self) -> bool {
-        self.in_code_block
+        self.code_delimiter > 0 || self.pending_backticks > 0
     }
 
     /// Get the current parser state
@@ -934,7 +936,10 @@ impl StreamToolParser {
             if marker.is_empty() {
                 continue;
             }
-            out = out.replace(&marker, &Self::escape_marker_for_display(&marker));
+            out = out.replace(
+                &marker,
+                &crate::utils::chat_template::escape_marker(&marker),
+            );
             out = Self::escape_partial_marker_fragments(&out, &marker);
         }
         out
@@ -967,7 +972,7 @@ impl StreamToolParser {
                 // Don't detect tool-call starts inside code blocks.
                 // Skip reasoning blocks unless detect_tools_in_reasoning is set
                 // (which is the case when reasoning is streamed separately).
-                if self.in_code_block {
+                if self.in_code_block() {
                     return StreamResult::Content(token_text.to_string());
                 }
                 if self.in_reasoning() && !self.detect_tools_in_reasoning {
@@ -1177,14 +1182,9 @@ impl StreamToolParser {
             &self.config.end_token_str,
         );
 
-        // Re-derive code-block state: count fences in full output.
-        let mut code_block_count = 0usize;
-        for line in text.lines() {
-            if line.trim().starts_with("```") {
-                code_block_count += 1;
-            }
-        }
-        self.in_code_block = code_block_count % 2 == 1;
+        self.code_delimiter = 0;
+        self.pending_backticks = 0;
+        self.update_code_block_state(&text);
 
         // Re-derive reasoning state: find the last unmatched reasoning start.
         self.active_reasoning_end = None;
@@ -1245,13 +1245,21 @@ impl StreamToolParser {
         masked
     }
 
-    /// Update code-block fence tracking from the current token.
-    /// Only counts fences in the token text itself (incremental) to avoid
-    /// re-scanning the entire accumulated output on every token.
-    fn update_code_block_state(&mut self, token_text: &str) {
-        for line in token_text.lines() {
-            if line.trim().starts_with("```") {
-                self.in_code_block = !self.in_code_block;
+    // Token boundaries can split a Markdown fence. Commit each run only
+    // once a non-backtick arrives, and ignore inline ticks inside a fence.
+    fn update_code_block_state(&mut self, text: &str) {
+        for byte in text.bytes() {
+            if byte == b'`' {
+                self.pending_backticks += 1;
+            } else if self.pending_backticks > 0 {
+                let ticks = std::mem::take(&mut self.pending_backticks);
+                if self.code_delimiter == 0 {
+                    self.code_delimiter = ticks;
+                } else if ticks == self.code_delimiter
+                    || (self.code_delimiter >= 3 && ticks >= self.code_delimiter)
+                {
+                    self.code_delimiter = 0;
+                }
             }
         }
     }
@@ -1604,6 +1612,65 @@ impl StreamToolParser {
         let open_count = block.matches(open).count();
         let close_count = block.matches(close).count();
         open_count > 0 && open_count == close_count
+    }
+
+    /// Whole-response fallback must respect the same boundaries as incremental
+    /// parsing. Never promote an example in reasoning or code to a real call.
+    /// Once inside a native envelope, backticks and think tags are argument data.
+    pub(super) async fn parse_assistant_output<'a>(
+        &self,
+        text: &'a str,
+        prefilled_end: Option<&str>,
+    ) -> (&'a str, Vec<ToolCall>) {
+        let mut rest = text;
+        if let Some(end) = prefilled_end {
+            let Some((_, tail)) = rest.split_once(end) else {
+                return (text, vec![]);
+            };
+            rest = tail;
+        }
+        let marker = self.config.start_token_str.as_str();
+        let mut candidate = String::new();
+        let mut prefix = None;
+        while !rest.is_empty() {
+            let protected = REASONING_MARKERS
+                .iter()
+                .copied()
+                .chain([("```", "```"), ("`", "`")])
+                .filter_map(|(start, end)| rest.find(start).map(|pos| (pos, start, end)))
+                .min_by_key(|&(pos, _, _)| pos);
+            let next_call = (!marker.is_empty()).then(|| rest.find(marker)).flatten();
+            if let Some(pos) = next_call.filter(|&pos| protected.is_none_or(|(i, _, _)| pos < i)) {
+                prefix.get_or_insert(&text[..text.len() - rest.len() + pos]);
+                let body = &rest[pos + marker.len()..];
+                let end = self.config.end_token_str.as_str();
+                // A single ']' is not a reliable boundary for nested JSON.
+                let boundary = if end.len() > 1 {
+                    body.find(end).map(|i| pos + marker.len() + i + end.len())
+                } else {
+                    None
+                };
+                let (call, tail) = rest[pos..].split_at(boundary.unwrap_or(rest.len()) - pos);
+                candidate.push_str(call);
+                rest = tail;
+            } else if let Some((pos, start, end)) = protected {
+                let Some((_, tail)) = rest[pos + start.len()..].split_once(end) else {
+                    break;
+                };
+                rest = tail;
+            } else {
+                // Bare JSON / Pythonic formats have no mandatory envelope.
+                if prefix.is_none() {
+                    candidate.push_str(rest);
+                }
+                break;
+            }
+        }
+        if candidate.trim().is_empty() {
+            return (text, vec![]);
+        }
+        let calls = self.parse_complete_with_fallback(&candidate).await;
+        (prefix.unwrap_or_default(), calls)
     }
 
     pub async fn parse_complete_with_fallback(&self, text: &str) -> Vec<ToolCall> {
@@ -2207,14 +2274,6 @@ impl StreamToolParser {
         start_tag.find('>').map_or(6, |idx| idx).clamp(2, 6)
     }
 
-    fn escape_marker_for_display(marker: &str) -> String {
-        if let Some(rest) = marker.strip_prefix('<') {
-            format!("<\u{200C}{}", rest)
-        } else {
-            format!("{}\u{200C}", marker)
-        }
-    }
-
     fn contains_partial_marker_fragment(text: &str, marker: &str) -> bool {
         if marker.is_empty()
             || !Self::should_escape_marker_for_display(marker)
@@ -2235,8 +2294,9 @@ impl StreamToolParser {
         }
 
         (min_prefix_len..marker_len).rev().any(|len| {
-            let prefix = &marker[..len];
-            text.contains(prefix)
+            marker
+                .get(..len)
+                .is_some_and(|prefix| text.contains(prefix))
         })
     }
 
@@ -2261,8 +2321,10 @@ impl StreamToolParser {
 
         let mut out = text.to_string();
         for len in (min_prefix_len..marker_len).rev() {
-            let prefix = &marker[..len];
-            out = out.replace(prefix, &Self::escape_marker_for_display(prefix));
+            let Some(prefix) = marker.get(..len) else {
+                continue;
+            };
+            out = out.replace(prefix, &crate::utils::chat_template::escape_marker(prefix));
         }
         out
     }
@@ -3281,7 +3343,9 @@ abc
         let raw = "[TOOL_CALLS]";
         assert!(parser.contains_tool_markup(raw));
         let safe = parser.sanitize_tool_markup_for_display(raw);
-        assert_eq!(safe, "[TOOL_CALLS]\u{200C}");
+        assert_eq!(safe, "[\u{200C}TOOL_CALLS]");
+        assert!(!parser.contains_tool_markup(&safe));
+        assert_eq!(parser.sanitize_tool_markup_for_display(&safe), safe);
     }
 
     #[test]
@@ -4000,6 +4064,61 @@ abc
         match parser.process_token(0, "\nDone!").await {
             StreamResult::Content(text) => assert_eq!(text, "\nDone!"),
             other => panic!("Expected Content, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_parse_ignores_examples_but_preserves_markers_in_real_arguments() {
+        let parser = StreamToolParser::new_with_config(
+            &ModelType::Qwen3,
+            "qwen3".into(),
+            ToolConfig::for_model_type(&ModelType::Qwen3),
+            vec![crate::tools::function_tool("read", "desc").build()],
+            None,
+        );
+        let example = r#"<tool_call>{"name":"read","arguments":{"file":"fake"}}</tool_call>"#;
+        let real = r#"<tool_call>{"name":"read","arguments":{"file":"<think>literal</think>"}}</tool_call>"#;
+        let quoted = format!("<think>{example}</think>\n```xml\n{example}\n```\n`{example}`");
+        assert!(parser
+            .parse_assistant_output(&quoted, None)
+            .await
+            .1
+            .is_empty());
+        assert!(parser
+            .parse_assistant_output(example, Some("</think>"))
+            .await
+            .1
+            .is_empty());
+        let text = format!("{quoted}\n{real}");
+        let (before, calls) = parser.parse_assistant_output(&text, None).await;
+        assert_eq!(before.trim(), quoted);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0]
+            .function
+            .arguments
+            .as_deref()
+            .unwrap()
+            .contains("<think>literal</think>"));
+    }
+
+    #[tokio::test]
+    async fn quoted_calls_stay_inert_across_token_boundaries() {
+        for ticks in [1, 3] {
+            let mut parser = StreamToolParser::new(ModelType::Qwen3, "qwen3".into());
+            for _ in 0..ticks {
+                parser.process_token(0, "`").await;
+            }
+            assert!(matches!(
+                parser.process_token(151657, "<tool_call>").await,
+                StreamResult::Content(_)
+            ));
+            for _ in 0..ticks {
+                parser.process_token(0, "`").await;
+            }
+            assert!(matches!(
+                parser.process_token(151657, "<tool_call>").await,
+                StreamResult::Buffering
+            ));
         }
     }
 

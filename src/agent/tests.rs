@@ -251,6 +251,19 @@ fn replay_compacts_identical_pages_without_changing_transcript() -> Result<()> {
     assert_eq!(history[2]["content"], "repeated");
     assert_eq!(history[4]["content"], "different");
     assert_eq!(db.events("1", 0)?.len(), 71);
+    // Modern paginated reads must replay exactly, even for identical pages.
+    for id in ["a", "b"] {
+        db.event("1","assistant",json!({"role":"assistant","content":"","tool_calls":[{"id":id,"function":{"name":"read_file","arguments":"{}"}}]}))?;
+        db.event(
+            "1",
+            "tool",
+            json!({"id":id,"name":"read_file","output":"repeated","skipped":false}),
+        )?;
+    }
+    let replay = db.history("1")?;
+    assert_eq!(replay.len(), 10);
+    assert_eq!(replay[7]["tool_call_id"], "a");
+    assert_eq!(replay[9]["tool_call_id"], "b");
     Ok(())
 }
 

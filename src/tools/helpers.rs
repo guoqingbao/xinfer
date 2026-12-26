@@ -21,7 +21,7 @@ pub fn resolve_tools(request_tools: Option<&[Tool]>, mcp_tools: &[Tool]) -> Vec<
 }
 
 /// Returns whether strict server-side tool schema validation is enabled.
-/// When disabled, parsed tool calls are forwarded to clients (SGLang-style retry loop).
+/// Disabling required-key checks still requires a known tool with object arguments.
 pub fn strict_tool_call_validation_enabled() -> bool {
     *STRICT_TOOL_CALL_VALIDATION.get_or_init(|| {
         env::var("XINFER_STRICT_TOOL_CALL")
@@ -30,7 +30,7 @@ pub fn strict_tool_call_validation_enabled() -> bool {
                 let normalized = raw.trim().to_ascii_lowercase();
                 matches!(normalized.as_str(), "1" | "true" | "yes" | "on")
             })
-            .unwrap_or(false)
+            .unwrap_or(true)
     })
 }
 
@@ -40,7 +40,9 @@ pub fn build_tool_schema_map(tools: &[Tool]) -> HashMap<String, Value> {
         .iter()
         .map(|tool| {
             let mut schema = tool.function.parameters_schema().clone();
-            if tool.function.strict == Some(false) {
+            if tool.function.strict == Some(false)
+                || (tool.function.strict.is_none() && !strict_tool_call_validation_enabled())
+            {
                 if let Some(obj) = schema.as_object_mut() {
                     obj.insert("x-xinfer-lenient".to_string(), Value::Bool(true));
                 }
@@ -120,7 +122,12 @@ pub fn filter_tool_calls(
     let mut valid = Vec::new();
     let mut invalid = Vec::new();
 
+    let mut ids = std::collections::HashSet::new();
     for call in tool_calls {
+        if call.id.trim().is_empty() || !ids.insert(call.id.trim()) {
+            invalid.push(call.clone());
+            continue;
+        }
         let args_str = call.function.arguments.as_deref().unwrap_or("{}");
         let mut parsed_args = match serde_json::from_str::<Value>(args_str) {
             Ok(value) => value,
@@ -960,6 +967,19 @@ mod tests {
         let (valid, invalid) = filter_tool_calls(&[call], &schemas);
         assert!(valid.is_empty());
         assert_eq!(invalid.len(), 1);
+    }
+
+    #[test]
+    fn rejects_missing_or_reused_ids_and_non_object_arguments() {
+        let schemas = HashMap::from([("read".to_owned(), serde_json::json!({"type":"object"}))]);
+        let calls = [
+            crate::tools::new_tool_call("one", "read", "{}"),
+            crate::tools::new_tool_call("one", "read", "{}"),
+            crate::tools::new_tool_call(" ", "read", "{}"),
+            crate::tools::new_tool_call("two", "read", "[]"),
+        ];
+        let (valid, invalid) = filter_tool_calls(&calls, &schemas);
+        assert_eq!((valid.len(), invalid.len()), (1, 3));
     }
 
     #[test]

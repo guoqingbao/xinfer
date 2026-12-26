@@ -137,14 +137,19 @@ fn composition(
 }
 // Validate the whole batch before executing even the first action. Parser
 // backends can supply a JSON object or an OpenAI-encoded argument string.
-fn validate_calls(calls: &[Value], tools: &[Value]) -> Result<Vec<Call>> {
-    let mut ids = HashSet::new();
+fn validate_calls(calls: &[Value], tools: &[Value], history: &[Value]) -> Result<Vec<Call>> {
+    // A reused ID would make the next request invalid after the tool has
+    // already run. Reject the entire batch before any side effects.
+    let mut ids: HashSet<_> = history
+        .iter()
+        .filter_map(|m| m["tool_call_id"].as_str().map(str::trim))
+        .collect();
     calls
         .iter()
         .map(|item| {
             let id = item["id"].as_str().context("Missing tool call ID")?;
             ensure!(
-                !id.is_empty() && ids.insert(id),
+                !id.trim().is_empty() && ids.insert(id.trim()),
                 "Empty or repeated tool call ID"
             );
             let name = item["function"]["name"]
@@ -381,7 +386,8 @@ async fn turn(
         );
         let wrap_up = progress.stalled >= 2 || step > MAX_STEPS;
         let mut body = json!({"model":app.model,"messages":messages,"tools":tools,"stream":true,
-            "stream_options":{"include_usage":true},"thinking":s.thinking,"temperature":0,
+            "stream_options":{"include_usage":true},"extra_body":{"stable_agent_prefix":true},
+            "thinking":s.thinking,"temperature":0,
             "max_tokens":(app.limit-estimate-128).min(4096)});
         if wrap_up {
             body["tool_choice"] = json!("none");
@@ -407,6 +413,10 @@ async fn turn(
         app.db.event(&s.id, "context", context)?;
         if calls.is_empty() {
             ensure!(
+                finish != "tool_calls",
+                "Missing tool calls in model response"
+            );
+            ensure!(
                 assistant["content"]
                     .as_str()
                     .is_some_and(|v| !v.trim().is_empty()),
@@ -425,7 +435,7 @@ async fn turn(
             !wrap_up && finish == "tool_calls" && calls.len() <= 16,
             "Incomplete or excessive tool calls"
         );
-        let validated = validate_calls(&calls, &tools)?;
+        let validated = validate_calls(&calls, &tools, &messages)?;
         for (i, call) in validated.iter().enumerate() {
             assistant["tool_calls"][i]["function"]["arguments"] = json!(call.args.to_string());
         }
@@ -654,9 +664,11 @@ mod tests {
         let tools = executor::tools(true, true);
         let read = json!({"id":"1","function":{"name":"read_file","arguments":{"path":"lib.rs","offset":10}}});
         let list = json!({"id":"2","function":{"name":"list_files","arguments":"{}"}});
-        let batch = validate_calls(&[read.clone(), list.clone()], &tools).unwrap();
+        let batch = validate_calls(&[read.clone(), list.clone()], &tools, &[]).unwrap();
         assert_eq!(batch[0].arg("offset").unwrap(), "10");
-        assert!(validate_calls(&[read.clone(), read], &tools).is_err());
+        let history = [json!({"role":"tool","tool_call_id":"1","content":"done"})];
+        assert!(validate_calls(&[list.clone(), read.clone()], &tools, &history).is_err());
+        assert!(validate_calls(&[read.clone(), read], &tools, &[]).is_err());
         for invalid in [
             json!({"name":"git","arguments":{"action":"stage"}}),
             json!({"name":"write_file","arguments":{"path":"x"}}),
@@ -666,7 +678,8 @@ mod tests {
         ] {
             assert!(validate_calls(
                 &[list.clone(), json!({"id":"3","function":invalid})],
-                &tools
+                &tools,
+                &[]
             )
             .is_err());
         }

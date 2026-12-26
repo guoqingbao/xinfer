@@ -672,7 +672,14 @@ impl LLMEngine {
         if length == 0 {
             candle_core::bail!("Cannot generate from an empty token sequence");
         }
-        let raw_replay_token_ids = self.match_prompt_replay_candidate(&token_ids);
+        // A closed empty thinking block belongs to the prompt, not the
+        // assistant's reply. Only replay an open reasoning prefix.
+        let raw_replay_token_ids = self
+            .match_prompt_replay_candidate(&token_ids)
+            .filter(|ids| {
+                !ids.iter()
+                    .any(|id| self.guidance_tokens.reasoning_end_ids.contains(id))
+            });
         if let Some(max_model_len) = self.econfig.max_model_len {
             if length >= max_model_len {
                 candle_core::bail!(
@@ -911,22 +918,31 @@ impl LLMEngine {
             candle_core::bail!("size of sampling parameters is not match with size of prompts!");
         }
         let tools_vec: Vec<Tool> = tools.to_vec();
-        let mut out = Vec::with_capacity(params.len());
-        for (param, messages) in params.iter().zip(message_list.iter()) {
-            let (prompt, image_idx) = self.apply_chat_template(param, messages, &tools_vec, log);
-            let tokens = self
-                .tokenizer
-                .encode_fast(prompt.as_str(), true)
-                .expect("encode failed!");
-            let token_ids: Vec<u32> = tokens.get_ids().to_vec();
-            out.push(PreprocessedRequest {
-                params: param.clone(),
-                prompt,
-                image_idx,
-                token_ids,
-            });
-        }
-        Ok(out)
+        params
+            .iter()
+            .zip(message_list)
+            .map(|(param, messages)| self.preprocess_one(param, messages, &tools_vec, log))
+            .collect()
+    }
+
+    pub(crate) fn preprocess_one(
+        &self,
+        params: &SamplingParams,
+        messages: &Vec<Message>,
+        tools: &Vec<Tool>,
+        log: bool,
+    ) -> Result<PreprocessedRequest> {
+        let (prompt, image_idx) = self.apply_chat_template(params, messages, tools, log);
+        let tokens = self
+            .tokenizer
+            .encode_fast(prompt.as_str(), true)
+            .map_err(candle_core::Error::msg)?;
+        Ok(PreprocessedRequest {
+            params: params.clone(),
+            prompt,
+            image_idx,
+            token_ids: tokens.get_ids().to_vec(),
+        })
     }
 
     pub fn get_num_cached_tokens(&self) -> usize {
@@ -1723,8 +1739,7 @@ impl LLMEngine {
         tools: &Vec<Tool>,
         log: bool,
     ) -> (String, i32) {
-        // let mut collected_images = Vec::new();
-        let mut prompt_template = self.template.clone();
+        let mut prompt_template = self.get_chat_template();
         let default_enable_thinking = self.template.enable_thinking();
         if let Some(grammar) = &params.grammar {
             if is_reasoning_grammar(&grammar) {
@@ -1892,6 +1907,15 @@ impl LLMEngine {
         tokenizer: Arc<Tokenizer>,
         logger: Option<Arc<ChatCompletionLogger>>,
     ) -> Result<Vec<GenerationOutput>> {
+        Self::collect_chat_results(receivers, tokenizer, logger, false).await
+    }
+
+    pub(crate) async fn collect_chat_results(
+        receivers: Vec<(usize, usize, mpsc::Receiver<StreamItem>)>,
+        tokenizer: Arc<Tokenizer>,
+        logger: Option<Arc<ChatCompletionLogger>>,
+        preserve_markers: bool,
+    ) -> Result<Vec<GenerationOutput>> {
         // Create futures for each receiver (do NOT spawn detached tasks)
         let tasks = receivers
             .into_iter()
@@ -1914,8 +1938,11 @@ impl LLMEngine {
                                 stop_sequence,
                             )) => {
                                 let decoded_len = decoded_ids.len();
-                                let decode_output =
-                                    crate::utils::muse_chat::decode(&tokenizer, &decoded_ids)?;
+                                let decode_output = crate::utils::muse_chat::decode(
+                                    &tokenizer,
+                                    &decoded_ids,
+                                    preserve_markers,
+                                )?;
 
                                 output = Some(GenerationOutput {
                                     seq_id,

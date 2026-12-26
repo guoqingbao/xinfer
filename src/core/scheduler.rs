@@ -313,20 +313,11 @@ impl Scheduler {
             }
 
             if seq.block_table.is_empty() {
-                let mut required_blocks = self.block_manager.required_blocks(&seq);
-                if skip_kv_blocked_prefills
-                    && self.running.is_empty()
-                    && self.block_manager.get_num_free_blocks() < required_blocks
-                {
-                    while self
-                        .block_manager
-                        .evict_prefix_cache_until_free(required_blocks)
-                        > 0
-                    {
-                        // Eviction can remove a prefix this row was using.
-                        required_blocks = self.block_manager.required_blocks(&seq);
-                    }
-                }
+                let required_blocks = if skip_kv_blocked_prefills && self.running.is_empty() {
+                    self.block_manager.make_room_for_prompt(&seq, 0).0
+                } else {
+                    self.block_manager.required_blocks(&seq)
+                };
                 let free_blocks = self.block_manager.get_num_free_blocks();
                 if free_blocks < required_blocks {
                     blocked_prefill_reason.get_or_insert("insufficient GPU KV blocks");
