@@ -304,6 +304,13 @@ fn record_batch(
     Ok(None)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextStep {
+    Continue,
+    CheckEvidence,
+    WrapUp,
+}
+
 // Track progress within a user instruction. Never silently repeat a side
 // effect, or spend another full prompt on an unchanged page of source code.
 #[derive(Default)]
@@ -311,15 +318,26 @@ struct Progress {
     seen: HashSet<(String, Value)>,
     last_mutation: Option<(String, Value)>,
     stalled: usize,
+    continuous_calls: usize,
     repeat_probes: usize,
 }
 
 impl Progress {
-    fn wrap_up(&self) -> bool {
-        self.stalled >= 2
+    // Check between complete batches. A reminder must not reset duplicate
+    // detection or override the stronger response to repeated stalls.
+    fn next_step(&mut self, limit: NonZeroU32) -> NextStep {
+        if self.stalled >= 2 {
+            NextStep::WrapUp
+        } else if self.continuous_calls >= limit.get() as usize {
+            self.continuous_calls = 0;
+            NextStep::CheckEvidence
+        } else {
+            NextStep::Continue
+        }
     }
 
-    fn finish_batch(&mut self, made_progress: bool) {
+    fn finish_batch(&mut self, calls: usize, made_progress: bool) {
+        self.continuous_calls = self.continuous_calls.saturating_add(calls);
         self.stalled = if made_progress { 0 } else { self.stalled + 1 };
     }
 
@@ -444,6 +462,8 @@ Local process lifecycle:
     text
 }
 
+const CHECK_EVIDENCE: &str = "Pause and review the user's latest request. Is the evidence you have already gathered sufficient to answer it? If so, answer now without further tool calls. If work remains, briefly tell the user what you have established and which specific fact or action is still needed. Then take only the next focused step. Avoid reading files or following pagination by default.";
+
 const WRAP_UP: &str = "Answer the user's latest request in plain text using the evidence already gathered. Tools are unavailable for this response. Do not emit tool calls or tool markup. Distinguish verified results from incomplete work. Apply the user's corrections even if earlier summaries disagree. Any managed process ends with this response.";
 
 // A generated invocation is never a successful answer or permission to run a
@@ -488,8 +508,8 @@ async fn turn(
             job.partial.clear();
             job.decode = None;
         }
-        let wrap_up = progress.wrap_up();
-        let (body, compacted) = compact::prepare(app, s, &mut messages, &tools, wrap_up).await?;
+        let next = progress.next_step(s.max_continuous_tool_calls);
+        let (body, compacted) = compact::prepare(app, s, &mut messages, &tools, next).await?;
         if compacted {
             counts.clear();
             // Previously visible results may only exist as excerpts now.
@@ -505,7 +525,11 @@ async fn turn(
         let parts = composition(
             &app.tokenizer,
             body["messages"].as_array().context("Missing messages")?,
-            if wrap_up { &[] } else { &tools },
+            if next == NextStep::WrapUp {
+                &[]
+            } else {
+                &tools
+            },
             &mut counts,
         )?;
         let (assistant, usage, finish) = tokio::select! {
@@ -548,12 +572,12 @@ async fn turn(
             return Ok(());
         }
         ensure!(
-            !wrap_up && finish == "tool_calls",
+            next != NextStep::WrapUp && finish == "tool_calls",
             "Unexpected or incomplete tool calls"
         );
         let Some(validated) = record_batch(&app.db, &s.id, &mut messages, assistant, &tools)?
         else {
-            progress.finish_batch(false);
+            progress.finish_batch(calls.len(), false);
             continue;
         };
         let mut made_progress = false;
@@ -655,7 +679,7 @@ async fn turn(
             app.db.event(&s.id,"tool",json!({"name":call.name,"path":call.args["path"],"id":id,"output":output,"diff":out.diff,"sources":out.sources,"skipped":duplicate,"error":out.error,"ms":ms}))?;
             messages.push(json!({"role":"tool","tool_call_id":id,"content":output}));
         }
-        progress.finish_batch(made_progress);
+        progress.finish_batch(calls.len(), made_progress);
     }
 }
 

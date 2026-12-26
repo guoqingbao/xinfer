@@ -197,21 +197,26 @@ fn request(
     thinking: bool,
     history: &[Value],
     tools: &[Value],
-    wrap_up: bool,
+    next: NextStep,
 ) -> Value {
     let mut body = json!({"model":model,"messages":history,"stream":true,
         "stream_options":{"include_usage":true},"thinking":thinking,"temperature":0});
-    if wrap_up {
-        // After repeated stalled batches, do not advertise
-        // tools in a prompt whose parser is disabled.
+    if next == NextStep::WrapUp {
         body["tool_choice"] = json!("none");
-        body["messages"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"role":"user","content":WRAP_UP}));
     } else {
         body["tools"] = json!(tools);
     }
+    // Count the reminder in the rendered prompt, but never store it as a
+    // user instruction or let it displace the real request during compaction.
+    let reminder = match next {
+        NextStep::Continue => return body,
+        NextStep::CheckEvidence => CHECK_EVIDENCE,
+        NextStep::WrapUp => WRAP_UP,
+    };
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":reminder}));
     body
 }
 
@@ -220,9 +225,9 @@ pub(super) async fn prepare(
     s: &Session,
     messages: &mut Vec<Value>,
     tools: &[Value],
-    wrap_up: bool,
+    next: NextStep,
 ) -> Result<(Value, bool)> {
-    let request = |history: &[Value]| request(&app.model, s.thinking, history, tools, wrap_up);
+    let request = |history: &[Value]| request(&app.model, s.thinking, history, tools, next);
     let mut body = request(messages);
     let before = tokens(app, &body)?;
     let trigger = threshold(app.limit, s.compact_percent);
@@ -327,7 +332,7 @@ mod tests {
         assert!(
             record_batch(&db, "one", &mut messages, proposal("a", "run_file"), &tools)?.is_none()
         );
-        progress.finish_batch(false);
+        progress.finish_batch(1, false);
         assert_eq!(db.history("one")?, messages);
         assert_eq!(messages[2]["role"], "tool");
         assert_eq!(messages[2]["tool_call_id"], "a");
@@ -336,7 +341,13 @@ mod tests {
         assert!(feedback.contains("read_file") && feedback.contains(", run"));
         assert!(!feedback.contains("web_search"));
 
-        let body = request("model", false, &messages, &tools, progress.wrap_up());
+        let body = request(
+            "model",
+            false,
+            &messages,
+            &tools,
+            progress.next_step(default_max_continuous_tool_calls()),
+        );
         assert_eq!(body["tools"], json!(tools));
         let req: ChatCompletionRequest = serde_json::from_value(body)?;
         build_messages_and_images(&req.messages, None)?;
@@ -380,6 +391,57 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_after_a_complete_batch_keeps_tools_and_resets_only_the_counter() -> Result<()> {
+        let mut progress = Progress::default();
+        let limit = default_max_continuous_tool_calls();
+        let tools = executor::tools(false, true, false);
+        let history = vec![
+            json!({"role":"user","content":"Find a bug"}),
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"id":"a","type":"function","function":{"name":"list_files","arguments":"{}"}},
+                {"id":"b","type":"function","function":{"name":"list_files","arguments":"{}"}}
+            ]}),
+            json!({"role":"tool","tool_call_id":"a","content":"src"}),
+            json!({"role":"tool","tool_call_id":"b","content":"src"}),
+        ];
+        let call = Call {
+            name: "list_files".into(),
+            args: json!({}),
+        };
+        progress.record(&call);
+        progress.finish_batch(99, true);
+        assert_eq!(progress.next_step(limit), NextStep::Continue);
+        progress.finish_batch(2, true);
+        let body = request("model", false, &history, &tools, progress.next_step(limit));
+        assert_eq!(body["messages"][3], history[3]);
+        assert_eq!(
+            body["messages"][4],
+            json!({"role":"user","content":CHECK_EVIDENCE})
+        );
+        assert_eq!(body["tools"], json!(tools));
+        assert!(body.get("tool_choice").is_none());
+        let req: ChatCompletionRequest = serde_json::from_value(body)?;
+        build_messages_and_images(&req.messages, None)?;
+        assert!(progress.duplicate(&call));
+        progress.finish_batch(99, true);
+        let body = request("model", false, &history, &tools, progress.next_step(limit));
+        assert_eq!(body["messages"], json!(history));
+        progress.finish_batch(1, true);
+        assert_eq!(progress.next_step(limit), NextStep::CheckEvidence);
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_calls_still_force_wrap_up_with_frequent_checkpoints() {
+        let mut progress = Progress::default();
+        let limit = NonZeroU32::MIN;
+        progress.finish_batch(1, false);
+        assert_eq!(progress.next_step(limit), NextStep::CheckEvidence);
+        progress.finish_batch(1, false);
+        assert_eq!(progress.next_step(limit), NextStep::WrapUp);
+    }
+
+    #[test]
     fn productive_batches_keep_tools_after_step_48_and_compaction() -> Result<()> {
         let mut progress = Progress::default();
         let tools = executor::tools(false, true, false);
@@ -397,7 +459,13 @@ mod tests {
                 messages = plan.messages;
                 assert_eq!(messages.last().unwrap()["content"], "Use Metal");
             }
-            let body = request("model", false, &messages, &tools, progress.wrap_up());
+            let body = request(
+                "model",
+                false,
+                &messages,
+                &tools,
+                progress.next_step(default_max_continuous_tool_calls()),
+            );
             assert_eq!(body["tools"], json!(tools));
             assert!(body.get("tool_choice").is_none());
             assert!(body.get("max_tokens").is_none());
@@ -410,15 +478,27 @@ mod tests {
             let calls = validate_calls(&batch, &tools)?;
             assert!(!progress.duplicate(&calls[0]));
             progress.record(&calls[0]);
-            progress.finish_batch(true);
+            progress.finish_batch(1, true);
             messages.push(json!({"role":"assistant","tool_calls":batch}));
             messages.push(json!({"role":"tool","tool_call_id":id,"content":"text"}));
         }
-        progress.finish_batch(false);
-        assert!(!progress.wrap_up());
-        progress.finish_batch(false);
-        assert!(progress.wrap_up());
-        let body = request("model", false, &messages, &tools, progress.wrap_up());
+        progress.finish_batch(1, false);
+        assert_eq!(
+            progress.next_step(default_max_continuous_tool_calls()),
+            NextStep::Continue
+        );
+        progress.finish_batch(1, false);
+        assert_eq!(
+            progress.next_step(default_max_continuous_tool_calls()),
+            NextStep::WrapUp
+        );
+        let body = request(
+            "model",
+            false,
+            &messages,
+            &tools,
+            progress.next_step(default_max_continuous_tool_calls()),
+        );
         assert!(body.get("tools").is_none());
         assert!(body.get("max_tokens").is_none());
         assert_eq!(body["tool_choice"], "none");

@@ -73,7 +73,7 @@ import {
 import { Inspector, Review, KV } from './inspector'
 import { Logs } from './activity'
 import { Settings as Preferences, Stats } from './pages'
-import { timeline } from './timeline.mjs'
+import { addPromptUsage, timeline } from './timeline.mjs'
 import './app.css'
 
 function preference(key, initial) {
@@ -455,6 +455,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
       thinking: false,
       web: false,
       compact_percent: 80,
+      max_continuous_tool_calls: 100,
       system: db.presets.Engineer,
     },
   )
@@ -463,6 +464,8 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
   const compactPercent = opts.compact_percent ?? 80
   const remote = db.executors.find((e) => e.id === opts.executor)
   const [edit, setEdit] = useState(opts)
+  const callLimit = Number(edit.max_continuous_tool_calls ?? 100)
+  const validCallLimit = Number.isInteger(callLimit) && callLimit >= 1 && callLimit <= 4294967295
   const last = useRef(null),
     box = useRef(),
     area = useRef(),
@@ -470,7 +473,8 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
     near = useRef(true)
   const [savedThrough, setSavedThrough] = useState(null)
   const [older, setOlder] = useState(false)
-  const [loadingOlder, setLoadingOlder] = useState(false)
+  const [historyFailed, setHistoryFailed] = useState(false)
+  const [promptUsage, setPromptUsage] = useState(null)
   const [lastContext, setContext] = useState(null)
   const ctx = job.compacting_tokens
     ? { usage: { total_tokens: job.compacting_tokens } }
@@ -499,6 +503,10 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
       setOlder(!!data.older)
     }
     if (batch.length) append((list) => [...list, ...batch])
+    // Older pages are already included in the initial usage snapshot.
+    if (initial || batch.length) {
+      setPromptUsage((previous) => addPromptUsage(initial ? data.earlier_usage : previous, batch))
+    }
     const latest = batch.findLast((e) => ['context', 'compaction'].includes(e.kind))
     if (latest?.kind === 'compaction') {
       setContext({ compacted: true, usage: { total_tokens: latest.data.after } })
@@ -506,22 +514,31 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
     setJob({ ...data, events: batch })
   }
   usePoll(poll, id ? (job.status || waiting ? 320 : 1300) : 0, [id])
-  async function loadOlder() {
-    if (loadingOlder || !events.length) return
-    setLoadingOlder(true)
-    try {
-      const page = await call('?before=' + events[0].id)
-      const el = box.current
-      if (!el) return
-      anchor.current = el.scrollHeight - el.scrollTop
-      append((list) => [...page.events, ...list])
-      setOlder(!!page.older)
-    } catch (e) {
-      if (box.current) notify(e.message)
-    } finally {
-      setLoadingOlder(false)
+  // Show the newest page immediately, then fill in earlier messages while
+  // live polling continues independently from the newest event ID.
+  const firstId = events[0]?.id
+  useEffect(() => {
+    if (!id || !older || !firstId || historyFailed) return
+    let cancelled = false
+    async function loadEarlier() {
+      try {
+        const page = await call('?before=' + firstId)
+        const el = box.current
+        if (cancelled || !el) return
+        if (!near.current) anchor.current = el.scrollHeight - el.scrollTop
+        append((list) => [...page.events, ...list])
+        setOlder(!!page.older && page.events.length > 0)
+      } catch (e) {
+        if (cancelled) return
+        setHistoryFailed(true)
+        notify(e.message)
+      }
     }
-  }
+    loadEarlier()
+    return () => {
+      cancelled = true
+    }
+  }, [id, firstId, older, historyFailed])
   useLayoutEffect(() => {
     const el = box.current
     if (!el) return
@@ -803,12 +820,18 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
                     {t('Loading session…', '正在加载会话…')}
                   </div>
                 )}
-                {older && (
-                  <button className="loadHistory" onClick={loadOlder} disabled={loadingOlder}>
-                    {loadingOlder ? <LoaderCircle className="spin" /> : <History />}
-                    {t('Load earlier messages', '加载更早的消息')}
-                  </button>
-                )}
+                {older &&
+                  (historyFailed ? (
+                    <button className="loadHistory" onClick={() => setHistoryFailed(false)}>
+                      <History />
+                      {t('Retry loading earlier messages', '重新加载更早的消息')}
+                    </button>
+                  ) : (
+                    <div className="historyLoading">
+                      <LoaderCircle className="spin" />
+                      {t('Loading earlier messages…', '正在加载更早的消息…')}
+                    </div>
+                  ))}
                 {rows.map((e, i) => {
                   const { data: d, activity } = e
                   const saved = e.id <= savedThrough
@@ -908,6 +931,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
             refresh,
             stats,
             context: ctx,
+            promptUsage,
             compacting: job.status === 'compacting',
             ready,
             tick: events.findLast((e) => e.id > savedThrough && (e.kind === 'tool' || e.kind === 'git'))
@@ -1046,6 +1070,28 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
               '达到阈值后，下次调用模型前会自动总结早期消息和工具结果。完整记录仍可查看。',
             )}
           </p>
+          <label>
+            {t('Maximum consecutive tool calls before review', '检查进度前的最大连续工具调用次数')}
+            <input
+              type="number"
+              min="1"
+              max="4294967295"
+              step="1"
+              required
+              disabled={busy}
+              value={edit.max_continuous_tool_calls ?? 100}
+              aria-invalid={!validCallLimit}
+              onChange={(e) => setEdit({ ...edit, max_continuous_tool_calls: e.target.value })}
+            />
+          </label>
+          <p className="small muted">
+            {validCallLimit
+              ? t(
+                  'After this many calls, the agent finishes the batch and checks whether it can answer. Tools stay available and the count resets.',
+                  '达到此次数后，智能体会完成当前批次并检查现有证据是否足以回答。工具仍可使用，计数从零开始。',
+                )
+              : t('Enter a whole number from 1 to 4,294,967,295.', '请输入 1 到 4,294,967,295 之间的整数。')}
+          </p>
           <ModeInfo mode={opts.mode} />
           <div className="row">
             {s && (
@@ -1056,10 +1102,11 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
             )}
             <button
               className="primary"
-              disabled={busy}
+              disabled={busy || !validCallLimit}
               onClick={async () => {
                 await change({
                   title: edit.title,
+                  max_continuous_tool_calls: callLimit,
                   system: edit.system,
                   compact_percent: edit.compact_percent ?? 80,
                 })

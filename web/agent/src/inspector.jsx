@@ -71,12 +71,12 @@ export function KV({ live = {} }) {
   )
 }
 
-function Context({ context, limit, threshold = 80, compacting }) {
+function Context({ context, promptUsage, limit, threshold = 80, compacting }) {
   const t = useT(),
     u = context?.usage || {},
     used = u.total_tokens || 0,
     parts = context?.parts || {},
-    cached = u.prompt_tokens_details?.cached_tokens || 0
+    { input, cached } = promptUsage ?? { input: 0, cached: 0 }
   const data = [
     [t('System prompt', '系统提示'), parts.system, '#8165da'],
     [t('Tool definitions', '工具定义'), parts.definitions, '#9aa4fc'],
@@ -153,15 +153,15 @@ function Context({ context, limit, threshold = 80, compacting }) {
             {t('Last inference · tokenizer estimates by category', '上次推理 · 各分类由分词器估算')}
             {context?.trimmed ? ' · ' + t('Older turns trimmed', '已裁剪早期对话') : ''}
           </div>
-          <div className="row hit">
-            <span>{t('Prompt cache hit', '提示缓存命中率')}</span>
-            <b>{pct(cached, u.prompt_tokens)}</b>
-          </div>
-          <div className="muted small">
-            {num(cached)} / {num(u.prompt_tokens)} {t('input tokens', '输入词元')}
-          </div>
         </>
       )}
+      <div className="row hit">
+        <span>{t('Session prompt cache hit rate', '会话提示缓存命中率')}</span>
+        <b>{input ? pct(cached, input) : '—'}</b>
+      </div>
+      <div className="muted small">
+        {num(cached)} / {num(input)} {t('input tokens cached', '输入词元已命中缓存')}
+      </div>
     </section>
   )
 }
@@ -182,6 +182,7 @@ export function Review({ revision, close }) {
 export function Inspector({
   session,
   context,
+  promptUsage,
   compacting,
   ready,
   stats,
@@ -348,6 +349,7 @@ export function Inspector({
       {ready && (
         <Context
           context={context}
+          promptUsage={promptUsage}
           limit={db.limit}
           threshold={session.compact_percent}
           compacting={compacting}

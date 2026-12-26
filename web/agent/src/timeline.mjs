@@ -34,3 +34,16 @@ export function timeline(events, older = false) {
   }
   return rows
 }
+
+// Count input tokens once per completed agent request. Compaction changes
+// the context window, but doesn't discard previously processed prompts.
+export function addPromptUsage(previous, events) {
+  let input = previous?.input ?? 0
+  let cached = previous?.cached ?? 0
+  for (const { kind, data } of events) {
+    if (kind !== 'context' || !data.usage?.prompt_tokens) continue
+    input += data.usage.prompt_tokens
+    cached += data.usage.prompt_tokens_details?.cached_tokens ?? 0
+  }
+  return { input, cached }
+}

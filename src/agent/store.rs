@@ -19,6 +19,8 @@ pub(super) struct Session {
     pub thinking: bool,
     #[serde(default = "default_compact_percent")]
     pub compact_percent: u8,
+    #[serde(default = "default_max_continuous_tool_calls")]
+    pub max_continuous_tool_calls: NonZeroU32,
     #[serde(default)]
     pub web: bool,
     pub updated: i64,
@@ -141,6 +143,19 @@ impl Store {
         }
         Ok(json!({"id":row.get::<_,i64>(0)?,"ts":row.get::<_,i64>(1)?,
             "kind":kind, "data":data}))
+    }
+
+    // Seed the session meter once when opening a paged transcript. The UI
+    // adds the initial page and live events, never the older pages again.
+    pub fn prompt_usage_before(&self, id: &str, before: i64) -> Result<Value> {
+        let (input, cached): (u64, u64) = self.0.lock().query_row(
+            "SELECT COALESCE(SUM(json_extract(data, '$.usage.prompt_tokens')), 0),
+                    COALESCE(SUM(json_extract(data, '$.usage.prompt_tokens_details.cached_tokens')), 0)
+             FROM events WHERE session=? AND kind='context' AND id<?",
+            params![id, before],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(json!({"input":input,"cached":cached}))
     }
 
     // Forward cursor used by live polling and existing API clients.

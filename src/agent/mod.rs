@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -323,6 +324,10 @@ async fn state(State(app): State<App>) -> Reply {
         "instance":app.instance,"restored":app.restored,"managed":app.control.available(),"presets":turn::presets(),"limit":app.limit,"chat_port":app.chat_port,"model":app.model,"root":app.root}),
     ))
 }
+fn default_max_continuous_tool_calls() -> NonZeroU32 {
+    NonZeroU32::new(100).unwrap()
+}
+
 fn default_compact_percent() -> u8 {
     80
 }
@@ -336,6 +341,8 @@ fn compact_percent(percent: u8) -> Result<u8> {
 
 #[derive(Deserialize)]
 struct Create {
+    #[serde(default = "default_max_continuous_tool_calls")]
+    max_continuous_tool_calls: NonZeroU32,
     #[serde(default = "default_compact_percent")]
     compact_percent: u8,
     #[serde(default)]
@@ -384,6 +391,7 @@ async fn create(State(app): State<App>, Json(c): Json<Create>) -> Reply {
         thinking: c.thinking,
         web: c.web,
         compact_percent,
+        max_continuous_tool_calls: c.max_continuous_tool_calls,
         updated: now(),
     };
     app.db.save(&s)?;
@@ -407,6 +415,12 @@ async fn events(
         (app.db.events(&id, q.after)?, false, None)
     };
     let more = q.before.is_none() && events.len() == store::EVENT_PAGE;
+    let earlier_usage = if q.before == Some(0) && older {
+        let first = events[0]["id"].as_i64().context("Missing history cursor")?;
+        Some(app.db.prompt_usage_before(&id, first)?)
+    } else {
+        None
+    };
     // Never hold the jobs lock while waiting on inference. Steering can
     // replace the request in between, so match the sequence again below.
     let seq = app
@@ -428,6 +442,7 @@ async fn events(
     let job = jobs.get(&id);
     Ok(Json(json!({
         "events":events, "older":older, "context":context, "more":more, "decode_tps":decode_tps,
+        "earlier_usage":earlier_usage,
         "compacting_tokens":job.and_then(|j|j.compacting_tokens),
         "partial":job.map(|j|&j.partial), "status":job.map(|j|&j.status),
         "approval":job.and_then(|j|j.approval.as_ref().map(|p|&p.0))
@@ -435,6 +450,7 @@ async fn events(
 }
 #[derive(Deserialize)]
 struct Update {
+    max_continuous_tool_calls: Option<NonZeroU32>,
     compact_percent: Option<u8>,
     web: Option<bool>,
     system: Option<String>,
@@ -453,6 +469,9 @@ async fn update(
     let mut s = app.db.get(&id)?;
     if let Some(web) = opts.web {
         s.web = web;
+    }
+    if let Some(limit) = opts.max_continuous_tool_calls {
+        s.max_continuous_tool_calls = limit;
     }
     if let Some(p) = opts.compact_percent {
         s.compact_percent = compact_percent(p)?;

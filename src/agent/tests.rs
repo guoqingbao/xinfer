@@ -171,6 +171,7 @@ fn history_never_replays_incomplete_calls() -> Result<()> {
         mode: Mode::Ask,
         thinking: false,
         compact_percent: default_compact_percent(),
+        max_continuous_tool_calls: default_max_continuous_tool_calls(),
         web: false,
         updated: now(),
     })?;
@@ -295,6 +296,7 @@ fn replay_compacts_identical_pages_without_changing_transcript() -> Result<()> {
         mode: Mode::Smart,
         thinking: false,
         compact_percent: default_compact_percent(),
+        max_continuous_tool_calls: default_max_continuous_tool_calls(),
         web: false,
         updated: now(),
     })?;
@@ -343,6 +345,7 @@ fn session_permission_applies_to_pending_and_later_calls_only_in_that_session() 
         mode: Mode::Smart,
         thinking: false,
         compact_percent: default_compact_percent(),
+        max_continuous_tool_calls: default_max_continuous_tool_calls(),
         web: false,
         updated: now(),
     };
@@ -672,6 +675,33 @@ async fn search_context_is_not_repeated_and_legacy_byte_offsets_resume() -> Resu
 }
 
 #[test]
+fn session_prompt_usage_spans_compaction_and_excludes_the_visible_page() -> Result<()> {
+    let db = Store::open(Path::new(":memory:"))?;
+    for id in ["one", "two"] {
+        let session: Session = serde_json::from_value(json!({
+            "id":id,"title":"","workspace":"/test","cwd":".","executor":"local",
+            "mode":"read","thinking":false,"updated":0
+        }))?;
+        db.save(&session)?;
+    }
+    let hit = json!({"usage":{"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":900}}});
+    db.event("one", "context", hit.clone())?;
+    db.event("two", "context", hit.clone())?;
+    db.event("one", "compaction", json!({"before":1000,"after":100}))?;
+    db.event("one", "context", json!({"usage":{"prompt_tokens":100}}))?;
+    db.event("one", "user", json!({"content":"next turn"}))?;
+    db.event("one", "context", hit.clone())?;
+    let events = db.events("one", 0)?;
+    let cursor = events.last().unwrap()["id"].as_i64().unwrap();
+    db.event("one", "context", hit)?;
+    assert_eq!(
+        db.prompt_usage_before("one", cursor)?,
+        json!({"input":1100,"cached":900})
+    );
+    Ok(())
+}
+
+#[test]
 fn open_latest_page_then_recover_every_earlier_event_once() -> Result<()> {
     let db = Store::open(Path::new(":memory:"))?;
     for id in ["one", "two"] {
@@ -685,6 +715,7 @@ fn open_latest_page_then_recover_every_earlier_event_once() -> Result<()> {
             mode: Mode::Smart,
             thinking: false,
             compact_percent: default_compact_percent(),
+            max_continuous_tool_calls: default_max_continuous_tool_calls(),
             web: false,
             updated: now(),
         })?;
@@ -776,6 +807,35 @@ async fn glob_scopes_paths_and_respects_workspace() -> Result<()> {
         json!({"pattern":"*","limit":101}),
     ] {
         assert!(p.run("glob", args).await.is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn continuous_tool_call_limit_defaults_and_persists_per_session() -> Result<()> {
+    let db = Store::open(Path::new(":memory:"))?;
+    let mut data = json!({"id":"legacy", "title":"", "workspace":"/test", "cwd":".",
+        "executor":"local", "mode":"read", "thinking":false, "updated":0});
+    let mut session: Session = serde_json::from_value(data.clone())?;
+    assert_eq!(session.max_continuous_tool_calls.get(), 100);
+    assert_eq!(
+        serde_json::from_value::<Create>(data.clone())?
+            .max_continuous_tool_calls
+            .get(),
+        100
+    );
+    db.save(&session)?;
+    data["max_continuous_tool_calls"] = json!(12);
+    let update: Update = serde_json::from_value(data.clone())?;
+    session.max_continuous_tool_calls = update.max_continuous_tool_calls.unwrap();
+    session.id = "second".into();
+    db.save(&session)?;
+    assert_eq!(db.get("second")?.max_continuous_tool_calls.get(), 12);
+    assert_eq!(db.get("legacy")?.max_continuous_tool_calls.get(), 100);
+    for invalid in [json!(0), json!(-1), json!(1.5)] {
+        data["max_continuous_tool_calls"] = invalid;
+        assert!(serde_json::from_value::<Create>(data.clone()).is_err());
+        assert!(serde_json::from_value::<Update>(data.clone()).is_err());
     }
     Ok(())
 }

@@ -49,7 +49,7 @@ The **Workspaces** sidebar groups saved sessions by project folder. The initial 
 
 In **Working directory**, `.` means the selected workspace root. Enter a subfolder such as `src` to work inside it. For a separate project, add or select its workspace in the sidebar.
 
-Reopening a session shows the latest messages and context immediately. Choose **Load earlier messages** at the top of the conversation to read older history.
+Reopening a session shows the latest messages and context immediately. Earlier messages load automatically in the background. You can scroll up to read them while new messages arrive.
 
 Each local session keeps its original workspace and working directory, including for Git and background processes. If a folder goes missing, you can still read its history. Restore the folder before running tools. Remote sessions use the paired executor's directory. When you enable executor sharing, only the initial workspace is shared.
 
@@ -107,6 +107,14 @@ The numbered view follows [OpenCode’s read tool](https://github.com/anomalyco/
 Approvals expire after 15 minutes. There is no fixed step limit per turn. The agent uses the server’s `--max-tokens` setting and the space remaining in the model context for each response. A response can contain multiple tool calls. The agent validates the whole batch before execution, then checks permissions and runs each call in order. If a tool name or argument fails validation, the agent skips the entire batch and returns the error and available tools to the model so it can correct the request. Duplicate requests are skipped. After two consecutive batches with no executed calls, the agent requests a plain-text answer without tool definitions. Steering resets duplicate detection. One turn runs per session with up to 16 active sessions. Local workspace operations serialize across sessions. Web requests run independently. Interrupted calls are never replayed automatically.
 
 The harness marks progress messages as `commentary` and completed answers as `final_answer`. The same phases are available through the [OpenAI Responses endpoint](tool_parsing.md#openai-responses-and-assistant-phases).
+
+### Consecutive tool calls
+
+In **Session settings → Maximum consecutive tool calls before review**, choose how often the agent should pause to assess the evidence. New and existing sessions default to **100 calls**. You can change this between turns.
+
+Each requested tool call counts, including calls grouped in a single response. When a batch reaches or crosses the threshold, the agent finishes the batch and resets the count. The next request asks the model to answer if it has enough evidence. If more work is needed, it asks the model to explain what is missing and take a focused next step. Tools remain available. The reminder appears only in that request. A new user instruction starts a fresh count. Duplicate detection and the two-batch stall rule still apply.
+
+The **Session prompt cache hit rate** divides the session’s total cached input tokens by its total input tokens across all recorded agent steps. The rate carries across turns, compaction and reopening a session. The context meter shows only the current window. Background summarization and generated output are excluded from the session rate.
 
 ### Automatic context compaction
 

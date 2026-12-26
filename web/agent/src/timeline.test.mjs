@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { timeline } from './timeline.mjs'
+import { addPromptUsage, timeline } from './timeline.mjs'
 test('group related calls before each plain message and preserve approvals', () => {
   const events = []
   const add = (kind, data = {}) => events.push({ kind, data, id: events.length + 1 })
@@ -60,4 +60,23 @@ test('hide partial tool totals until the start of the turn is available', () => 
     ).at(-1).activity.length,
     2,
   )
+})
+
+test('session hit rate uses token totals across turns, compaction and cold prompts', () => {
+  const history = { input: 1000, cached: 900 }
+  const page = [
+    { kind: 'context', data: { usage: { prompt_tokens: 500, prompt_tokens_details: { cached_tokens: 300 } } } },
+    { kind: 'compaction', data: { before: 500, after: 50 } },
+  ]
+  const atCompaction = addPromptUsage(history, page)
+  assert.deepEqual(atCompaction, { input: 1500, cached: 1200 })
+  const live = [
+    { kind: 'context', data: { usage: { prompt_tokens: 100, completion_tokens: 40 } } },
+    { kind: 'user', data: { content: 'Continue' } },
+    { kind: 'context', data: { usage: null } },
+  ]
+  const totals = addPromptUsage(atCompaction, live)
+  assert.deepEqual(totals, { input: 1600, cached: 1200 })
+  assert.equal(totals.cached / totals.input, 0.75)
+  assert.deepEqual(addPromptUsage(null, []), { input: 0, cached: 0 })
 })
