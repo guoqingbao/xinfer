@@ -12,6 +12,7 @@ fn gather_rows(rows: &Tensor, indices: &Tensor) -> Result<Tensor> {
     }
 }
 
+#[allow(unused)]
 enum Latents<'a> {
     Contiguous(Tensor),
     Paged(&'a Cache, &'a Tensor),
