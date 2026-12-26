@@ -1,3 +1,62 @@
+.folderPath {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  margin: -8px 0 10px;
+}
+.folderPath input {
+  flex: 1;
+}
+.folderOptions {
+  /* Keep the input still while typing narrows the list. */
+  height: min(27dvh, 210px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
+.folderOptions:empty {
+  display: none;
+}
+.folderOptions:empty + .folderStatus {
+  display: grid;
+  place-content: center;
+  height: min(27dvh, 210px);
+  text-align: center;
+  background: var(--soft);
+  border-radius: 10px;
+  padding: 12px;
+  margin-bottom: 26px;
+}
+.folderOptions button {
+  width: 100%;
+  text-align: left;
+  padding: 8px;
+  border-radius: 7px;
+}
+.folderOptions button[aria-selected='true'] {
+  background: var(--light);
+  color: var(--accent);
+}
+.folderOptions span {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.folderOptions svg:first-child {
+  color: var(--accent);
+}
+.folderOptions svg:last-child {
+  width: 14px;
+  color: var(--muted);
+}
+.folderStatus {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 8px;
+}
 .workspaceSearch {
   position: relative;
   margin-bottom: 3px;

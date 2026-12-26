@@ -56,6 +56,20 @@ fn grants_are_scoped_to_file_and_mode() {
     assert!(!call("git", json!({"action":"diff"})).writes());
     assert!(call("git", json!({"action":"commit"})).writes());
 }
+#[test]
+fn working_directory_is_relative_to_selected_workspace() -> Result<()> {
+    let project = Project::new();
+    let other = Project::new();
+    let src = project.0.join("src");
+    std::fs::create_dir(&src)?;
+    assert_eq!(executor::directory(&project.0, ".")?, project.0);
+    assert_eq!(executor::directory(&project.0, "src")?, src);
+    assert_eq!(executor::directory(&project.0, src.to_str().unwrap())?, src);
+    let err = executor::directory(&project.0, other.0.to_str().unwrap()).unwrap_err();
+    assert!(err.to_string().contains("Add workspace"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn paths_permissions_and_atomic_edits() -> Result<()> {
     let p = Project::new();

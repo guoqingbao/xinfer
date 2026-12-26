@@ -260,6 +260,7 @@ fn routes(app: App) -> Router {
         .route("/models", get(catalog::list).post(catalog::folder))
         .route("/server", post(control::change))
         .route("/workspaces", post(workspaces::add))
+        .route("/workspaces/browse", post(workspaces::browse))
         .route("/sessions", post(create))
         .route("/sessions/{id}", get(events).delete(remove).patch(update))
         .route("/sessions/{id}/run", post(turn::run))
@@ -316,6 +317,7 @@ async fn state(State(app): State<App>) -> Reply {
         .collect();
     Ok(Json(
         json!({"sessions":sessions,"workspaces":workspaces,"executors":executors,"sharing":share,"jobs":jobs,
+        "home":dirs::home_dir().unwrap_or_else(|| app.root.clone()).join(""),
         "instance":app.instance,"restored":app.restored,"managed":app.control.available(),"presets":turn::presets(),"limit":app.limit,"chat_port":app.chat_port,"model":app.model,"root":app.root}),
     ))
 }

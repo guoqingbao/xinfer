@@ -221,8 +221,12 @@ fn relative(p: &str) -> Result<&Path> {
 pub(super) fn directory(root: &Path, cwd: &str) -> Result<PathBuf> {
     let p = Path::new(cwd);
     let p = if p.is_absolute() {
-        p.strip_prefix(root)
-            .context("Directory outside executor root")?
+        p.strip_prefix(root).map_err(|_| {
+            anyhow::anyhow!(
+                "This folder is outside the selected workspace. Use '.' for the workspace root \
+                 or enter a subfolder. For another local project, choose Add workspace in the sidebar."
+            )
+        })?
     } else {
         p
     };

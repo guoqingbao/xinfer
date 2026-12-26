@@ -222,10 +222,78 @@ impl Store {
     }
 }
 #[derive(Deserialize)]
-pub(super) struct Add {
+pub(super) struct Folder {
     path: PathBuf,
 }
-pub(super) async fn add(State(app): State<App>, Json(req): Json<Add>) -> Reply {
+
+// The private folder picker lists one level at a time. Browsing a parent
+// (including home) never registers it or changes an executor's access.
+fn suggestions(path: &Path, data: &Path) -> Result<Value> {
+    const LIMIT: usize = 100;
+    ensure!(path.is_absolute(), "Enter an absolute folder path");
+    let (dir, prefix) = if path.is_dir() {
+        (path, String::new())
+    } else {
+        let raw = path_key(path)?;
+        ensure!(!raw.ends_with(std::path::is_separator), "Folder not found");
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("Invalid folder name")?;
+        (
+            path.parent().context("Folder not found")?,
+            name.to_lowercase(),
+        )
+    };
+    let root = dir.canonicalize().context("Cannot open folder")?;
+    ensure!(
+        !root.starts_with(data),
+        "Cannot browse the agent data folder"
+    );
+    let mut names = std::collections::BTreeSet::new();
+    let mut truncated = false;
+    for entry in fs::read_dir(&root)
+        .context("Cannot list subfolders")?
+        .flatten()
+    {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') && !prefix.starts_with('.') {
+            continue;
+        }
+        let key = name.to_lowercase();
+        if !key.starts_with(&prefix)
+            || entry.path() == data
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        names.insert((key, name));
+        if names.len() > LIMIT {
+            names.pop_last();
+            truncated = true;
+        }
+    }
+    let folders = names
+        .into_iter()
+        .map(|(_, name)| json!({"name": name, "path": dir.join(&name).join("")}))
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "folders": folders,
+        "parent": path.parent().map(|parent| parent.join("")),
+        "partial": !prefix.is_empty(),
+        "browse_only": prefix.is_empty() && (root.parent().is_none() || data.starts_with(&root)),
+        "truncated": truncated,
+    }))
+}
+
+pub(super) async fn browse(State(app): State<App>, Json(req): Json<Folder>) -> Reply {
+    let result = tokio::task::spawn_blocking(move || suggestions(&req.path, &app.data)).await??;
+    Ok(Json(result))
+}
+
+pub(super) async fn add(State(app): State<App>, Json(req): Json<Folder>) -> Reply {
     ensure!(
         req.path.is_absolute(),
         "Enter an absolute workspace path on the server"
@@ -308,6 +376,44 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+
+    #[test]
+    fn folder_picker_lists_children_and_filters_partial_paths() -> Result<()> {
+        let f = Fixture::new();
+        let data = f.project("profile");
+        let project = f.project("Candle Tools");
+        f.project("Candle Tools/src");
+        f.project("another");
+        f.project(".hidden");
+        fs::write(f.0.join("file"), "")?;
+        let home = suggestions(&f.0, &data)?;
+        assert_eq!(home["browse_only"], true);
+        assert_eq!(home["folders"].as_array().unwrap().len(), 2);
+        assert_eq!(home["folders"][0]["name"], "another");
+        let matches = suggestions(&f.0.join("can"), &data)?;
+        assert_eq!(matches["partial"], true);
+        assert_eq!(
+            matches["folders"],
+            json!([{"name":"Candle Tools","path":project.join("")}])
+        );
+        let nested = suggestions(&project, &data)?;
+        assert_eq!(nested["parent"], json!(f.0.join("")));
+        assert_eq!(nested["folders"][0]["name"], "src");
+        assert_eq!(nested["browse_only"], false);
+        assert_eq!(
+            suggestions(&f.0.join(".h"), &data)?["folders"][0]["name"],
+            ".hidden"
+        );
+        assert!(suggestions(Path::new("relative"), &data).is_err());
+        assert!(suggestions(&data, &data).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&data, f.0.join("alias"))?;
+            assert!(suggestions(&f.0.join("alias"), &data).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn migrate_once_across_ports_and_roots() -> Result<()> {
         let f = Fixture::new();

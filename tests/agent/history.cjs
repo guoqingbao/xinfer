@@ -71,10 +71,11 @@ let state = {
   jobs: { session3: 'working' },
   limit: 32768,
   root: '/workspace',
+  home: '/home/alex/',
   workspaces: ['/workspace', '/other'],
   chat_port: 8201,
   presets: { Engineer: 'Test' },
-  executors: [],
+  executors: [{ id: 'remote', name: 'Test remote', addr: 'localhost:9900', write: false }],
 }
 const serve = async (r) => {
   const req = r.request(),
@@ -85,6 +86,26 @@ const serve = async (r) => {
     return r.fulfill({ path: 'web/agent/' + (url === '/' ? 'index.html' : 'dist' + url) })
   const done = (json) => r.fulfill({ json })
   if (url === '/api/state') return done({ ...state, sessions })
+  if (url === '/api/workspaces/browse') {
+    const { path } = req.postDataJSON()
+    const tree = {
+      '/home/alex/': ['Candle Tools', 'Downloads'],
+      '/home/alex/Candle Tools/': ['src'],
+      '/home/alex/Candle Tools/src/': [],
+      '/projects/other': [],
+    }
+    const parent = path.replace(/[^/]+\/?$/, '')
+    const dir = tree[path] ? path : parent
+    if (!tree[dir]) return r.fulfill({ status: 400, json: { error: 'Cannot open folder' } })
+    return done({
+      parent,
+      browse_only: path === state.home,
+      partial: path !== dir,
+      folders: tree[dir]
+        .filter((name) => name.toLowerCase().startsWith(path.slice(dir.length).toLowerCase()))
+        .map((name) => ({ name, path: dir + name + '/' })),
+    })
+  }
   if (url === '/api/workspaces') {
     const { path } = req.postDataJSON()
     if (!path.startsWith('/'))
@@ -238,7 +259,41 @@ const serve = async (r) => {
     await group('/workspace').locator('.workspaceToggle').click()
     await p.getByTitle('New session in /other').click()
     await p.locator('.workspaceCrumb[title="/other"]').waitFor()
+    await click('.beneath .cwd')
+    const directoryHelp = p.locator('dialog #cwd-help')
+    assert.equal(await p.locator('dialog input[name=cwd]').inputValue(), '.')
+    assert.equal(await directoryHelp.locator('code').textContent(), '/other')
+    assert.match(await directoryHelp.textContent(), /“\.”.*subfolder.*Add workspace/)
+    await p.locator('dialog select[name=executor]').selectOption('remote')
+    assert.match(await directoryHelp.textContent(), /remote executor/)
+    assert.doesNotMatch(await directoryHelp.textContent(), /\/other|Add workspace/)
+    await p.keyboard.press('Escape')
+    await click('.beneath .cwd')
+    assert.equal(await directoryHelp.locator('code').textContent(), '/other')
+    await click('dialog .primary')
     await p.getByTitle('Add workspace', { exact: true }).click()
+    const picker = p.getByRole('dialog', { name: 'Add workspace' })
+    const folderPath = picker.getByRole('combobox')
+    const folder = (name) => picker.getByRole('option', { name, exact: true })
+    await folder('Downloads').waitFor()
+    assert.equal(await folderPath.inputValue(), state.home)
+    assert(await p.locator('dialog .primary').isDisabled())
+    await p.keyboard.type('can')
+    await folder('Candle Tools').waitFor()
+    assert.equal(await folderPath.inputValue(), state.home + 'can')
+    assert.equal(await picker.getByRole('option').count(), 1)
+    await folderPath.press('ArrowDown')
+    await folderPath.press('Enter')
+    await folder('src').click()
+    await p.getByText('No subfolders.', { exact: true }).waitFor()
+    assert.equal(await folderPath.inputValue(), state.home + 'Candle Tools/src/')
+    await p.getByTitle('Parent folder').click()
+    await folder('src').waitFor()
+    await p.getByTitle('Home folder').click()
+    await folder('Downloads').waitFor()
+    assert.equal(state.workspaces.length, 2, 'Browsing must not add a workspace')
+    await folderPath.fill(state.home + 'missing')
+    await p.getByText('No matching folders.', { exact: true }).waitFor()
     await p.locator('dialog input').fill('relative')
     await click('dialog .primary')
     await p.locator('dialog [role=alert]').waitFor()
@@ -259,6 +314,10 @@ const serve = async (r) => {
     assert.equal(await readContext(), '42.7%')
     assert(await atBottom())
     assert.equal(await timeline.locator('.answer').count(), 42)
+    await click('.sessionhead button')
+    assert.match(await directoryHelp.textContent(), /directory is fixed/)
+    assert.equal(await p.locator('dialog input[name=cwd]').isEditable(), false)
+    await p.keyboard.press('Escape')
     assert.equal(
       await timeline
         .locator('.answer')
@@ -485,6 +544,12 @@ const serve = async (r) => {
       localStorage.setItem('theme', 'dark')
     })
     await p.reload()
+    await p.getByTitle('新建会话 · /other', { exact: true }).click()
+    await click('.beneath .cwd')
+    assert.match(await directoryHelp.textContent(), /保留“\.”.*子目录.*添加工作区/)
+    await p.locator('dialog select[name=executor]').selectOption('remote')
+    assert.match(await directoryHelp.textContent(), /远程执行器的根目录/)
+    await p.keyboard.press('Escape')
     await p.locator('.navitem').nth(2).click()
     await p.getByText('活动日志', { exact: true }).waitFor()
     await snap('activityzh')

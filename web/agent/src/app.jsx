@@ -437,7 +437,7 @@ function DecodeSpeed({ job, last }) {
 
 function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete, notify }) {
   const t = useT(),
-    [show, setShow] = useState(false),
+    [directoryExecutor, setDirectoryExecutor] = useState(null),
     [settings, configure] = useState(false),
     [revision, review] = useState(null)
   const [side, panel] = useState(window.innerWidth > 1080),
@@ -694,15 +694,15 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
       </div>
       <div className="row beneath">
         <div className="inline">
-          <button onClick={() => setShow(true)}>
+          <button onClick={() => setDirectoryExecutor(opts.executor)}>
             <Monitor />
             {executorName}
             <ChevronDown />
           </button>
           <button
             className="cwd"
-            onClick={() => setShow(true)}
-            title={opts.cwd === '.' ? workspace : opts.cwd}
+            onClick={() => setDirectoryExecutor(opts.executor)}
+            title={opts.cwd === '.' && opts.executor === 'local' ? workspace : opts.cwd}
           >
             <FolderOpen />
             {opts.cwd === '.' ? (opts.executor === 'local' ? base(workspace) : '.') : base(opts.cwd)}
@@ -746,7 +746,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
         ) : (
           <>
             <div className="row sessionhead">
-              <button onClick={() => setShow(true)}>
+              <button onClick={() => setDirectoryExecutor(opts.executor)}>
                 <FolderOpen />
                 {base(s.cwd)}
                 <ChevronDown />
@@ -879,8 +879,8 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
         />
       )}
       {revision && <Review revision={revision} close={() => review(null)} />}
-      {show && (
-        <Modal title={t('Working directory', '工作目录')} close={() => setShow(false)}>
+      {directoryExecutor && (
+        <Modal title={t('Working directory', '工作目录')} close={() => setDirectoryExecutor(null)}>
           <form
             onSubmit={(e) => {
               e.preventDefault()
@@ -888,12 +888,17 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
               const remote = db.executors.find((x) => x.id === data.executor)
               if (!s)
                 setPrefs({ ...prefs, ...data, mode: remote && !remote.write ? 'read' : prefs.mode })
-              setShow(false)
+              setDirectoryExecutor(null)
             }}
           >
             <label>
               {t('Executor', '执行器')}
-              <select name="executor" disabled={!!s} defaultValue={opts.executor}>
+              <select
+                name="executor"
+                disabled={!!s}
+                value={directoryExecutor}
+                onChange={(e) => setDirectoryExecutor(e.target.value)}
+              >
                 <option value="local">{t('Local', '本地')}</option>
                 {db.executors.map((e) => (
                   <option key={e.id} value={e.id}>
@@ -903,24 +908,37 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
               </select>
             </label>
             <label>
-              {t('Project path', '项目路径')}
-              <input required name="cwd" readOnly={!!s} defaultValue={opts.cwd} />
+              {t('Directory within the workspace', '工作区内的目录')}
+              <input required name="cwd" readOnly={!!s} defaultValue={opts.cwd} aria-describedby="cwd-help" />
             </label>
-            <div className="note">
-              {s
-                ? t(
-                    'The executor and directory are fixed for this session. Start a new one to switch.',
-                    '此会话的执行器和目录已固定。请新建会话以切换。',
-                  )
-                : t(
-                    'Enter a directory under the selected executor root. Add remote executors in Settings.',
-                    '输入所选执行器根目录下的路径。可在设置中添加远程执行器。',
-                  )}
-              <br />
-              {t('Local root', '本地根目录')} · {workspace}
+            <div className="note" id="cwd-help">
+              {directoryExecutor === 'local' ? (
+                <>
+                  <div>{t('Workspace root', '工作区根目录')} · <code>{workspace}</code></div>
+                  {s
+                    ? t(
+                        'This session’s directory is fixed. To switch projects, start a new session in the other workspace.',
+                        '此会话的工作目录已固定。要切换项目，请在其他工作区新建会话。',
+                      )
+                    : t(
+                        'Keep “.” to use this folder, or enter a subfolder such as “src”. To use a folder outside this workspace, choose “Add workspace” in the sidebar.',
+                        '保留“.”即可使用上面的根目录，也可以输入“src”等子目录。要使用此工作区以外的目录，请在侧栏选择“添加工作区”。',
+                      )}
+                </>
+              ) : s ? (
+                t(
+                  'This session’s remote executor and directory are fixed. Start a new session to change them.',
+                  '此会话的远程执行器和工作目录已固定。要更改它们，请新建会话。',
+                )
+              ) : (
+                t(
+                  'Keep “.” to use the remote executor’s root folder, or enter a subfolder on that machine.',
+                  '保留“.”即可使用远程执行器的根目录，也可以输入该机器上根目录内的子目录。',
+                )
+              )}
             </div>
             <button className="primary full">
-              {s ? t('Done', '完成') : t('Use workspace', '使用工作区')}
+              {s ? t('Done', '完成') : t('Use directory', '使用此目录')}
             </button>
           </form>
         </Modal>

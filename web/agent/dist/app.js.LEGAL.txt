@@ -79,6 +79,7 @@ lucide-react/dist/esm/icons/git-branch.js:
 lucide-react/dist/esm/icons/git-commit-horizontal.js:
 lucide-react/dist/esm/icons/globe.js:
 lucide-react/dist/esm/icons/history.js:
+lucide-react/dist/esm/icons/house.js:
 lucide-react/dist/esm/icons/layers.js:
 lucide-react/dist/esm/icons/list-filter.js:
 lucide-react/dist/esm/icons/loader-circle.js:

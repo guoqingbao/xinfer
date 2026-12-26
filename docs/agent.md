@@ -43,7 +43,11 @@ Use **Pause** to freeze the list. Loading **Older events** also pauses live upda
 
 ## Workspaces
 
-The **Workspaces** sidebar groups saved sessions by project folder. The initial folder is the current directory or the one passed to `--agent-root`. Starting from another directory adds it to the same list. Use **Add workspace** (the folder with a plus) to register an existing absolute directory on the server. Expand a folder to reopen a session, use its **+** to start one there, or search by path or session title.
+The **Workspaces** sidebar groups saved sessions by project folder. The initial folder is the current directory or the one passed to `--agent-root`. Starting from another directory adds it to the same list. Expand a folder to reopen a session, use its **+** to start one there, or search by path or session title.
+
+**Add workspace** opens at the server user's home directory. Type part of a folder name to narrow the list, or paste an absolute path. Click a folder or use ↑, ↓ and Enter to open it. Use the home and up buttons to return home or go up one level. Only the **Add workspace** confirmation registers the selected folder. Folders containing the agent's private data are available for navigation only.
+
+In **Working directory**, `.` means the selected workspace root. Enter a subfolder such as `src` to work inside it. For a separate project, add or select its workspace in the sidebar.
 
 Reopening a session shows the latest messages and context immediately. Choose **Load earlier messages** at the top of the conversation to read older history.
 
