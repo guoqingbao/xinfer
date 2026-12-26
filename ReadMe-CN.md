@@ -37,7 +37,7 @@ curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash
 
 **方式 2 — npm**
 ```bash
-npm install -g xinfer-ai --force
+npm install -g xinfer-ai --allow-scripts=xinfer-ai
 ```
 install.sh 和 npm 会自动检测 GPU 的 CUDA 计算能力并下载对应的预编译二进制文件。
 
@@ -45,7 +45,7 @@ install.sh 和 npm 会自动检测 GPU 的 CUDA 计算能力并下载对应的�
 
 ### ▶️ 运行
 
-在可信项目目录中运行以下原生 CLI 示例，或用 `--agent-root` 指定项目路径。[`--agent`](docs/agent.md) 同时启动推理 API、聊天界面和智能体工作区。打开终端中 Chat UI 下方高亮显示的 **Agent UI** 链接。工作区默认监听所有 IPv4 接口，持有链接中令牌的用户可使用当前系统账户执行命令。请妥善保管链接。如需仅允许本机访问工作区，请添加 `--agent-bind 127.0.0.1`。
+在可信项目目录中运行以下示例，或用 `--agent-root` 指定项目路径。[`--agent`](docs/agent.md) 同时启动推理 API、聊天界面和智能体工作区。打开终端中 Chat UI 下方高亮显示的 **Agent UI** 链接。工作区默认监听所有 IPv4 接口，持有链接中令牌的用户可使用当前系统账户执行命令。请妥善保管链接。如需仅允许本机访问工作区，请添加 `--agent-bind 127.0.0.1`。
 
 **使用 HuggingFace 模型 ID：**
 ```bash
@@ -57,9 +57,9 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --agent
 xinfer --m /home/Qwen3.6-35B-A3B --d 0,1 --agent
 ```
 
-**Python API 服务**（智能体工作区请使用原生 CLI）
+**Python 包**（仅启动 API 服务时省略 `--agent`）
 ```bash
-python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4
+python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --agent
 ```
 
 **推测解码（MTP 与 DFlash2）**

@@ -30,28 +30,24 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profil
 source "$HOME/.cargo/env"
 mkdir -p dist
 
-case "$1" in
-  cuda-binary)
-    cargo install cargo-deb --locked
-    cargo build --release --bin xinfer --features "$features"
-    bash .github/scripts/bundle-binary-libs.sh target/release/xinfer target/release/lib
-    cargo deb --no-build --output "dist/xinfer-linux-$arch-sm$sm.deb"
-    tar -czf "dist/$tarball" -C target/release xinfer lib
-    ;;
-  cuda-wheel)
-    # Use the packaged executable for this exact SM. build.sh changes the
-    # copied CLI's RPATH and strips FlashInfer from the Python extension.
-    tar -xzf "prebuilt/$tarball" -C prebuilt xinfer
-    python3 -m venv /tmp/wheel-env
-    source /tmp/wheel-env/bin/activate
-    python -m pip install --no-cache-dir --upgrade pip
-    python -m pip install --no-cache-dir maturin patchelf cffi
-    XINFER_PREBUILT_BIN=prebuilt/xinfer ./build.sh --release --features "$features,python"
-    mkdir -p dist/wheels
-    for wheel in target/wheels/*.whl; do
-      base="${wheel##*/}"
-      cp "$wheel" "dist/wheels/${base/-cp/-$sm-cp}"
-    done
-    ;;
-  *) echo "Unknown CUDA build job: $1" >&2; exit 1 ;;
-esac
+echo "::group::Build and package CUDA sm$sm binary"
+cargo install cargo-deb --locked
+cargo build --release --bin xinfer --features "$features"
+bash .github/scripts/bundle-binary-libs.sh target/release/xinfer target/release/lib
+cargo deb --no-build --output "dist/xinfer-linux-$arch-sm$sm.deb"
+tar -czf "dist/$tarball" -C target/release xinfer lib
+echo "::endgroup::"
+
+echo "::group::Build CUDA sm$sm Python wheel"
+python3 -m venv /tmp/wheel-env
+source /tmp/wheel-env/bin/activate
+python -m pip install --no-cache-dir --upgrade pip
+python -m pip install --no-cache-dir maturin patchelf cffi
+# build.sh adjusts the RPATH of its own CLI copy before building the extension.
+XINFER_PREBUILT_BIN=target/release/xinfer ./build.sh --release --features "$features,python"
+mkdir -p dist/wheels
+for wheel in target/wheels/*.whl; do
+  base="${wheel##*/}"
+  cp "$wheel" "dist/wheels/${base/-cp/-$sm-cp}"
+done
+echo "::endgroup::"

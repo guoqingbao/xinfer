@@ -8,7 +8,7 @@ const path = require("path");
 const { createHash } = require("crypto");
 const { spawnSync } = require("child_process");
 
-const pkg = require("../package.json");
+const releases = "https://github.com/guoqingbao/xinfer/releases";
 
 function rmrf(target) {
   try {
@@ -132,26 +132,43 @@ function sha256(file) {
   return hash.digest("hex");
 }
 
-function expectedSha(manifest, artifactName) {
-  for (const line of manifest.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const parts = trimmed.split(/\s+/);
-    const checksum = parts[0];
-    const name = parts[parts.length - 1].replace(/^\*/, "").replace(/^\.\//, "");
-    if (name === artifactName) return checksum;
+async function resolveArtifact(build, tmpDir, env = process.env, fetchFile = download) {
+  const version = (env.XINFER_INSTALL_VERSION || "").replace(/^v/, "");
+  const tag = env.XINFER_INSTALL_TAG || (version && `v${version}`);
+  const base = env.XINFER_INSTALL_BASE_URL ||
+    (tag ? `${releases}/download/${tag}` : `${releases}/latest/download`);
+  const sumsPath = path.join(tmpDir, "SHA256SUMS");
+  await fetchFile(`${base}/SHA256SUMS`, sumsPath);
+
+  // Only accept a single versioned archive for this exact platform and GPU.
+  const suffix = `-${build}.tar.gz`;
+  const matches = [];
+  for (const line of fs.readFileSync(sumsPath, "utf8").split(/\r?\n/)) {
+    const entry = line.trim().match(/^([a-f0-9]{64})\s+\*?(?:\.\/)?(xinfer-\S+)$/i);
+    if (!entry || !entry[2].endsWith(suffix)) continue;
+    const [, checksum, name] = entry;
+    const found = name.slice("xinfer-".length, -suffix.length);
+    if (!/^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(found)) continue;
+    if (version && version !== found) continue;
+    matches.push({ name, version: found, checksum: checksum.toLowerCase() });
   }
-  return null;
+  if (matches.length !== 1) {
+    throw new Error(
+      `Expected one archive for ${build}${version ? " " + version : ""} in ${base}/SHA256SUMS, found ${matches.length}`
+    );
+  }
+
+  // A new release could become latest between requests. Use the tag from the
+  // manifest for GitHub downloads, keeping explicit tags and mirrors intact.
+  const artifact = matches[0];
+  const archiveBase = env.XINFER_INSTALL_BASE_URL || tag
+    ? base
+    : `${releases}/download/v${artifact.version}`;
+  return { ...artifact, url: `${archiveBase}/${artifact.name}` };
 }
 
 async function main() {
   const target = targetTriple();
-  const version = process.env.XINFER_INSTALL_VERSION || pkg.assetVersion || pkg.version;
-  const tag = process.env.XINFER_INSTALL_TAG || `v${version}`;
-  const base =
-    process.env.XINFER_INSTALL_BASE_URL ||
-    `https://github.com/guoqingbao/xinfer/releases/download/${tag}`;
-
   let variant = "";
   if (process.platform === "linux") {
     const sm = detectCudaComputeCap();
@@ -161,10 +178,8 @@ async function main() {
         `Detected CUDA compute capability: sm_${sm} -> variant${variant}`
       );
     } else {
-      console.log(
-        "No NVIDIA GPU detected; downloading default (sm80) build."
-      );
-      variant = "-sm80";
+      variant = process.arch === "arm64" ? "-sm121" : "-sm80";
+      console.log(`No NVIDIA GPU detected; using default ${target}${variant} build.`);
     }
   }
   // macOS uses metal variant
@@ -172,26 +187,14 @@ async function main() {
     variant = "-metal";
   }
 
-  const artifactName = `xinfer-${version}-${target}${variant}.tar.gz`;
-  const artifactUrl = `${base}/${artifactName}`;
-  const sumsUrl = `${base}/SHA256SUMS`;
-  const root = path.resolve(__dirname, "..");
-  const installDir = path.join(root, "vendor", `${target}${variant}`);
+  const build = `${target}${variant}`;
+  const installDir = path.resolve(__dirname, "..", "vendor", build);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "xinfer-install-"));
-  const archivePath = path.join(tmpDir, artifactName);
-  const sumsPath = path.join(tmpDir, "SHA256SUMS");
-
   try {
-    console.log(`Downloading ${artifactUrl}...`);
-    await download(sumsUrl, sumsPath);
-    await download(artifactUrl, archivePath);
-    const expected = expectedSha(
-      fs.readFileSync(sumsPath, "utf8"),
-      artifactName
-    );
-    if (!expected) {
-      throw new Error(`No checksum entry found for ${artifactName}`);
-    }
+    const { name: artifactName, url, checksum: expected } = await resolveArtifact(build, tmpDir);
+    const archivePath = path.join(tmpDir, artifactName);
+    console.log(`Downloading ${url}...`);
+    await download(url, archivePath);
     const actual = sha256(archivePath);
     if (actual !== expected) {
       throw new Error(
@@ -219,14 +222,17 @@ async function main() {
       " xInfer binary installed via npm",
       "============================================",
       "",
-      " HuggingFace model:",
-      "   xinfer --m Qwen/Qwen3-8B --ui-server",
+      " Run from a trusted project directory on a trusted network.",
+      " Open the Agent UI link printed in the terminal and keep it private.",
       "",
-      " Local model path:",
-      "   xinfer --w /path/to/model --ui-server",
+      " Hugging Face model",
+      "   xinfer --m Qwen/Qwen3-8B --agent",
       "",
-      " API server (no UI):",
-      "   xinfer --m Qwen/Qwen3-8B --server",
+      " Local model",
+      "   xinfer --m /path/to/model --agent",
+      "",
+      " API only",
+      "   xinfer --m Qwen/Qwen3-8B --server 127.0.0.1:8000",
       "============================================",
     ].join("\n");
     process.stderr.write(hint + "\n");
@@ -235,7 +241,11 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`xinfer install failed: ${err.message}`);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(`xinfer install failed: ${err.message}`);
+    process.exit(1);
+  });
+}
+
+module.exports = { resolveArtifact };

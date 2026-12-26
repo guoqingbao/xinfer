@@ -38,14 +38,14 @@ curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash
 
 **Option 2 — npm**
 ```bash
-npm install -g xinfer-ai --force
+npm install -g xinfer-ai --allow-scripts=xinfer-ai
 ```
 
 ---
 
 ### ▶️ Run
 
-Run these native CLI examples from a trusted project directory or specify one with `--agent-root`. [`--agent`](docs/agent.md) starts the inference API, chat and the coding workspace. Open the highlighted **Agent UI** link below Chat UI in the terminal. The workspace listens on all IPv4 interfaces by default. Keep the link private because its token grants permission to run commands as your OS user. Add `--agent-bind 127.0.0.1` to restrict the workspace to this machine.
+Run these examples from a trusted project directory or specify one with `--agent-root`. [`--agent`](docs/agent.md) starts the inference API, chat and the coding workspace. Open the highlighted **Agent UI** link below Chat UI in the terminal. The workspace listens on all IPv4 interfaces by default. Keep the link private because its token grants permission to run commands as your OS user. Add `--agent-bind 127.0.0.1` to restrict the workspace to this machine.
 
 **Using HuggingFace Model ID:**
 ```bash
@@ -57,10 +57,10 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --agent
 xinfer --m /home/Qwen3.6-35B-A3B --d 0,1 --agent
 ```
 
-**Python API server** (use the native CLI for the agent workspace)
+**Python package** (omit `--agent` for API only)
 ```bash
 # python3 -m xinfer.chat
-python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4
+python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --agent
 ```
 
 **Speculative decoding (MTP & DFlash2)**

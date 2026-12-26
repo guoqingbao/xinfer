@@ -3,12 +3,12 @@ import multiprocessing as mp
 import os
 import signal
 import sys
-import warnings
+from ipaddress import IPv4Address
 from xinfer import Engine, EngineConfig, GenerationConfig, PdConfig, PdMethod, PdRole
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Run Chat Server")
-    parser.add_argument("--host", type=str, default="0.0.0.0")
+    parser.add_argument("--host", help="API host (default 127.0.0.1 with --agent, otherwise 0.0.0.0)")
     parser.add_argument(
         "--port",
         "--p",
@@ -40,7 +40,11 @@ def parse_args():
     parser.add_argument("--pd-client", action="store_true")
     parser.add_argument("--pd-url", help="Url like `192.168.1.100:8888` \
         used for TCP/IP communication between PD server and client", type=str, default=None)
-    parser.add_argument("--ui-server", action="store_true")
+    parser.add_argument("--ui-server", action="store_true", help="Start Chat UI on API port + 1")
+    parser.add_argument("--agent", action="store_true", help="Start Chat UI and the agent workspace on API port + 2")
+    parser.add_argument("--agent-bind", type=IPv4Address, help="Workspace IPv4 address (default 0.0.0.0)")
+    parser.add_argument("--agent-root", help="Initial project directory (default current directory)")
+    parser.add_argument("--agent-data", help="Workspace data directory outside the project")
     parser.add_argument("--mcp_config", type=str, default=None)
     parser.add_argument("--mcp_command", type=str, default=None)
     parser.add_argument("--mcp_args", type=str, default=None)
@@ -64,8 +68,12 @@ def parse_args():
     )
 
     args = parser.parse_args()
-    if args.pd_server and args.ui_server:
-        raise ValueError("PD Server cannot run with UI Server enabled!")
+    if args.pd_server and (args.ui_server or args.agent):
+        parser.error("--pd-server cannot be combined with --ui-server or --agent")
+    if not args.agent and any(v is not None for v in (args.agent_bind, args.agent_root, args.agent_data)):
+        parser.error("--agent-bind, --agent-root and --agent-data require --agent")
+    if args.agent and args.port is not None and not 1 <= args.port <= 65533:
+        parser.error("--agent requires an API port between 1 and 65533")
     if args.enforce_parser is not None:
         enforce_parser = args.enforce_parser.strip()
         if enforce_parser == "":
@@ -150,12 +158,12 @@ def run_server(args):
 
     engine = Engine(cfg, args.dtype)
 
-    # max_kvcache_tokens = max_model_len * max_num_seqs
-    # if args.max_model_len is None:
-    #     warnings.warn(f"Warning: max_model_len is not given, default to {max_model_len}, max kvcache tokens {max_kvcache_tokens}.")
-    
     port = args.port if args.port is not None else (7000 if args.pd_server else 8000)
-    engine.start_server(port, args.ui_server) # this will block
+    engine.start_server(
+        port, args.ui_server, host=args.host, agent=args.agent,
+        agent_bind=str(args.agent_bind) if args.agent_bind is not None else None,
+        agent_root=args.agent_root, agent_data=args.agent_data,
+    )
 
 
 def main():

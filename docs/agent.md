@@ -8,6 +8,8 @@ Start xInfer from a trusted project directory or specify one with `--agent-root`
   --server 127.0.0.1:8000
 ```
 
+With the Python wheel, run `python3 -m xinfer.server --m /path/to/model --agent`. Python starts the workspace and Chat UI on the same engine as the API. Omit `--agent` for the API alone or use `--ui-server` for chat and the API. Restart, stop and model switching from Settings require the standalone Unix CLI supervisor.
+
 Open the highlighted **Agent UI** link immediately below the Chat UI link. The default listener prints the LAN link first and the loopback link second. Both include the same 16-character access token in the URL fragment (`#token=…`). The browser removes its secret fragment from the address bar and stores the bearer token in session storage. Starting a new CLI process generates a new URL. Restarts and model switches from Settings retain the current token. Protect terminal output and service logs. Anyone with the URL can change permissions and run commands as the service account.
 
 | Port | Role | Access |

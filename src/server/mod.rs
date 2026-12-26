@@ -921,45 +921,46 @@ pub struct Args {
 
 impl Args {
     pub fn normalize_model_args(&mut self) -> Result<()> {
-        if self.model_id.is_some() && self.weight_path.is_some() {
-            candle_core::bail!("Use either --m <model> or legacy --w <local_dir>, not both.");
-        }
-
-        let Some(model) = self.model_id.clone() else {
-            return Ok(());
-        };
-
-        let model_path = Path::new(&model);
-        if self.weight_file.is_some() {
-            if model_path.exists() {
-                candle_core::bail!(
-                    "--m <repo_id> --f <file.gguf> is for remote GGUF repositories. \
-                     For local GGUF files, use --m <path/to/model.gguf> or --f <path/to/model.gguf>."
-                );
-            }
-            return Ok(());
-        }
-
-        if !model_path.exists() {
-            return Ok(());
-        }
-
-        if model_path.is_dir() {
-            self.weight_path = Some(model);
-            self.model_id = None;
-            return Ok(());
-        }
-
-        if model_path.is_file() && has_gguf_extension(model_path) {
-            self.weight_file = Some(model);
-            self.model_id = None;
-            return Ok(());
-        }
-
-        candle_core::bail!(
-            "--m local files must be GGUF files. Use --m <local_dir> for safetensors models."
+        normalize_model_source(
+            &mut self.model_id,
+            &mut self.weight_path,
+            &mut self.weight_file,
         )
     }
+}
+
+/// Keep local paths distinct from repository IDs in the API and agent catalog.
+pub(crate) fn normalize_model_source(
+    model_id: &mut Option<String>,
+    weight_path: &mut Option<String>,
+    weight_file: &mut Option<String>,
+) -> Result<()> {
+    let Some(model) = model_id.as_deref() else {
+        return Ok(());
+    };
+    if weight_path.is_some() {
+        candle_core::bail!("Use either --m <model> or legacy --w <local_dir>, not both.");
+    }
+    let path = Path::new(model);
+    if !path.exists() {
+        return Ok(());
+    }
+    if weight_file.is_some() {
+        candle_core::bail!(
+            "--m <repo_id> --f <file.gguf> is for remote GGUF repositories. \
+             For local GGUF files, use --m <path/to/model.gguf> or --f <path/to/model.gguf>."
+        );
+    }
+    if path.is_dir() {
+        *weight_path = model_id.take();
+    } else if path.is_file() && has_gguf_extension(path) {
+        *weight_file = model_id.take();
+    } else {
+        candle_core::bail!(
+            "--m local files must be GGUF files. Use --m <local_dir> for safetensors models."
+        );
+    }
+    Ok(())
 }
 
 fn has_gguf_extension(path: &Path) -> bool {

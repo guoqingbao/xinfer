@@ -232,7 +232,11 @@ class Engine:
         self,
         port: int,
         with_ui_server: bool,
-    ):
-        """
-        Start the API server with optional start of Chat UI server
-        """
+        *,
+        host: Optional[str] = None,
+        agent: bool = False,
+        agent_bind: Optional[str] = None,
+        agent_root: Optional[str] = None,
+        agent_data: Optional[str] = None,
+    ) -> None:
+        """Start the API. Agent mode also starts chat and the workspace on port + 1 and + 2."""
