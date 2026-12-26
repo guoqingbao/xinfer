@@ -653,8 +653,10 @@ async fn generate(app: &App, id: Option<&str>, body: Value) -> Result<(Value, Va
     // Local chat templates generally don't emit Responses metadata. Only
     // classify complete assistant text, never calls, tool results or reasoning.
     if !content.trim().is_empty() {
-        if let Some(phase) = crate::utils::chat_template::assistant_phase(&finish) {
-            msg["phase"] = json!(phase);
+        match finish.as_str() {
+            "tool_calls" => msg["phase"] = json!("commentary"),
+            "stop" => msg["phase"] = json!("final_answer"),
+            _ => {}
         }
     }
     Ok((msg, usage, finish))

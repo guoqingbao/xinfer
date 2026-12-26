@@ -971,7 +971,6 @@ impl LLMEngine {
             content: "__XINFER_REPLAY_PROBE__".to_string(),
             num_images: 0,
             tool_calls: None,
-            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }];
@@ -1904,15 +1903,6 @@ impl LLMEngine {
         tokenizer: Arc<Tokenizer>,
         logger: Option<Arc<ChatCompletionLogger>>,
     ) -> Result<Vec<GenerationOutput>> {
-        Self::collect_chat_results(receivers, tokenizer, logger, false).await
-    }
-
-    pub(crate) async fn collect_chat_results(
-        receivers: Vec<(usize, usize, mpsc::Receiver<StreamItem>)>,
-        tokenizer: Arc<Tokenizer>,
-        logger: Option<Arc<ChatCompletionLogger>>,
-        preserve_markers: bool,
-    ) -> Result<Vec<GenerationOutput>> {
         // Create futures for each receiver (do NOT spawn detached tasks)
         let tasks = receivers
             .into_iter()
@@ -1935,11 +1925,8 @@ impl LLMEngine {
                                 stop_sequence,
                             )) => {
                                 let decoded_len = decoded_ids.len();
-                                let decode_output = crate::utils::muse_chat::decode(
-                                    &tokenizer,
-                                    &decoded_ids,
-                                    preserve_markers,
-                                )?;
+                                let decode_output =
+                                    crate::utils::muse_chat::decode(&tokenizer, &decoded_ids)?;
 
                                 output = Some(GenerationOutput {
                                     seq_id,

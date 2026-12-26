@@ -21,7 +21,7 @@ pub fn resolve_tools(request_tools: Option<&[Tool]>, mcp_tools: &[Tool]) -> Vec<
 }
 
 /// Returns whether strict server-side tool schema validation is enabled.
-/// Disabling required-key checks still requires a known tool with object arguments.
+/// When disabled, parsed tool calls are forwarded to clients (SGLang-style retry loop).
 pub fn strict_tool_call_validation_enabled() -> bool {
     *STRICT_TOOL_CALL_VALIDATION.get_or_init(|| {
         env::var("XINFER_STRICT_TOOL_CALL")
@@ -30,55 +30,8 @@ pub fn strict_tool_call_validation_enabled() -> bool {
                 let normalized = raw.trim().to_ascii_lowercase();
                 matches!(normalized.as_str(), "1" | "true" | "yes" | "on")
             })
-            .unwrap_or(true)
+            .unwrap_or(false)
     })
-}
-
-// Strict function schemas close all objects and explicitly require each field.
-// Optional values are expressed as a union with null.
-pub(crate) fn validate_strict_schema(schema: &Value) -> Result<(), String> {
-    fn check(s: &Value) -> Result<(), String> {
-        if s["type"] == "object" || s["properties"].is_object() {
-            let required = s["required"].as_array();
-            if s["additionalProperties"] != false
-                || s["properties"].as_object().is_some_and(|properties| {
-                    properties
-                        .keys()
-                        .any(|k| !required.is_some_and(|a| a.iter().any(|v| v == k)))
-                })
-            {
-                return Err(
-                    "Each object needs additionalProperties=false and all properties required"
-                        .into(),
-                );
-            }
-        }
-        for key in ["properties", "$defs", "definitions"] {
-            if let Some(fields) = s[key].as_object() {
-                for field in fields.values() {
-                    check(field)?;
-                }
-            }
-        }
-        if let Some(items) = s.get("items") {
-            check(items)?;
-        }
-        for key in ["anyOf", "allOf", "oneOf"] {
-            if let Some(branches) = s[key].as_array() {
-                for branch in branches {
-                    check(branch)?;
-                }
-            }
-        }
-        Ok(())
-    }
-    if schema["type"] != "object" {
-        return Err("Expected object parameters".into());
-    }
-    check(schema)?;
-    jsonschema::validator_for(schema)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
 }
 
 /// Build a map of tool names to their parameter schemas
@@ -87,12 +40,7 @@ pub fn build_tool_schema_map(tools: &[Tool]) -> HashMap<String, Value> {
         .iter()
         .map(|tool| {
             let mut schema = tool.function.parameters_schema().clone();
-            if tool.function.strict == Some(true) {
-                schema["x-xinfer-strict"] = Value::Bool(true);
-            }
-            if tool.function.strict == Some(false)
-                || (tool.function.strict.is_none() && !strict_tool_call_validation_enabled())
-            {
+            if tool.function.strict == Some(false) {
                 if let Some(obj) = schema.as_object_mut() {
                     obj.insert("x-xinfer-lenient".to_string(), Value::Bool(true));
                 }
@@ -172,12 +120,7 @@ pub fn filter_tool_calls(
     let mut valid = Vec::new();
     let mut invalid = Vec::new();
 
-    let mut ids = std::collections::HashSet::new();
     for call in tool_calls {
-        if call.id.trim().is_empty() || !ids.insert(call.id.trim()) {
-            invalid.push(call.clone());
-            continue;
-        }
         let args_str = call.function.arguments.as_deref().unwrap_or("{}");
         let mut parsed_args = match serde_json::from_str::<Value>(args_str) {
             Ok(value) => value,
@@ -261,12 +204,7 @@ pub fn filter_tool_calls(
         };
 
         let repaired_args_obj = repair_embedded_parameter_blocks(args_obj, schema);
-        let normalized_args_obj = if schema["x-xinfer-strict"] == true {
-            // Never discard unexpected fields before strict validation.
-            repaired_args_obj
-        } else {
-            normalize_argument_keys(&repaired_args_obj, schema)
-        };
+        let normalized_args_obj = normalize_argument_keys(&repaired_args_obj, schema);
         let coerced_args_obj =
             coerce_argument_types(&normalized_args_obj, schema, &call.function.name);
 
@@ -290,13 +228,6 @@ pub fn filter_tool_calls(
         }
 
         let filtered_args = Value::Object(coerced_args_obj);
-        if schema["x-xinfer-strict"] == true
-            && !jsonschema::validator_for(schema)
-                .is_ok_and(|validator| validator.is_valid(&filtered_args))
-        {
-            invalid.push(call.clone());
-            continue;
-        }
 
         let normalized_args =
             serde_json::to_string(&filtered_args).unwrap_or_else(|_| args_str.to_string());
@@ -846,7 +777,6 @@ pub fn log_tool_calls(label: &str, tool_calls: &[ToolCall]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn test_resolve_tools_prefers_request() {
@@ -873,32 +803,6 @@ mod tests {
             .build()];
         let map = build_tool_schema_map(&tools);
         assert!(map.contains_key("test"));
-    }
-
-    #[test]
-    fn strict_functions_validate_nested_types_and_extra_arguments() {
-        let schema = json!({"type":"object","additionalProperties":false,"required":["tags"],
-            "properties":{"tags":{"type":"array","items":{"type":"string","enum":["A","B"]}}}});
-        validate_strict_schema(&schema).unwrap();
-        assert!(validate_strict_schema(
-            &json!({"type":"object","properties":{"x":{"type":"string"}}})
-        )
-        .is_err());
-        let tool = crate::tools::function_tool("save", "save")
-            .parameters_schema(schema)
-            .strict(true)
-            .build();
-        let map = build_tool_schema_map(&[tool]);
-        for (args, ok) in [
-            (json!({"tags":["A"]}), true),
-            (json!({"tags":["C"]}), false),
-            (json!({"tags":[123]}), false),
-            (json!({"tags":[],"extra":true}), false),
-        ] {
-            let call = crate::tools::new_tool_call("one", "save", args.to_string());
-            let (valid, _) = filter_tool_calls(&[call], &map);
-            assert_eq!(!valid.is_empty(), ok, "{args}");
-        }
     }
 
     #[test]
@@ -1056,19 +960,6 @@ mod tests {
         let (valid, invalid) = filter_tool_calls(&[call], &schemas);
         assert!(valid.is_empty());
         assert_eq!(invalid.len(), 1);
-    }
-
-    #[test]
-    fn rejects_missing_or_reused_ids_and_non_object_arguments() {
-        let schemas = HashMap::from([("read".to_owned(), serde_json::json!({"type":"object"}))]);
-        let calls = [
-            crate::tools::new_tool_call("one", "read", "{}"),
-            crate::tools::new_tool_call("one", "read", "{}"),
-            crate::tools::new_tool_call(" ", "read", "{}"),
-            crate::tools::new_tool_call("two", "read", "[]"),
-        ];
-        let (valid, invalid) = filter_tool_calls(&calls, &schemas);
-        assert_eq!((valid.len(), invalid.len()), (1, 3));
     }
 
     #[test]

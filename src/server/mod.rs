@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 pub mod claude_server;
 pub mod logger;
 pub mod parser;
-mod responses;
 pub mod server;
 pub mod streaming;
 use crate::core::engine::LLMEngine;
@@ -18,7 +17,7 @@ use crate::utils::image::{
     ImageData, ImageProcessConfig, ImageProcessTrait, IMAGE_PLACEHOLDER,
 };
 use axum::http::{self, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{sse::KeepAliveStream, IntoResponse, Sse};
 use axum::routing::{get, post};
 use axum::Json;
 use axum::Router;
@@ -65,10 +64,8 @@ where
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ChatCompletionRequest {
     pub messages: Vec<ChatMessage>,
-    pub parallel_tool_calls: Option<bool>,
     pub model: Option<String>,
     pub temperature: Option<f32>,
-    #[serde(alias = "max_completion_tokens")]
     pub max_tokens: Option<usize>,
     pub top_k: Option<isize>,
     pub top_p: Option<f32>,
@@ -378,8 +375,6 @@ pub struct ChatMessage {
     /// Tool calls made by the assistant
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<crate::tools::ToolCall>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<crate::utils::chat_template::AssistantPhase>,
     /// Tool call ID when role is "tool"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
@@ -395,7 +390,6 @@ impl ChatMessage {
             role: role.into(),
             content: Some(MessageContentType::PureText(content.into())),
             tool_calls: None,
-            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }
@@ -407,7 +401,6 @@ impl ChatMessage {
             role: "assistant".to_string(),
             content: None,
             tool_calls: Some(tool_calls),
-            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }
@@ -419,7 +412,6 @@ impl ChatMessage {
             role: "tool".to_string(),
             content: Some(MessageContentType::PureText(content.into())),
             tool_calls: None,
-            phase: None,
             tool_call_id: Some(tool_call_id.into()),
             reasoning_content: None,
         }
@@ -676,7 +668,7 @@ impl JsonError {
 impl ErrorToResponse for JsonError {}
 
 pub enum ChatResponder {
-    Streamer(Streamer),
+    Streamer(Sse<KeepAliveStream<Streamer>>),
     Completion(ChatCompletionResponse),
     Usage(UsageResponse),
     Embedding(EmbeddingResponse),
@@ -690,7 +682,7 @@ pub enum ChatResponder {
 impl IntoResponse for ChatResponder {
     fn into_response(self) -> axum::response::Response {
         match self {
-            ChatResponder::Streamer(s) => server::chat_sse(s).into_response(),
+            ChatResponder::Streamer(s) => s.into_response(),
             ChatResponder::Completion(s) => Json(s).into_response(),
             ChatResponder::Usage(s) => Json(s).into_response(),
             ChatResponder::Embedding(s) => Json(s).into_response(),
@@ -1130,7 +1122,6 @@ pub fn convert_chat_message(
                 content,
                 num_images: 0,
                 tool_calls: Some(template_calls),
-                phase: msg.phase,
                 tool_call_id: None,
                 reasoning_content: msg.reasoning_content.clone(),
             });
@@ -1151,7 +1142,6 @@ pub fn convert_chat_message(
             content,
             num_images: 0,
             tool_calls: None,
-            phase: None,
             tool_call_id: msg.tool_call_id.clone(),
             reasoning_content: None,
         });
@@ -1186,7 +1176,6 @@ pub fn convert_chat_message(
     let mut message = Message::new(role.clone(), prompt.trim().to_owned(), images.len());
     if role == "assistant" {
         message.reasoning_content = msg.reasoning_content.clone();
-        message.phase = msg.phase;
     }
     Ok(message)
 }
@@ -1210,8 +1199,7 @@ fn extract_text_content(content: &MessageContentType) -> String {
 }
 
 fn to_template_tool_call(call: &crate::tools::ToolCall) -> serde_json::Value {
-    let args = parse_template_tool_arguments(call.function.arguments.as_deref())
-        .unwrap_or_else(|| serde_json::json!({}));
+    let args = parse_template_tool_arguments(call.function.arguments.as_deref());
 
     serde_json::json!({
         "id": call.id.clone(),
@@ -1223,13 +1211,23 @@ fn to_template_tool_call(call: &crate::tools::ToolCall) -> serde_json::Value {
     })
 }
 
-fn parse_template_tool_arguments(arguments: Option<&str>) -> Option<serde_json::Value> {
-    let mut args: serde_json::Value = serde_json::from_str(arguments.unwrap_or("{}")).ok()?;
-    // Some OpenAI clients double-encode the JSON object.
-    if let Some(inner) = args.as_str() {
-        args = serde_json::from_str(inner).ok()?;
+fn parse_template_tool_arguments(arguments: Option<&str>) -> serde_json::Value {
+    let Some(raw) = arguments.map(str::trim).filter(|s| !s.is_empty()) else {
+        return serde_json::json!({});
+    };
+
+    match serde_json::from_str::<serde_json::Value>(raw).ok() {
+        Some(serde_json::Value::Object(obj)) => serde_json::Value::Object(obj),
+        // Some clients double-encode arguments as a JSON string. Handle that
+        // shape so chat templates expecting a mapping still receive one.
+        Some(serde_json::Value::String(inner)) => {
+            match serde_json::from_str::<serde_json::Value>(inner.trim()).ok() {
+                Some(serde_json::Value::Object(obj)) => serde_json::Value::Object(obj),
+                _ => serde_json::json!({}),
+            }
+        }
+        _ => serde_json::json!({}),
     }
-    args.is_object().then_some(args)
 }
 
 fn append_message_item(
@@ -1285,34 +1283,10 @@ pub fn build_messages_and_images(
 
     let mut images: Vec<(Tensor, Vec<(usize, usize)>)> = vec![];
 
-    let messages_for_order = messages;
-    let mut messages: Vec<Message> = messages
+    let messages: Vec<Message> = messages
         .iter()
         .map(|m| convert_chat_message(m, &mut processor, &mut images))
         .collect::<Result<Vec<_>>>()?;
-
-    // Many templates omit IDs and associate parallel results positionally.
-    // Canonicalize the render copy only, preserving each result's own ID.
-    for (index, source) in messages_for_order.iter().enumerate() {
-        let Some(calls) = source.tool_calls.as_ref().filter(|calls| calls.len() > 1) else {
-            continue;
-        };
-        let Some(results) = messages.get_mut(index + 1..index + 1 + calls.len()) else {
-            continue;
-        };
-        if results.iter().all(|m| m.role == "tool") {
-            let positions: std::collections::HashMap<_, _> = calls
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (c.id.trim(), i))
-                .collect();
-            results.sort_by_key(|m| {
-                positions
-                    .get(m.tool_call_id.as_deref().unwrap_or_default().trim())
-                    .copied()
-            });
-        }
-    }
 
     let image_data = if !images.is_empty() && img_cfg.is_some() {
         let mut image_sizes = Vec::new();
@@ -1635,10 +1609,6 @@ pub async fn run_server(
             }),
         )
         .route("/v1/chat/completions", post(server::chat_completion))
-        .route(
-            "/v1/responses",
-            post(responses::create).layer(axum::Extension(responses::Store::default())),
-        )
         .route("/v1/grammar", post(server::grammar_completion))
         .route("/v1/messages", post(claude_server::messages))
         .route(
@@ -1757,7 +1727,6 @@ pub async fn run_server(
         format!("📡 Supported endpoints (OpenAI/Claude):").yellow()
     );
     println!("{}", format!("   - POST /v1/chat/completions").yellow());
-    println!("{}", "   - POST /v1/responses".yellow());
     println!("{}", format!("   - POST /v1/messages").yellow());
     println!(
         "{}",
@@ -1858,7 +1827,6 @@ mod tests {
             role: "user".to_string(),
             content: Some(MessageContentType::PureText("hello world".to_string())),
             tool_calls: None,
-            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }];
@@ -1891,7 +1859,6 @@ mod tests {
             role: "assistant".to_string(),
             content: None,
             tool_calls: Some(vec![tool_call]),
-            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         };
@@ -1907,22 +1874,6 @@ mod tests {
         assert_eq!(calls[0]["function"]["name"], "Read");
         assert!(calls[0]["function"]["arguments"].is_object());
         assert_eq!(calls[0]["function"]["arguments"]["file_path"], "ReadMe.md");
-    }
-
-    #[test]
-    fn parallel_results_follow_call_order_in_render_copy() {
-        let messages = vec![
-            ChatMessage::with_tool_calls(vec![
-                crate::tools::new_tool_call("c1", "Read", "{}"),
-                crate::tools::new_tool_call("c2", "Read", "{}"),
-            ]),
-            ChatMessage::tool_result("c2", "second"),
-            ChatMessage::tool_result("c1", "first"),
-        ];
-        let (ordered, _) = build_messages_and_images(&messages, None).unwrap();
-        assert_eq!(ordered[1].content, "first");
-        assert_eq!(ordered[2].tool_call_id.as_deref(), Some("c2"));
-        assert_eq!(messages[1].tool_call_id.as_deref(), Some("c2"));
     }
 
     #[test]

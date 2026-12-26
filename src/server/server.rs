@@ -17,12 +17,13 @@ use crate::core::engine::{LLMEngine, StreamItem};
 use crate::server::parser::{BufferedFinalizeResult, StreamResult, StreamToolParser};
 use crate::tools::helpers::{
     build_invalid_tool_call_feedback, build_tool_schema_map, filter_tool_calls, log_tool_calls,
-    resolve_tools, retain_tool_calls_forced_name,
+    resolve_tools, retain_tool_calls_forced_name, strict_tool_call_validation_enabled,
 };
 use crate::tools::{ToolChoice, ToolChoiceMode};
 use crate::utils::config::{ReasoningEffort, SamplingParams};
 use crate::utils::guidance_grammar::{
-    build_grammar_from_request, request_has_structured_constraint, GrammarRequestDispatcher,
+    build_grammar_from_request, request_has_structured_constraint, request_has_tool_grammar,
+    GrammarRequestDispatcher,
 };
 use axum::extract::{Json, Query, State};
 use axum::response::{sse::KeepAlive, Sse};
@@ -34,19 +35,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task;
 use uuid::Uuid;
-
-pub(super) fn chat_sse(stream: Streamer) -> impl axum::response::IntoResponse {
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_millis(
-                env::var("KEEP_ALIVE_INTERVAL")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(100),
-            ))
-            .text("keep-alive-text"),
-    )
-}
 
 /// Helper struct to manage streaming response chunks
 /// Provides clean API for sending tokens, errors, and status notifications
@@ -157,24 +145,6 @@ fn validate_openai_tool_messages(messages: &[ChatMessage]) -> Result<(), String>
     let mut pending_tool_results: Option<HashSet<String>> = None;
 
     for (idx, msg) in messages.iter().enumerate() {
-        if msg.phase.is_some() && msg.role != "assistant" {
-            return Err(format!("messages[{idx}] phase requires role=assistant"));
-        }
-        if msg.role != "assistant"
-            && msg
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| !calls.is_empty())
-        {
-            return Err(format!(
-                "messages[{idx}] only assistant messages may contain tool_calls"
-            ));
-        }
-        if msg.role != "tool" && msg.tool_call_id.is_some() {
-            return Err(format!(
-                "messages[{idx}] only tool messages may contain tool_call_id"
-            ));
-        }
         if let Some(expected_results) = pending_tool_results.as_mut() {
             if msg.role != "tool" {
                 let mut pending_ids = expected_results.iter().cloned().collect::<Vec<_>>();
@@ -231,14 +201,6 @@ fn validate_openai_tool_messages(messages: &[ChatMessage]) -> Result<(), String>
                     }
                     let mut expected_results = HashSet::new();
                     for (tool_idx, call) in tool_calls.iter().enumerate() {
-                        if call.function.name.trim().is_empty()
-                            || super::parse_template_tool_arguments(
-                                call.function.arguments.as_deref(),
-                            )
-                            .is_none()
-                        {
-                            return Err(format!("messages[{idx}] assistant tool_calls[{tool_idx}] requires a function name and JSON object arguments"));
-                        }
                         let call_id = call.id.trim();
                         if call_id.is_empty() {
                             return Err(format!(
@@ -380,88 +342,6 @@ impl StreamingContext {
     }
 }
 
-// Explicit required/named choices must rule out an ordinary text response.
-// Only opt in automatically for parsers with a matching native grammar.
-pub(super) fn use_tool_grammar(enabled: bool, required: bool, parser: &str) -> bool {
-    enabled || (required && matches!(parser, "qwen" | "qwen_coder" | "minimax_m2" | "glm47_moe"))
-}
-
-pub(super) fn select_tools(
-    data: &ServerData,
-    tools: Option<&[crate::tools::Tool]>,
-    choice: Option<&ToolChoice>,
-) -> Result<(Vec<crate::tools::Tool>, bool, Option<String>), String> {
-    if matches!(choice, Some(ToolChoice::Mode(ToolChoiceMode::None))) {
-        return Ok((Vec::new(), false, None));
-    }
-    let mcp = data
-        .mcp_manager
-        .as_ref()
-        .map(|m| m.cached_tools())
-        .unwrap_or_default();
-    let mut selected = resolve_tools(tools, &mcp);
-    let mut required = matches!(choice, Some(ToolChoice::Mode(ToolChoiceMode::Required)));
-    let forced = match choice {
-        Some(ToolChoice::Allowed { allowed_tools, .. }) => {
-            if allowed_tools.mode == ToolChoiceMode::None || allowed_tools.tools.is_empty() {
-                return Err(
-                    "allowed_tools needs mode auto or required and a nonempty tools list".into(),
-                );
-            }
-            let names: HashSet<_> = allowed_tools
-                .tools
-                .iter()
-                .map(|t| &t.function.name)
-                .collect();
-            selected.retain(|tool| names.contains(&tool.function.name));
-            if selected.len() != names.len() || names.len() != allowed_tools.tools.len() {
-                return Err("Unknown or duplicate function in allowed_tools".into());
-            }
-            required = allowed_tools.mode == ToolChoiceMode::Required;
-            None
-        }
-        Some(ToolChoice::Function { function, .. }) => {
-            selected.retain(|tool| tool.function.name == function.name);
-            if selected.is_empty() {
-                return Err(format!(
-                    "tool_choice requires tool '{}' but it was not provided",
-                    function.name
-                ));
-            }
-            Some(function.name.clone())
-        }
-        _ => None,
-    };
-    required |= forced.is_some();
-    if required && selected.is_empty() {
-        return Err("tool_choice requires at least one tool but none were provided".into());
-    }
-    Ok((selected, required, forced))
-}
-
-// Agent wrap-up disables calls but still needs the same schema tokens at
-// the start of the prompt. Never restore tools to the grammar or parser.
-fn configure_chat_prompt<'a>(
-    request: &'a ChatCompletionRequest,
-    resolved_tools: &'a Vec<crate::tools::Tool>,
-) -> &'a Vec<crate::tools::Tool> {
-    if request
-        .extra_body
-        .as_ref()
-        .and_then(|b| b.extra.get("stable_agent_prefix"))
-        .and_then(|v| v.as_bool())
-        == Some(true)
-    {
-        if matches!(
-            request.tool_choice,
-            Some(ToolChoice::Mode(ToolChoiceMode::None))
-        ) {
-            return request.tools.as_ref().unwrap_or(resolved_tools);
-        }
-    }
-    resolved_tools
-}
-
 #[utoipa::path(
     post,
     tag = "xinfer",
@@ -544,55 +424,20 @@ pub async fn chat_completion(
 
     normalize_reasoning_controls(&mut params, &guidance_tokens);
 
-    let (resolved_tools, tool_choice_required, forced_tool_name) = match select_tools(
-        &data,
-        request.tools.as_deref(),
-        request.tool_choice.as_ref(),
-    ) {
-        Ok(selection) => selection,
-        Err(err) => return ChatResponder::ValidationError(err),
-    };
-
-    let single_call = request.parallel_tool_calls == Some(false) || forced_tool_name.is_some();
-    for tool in &resolved_tools {
-        if tool.function.strict == Some(true) {
-            let schema = tool.function.parameters_schema();
-            if let Err(error) = crate::tools::helpers::validate_strict_schema(schema) {
-                return ChatResponder::ValidationError(format!(
-                    "Invalid strict schema for {}: {error}",
-                    tool.function.name
-                ));
-            }
-        }
-    }
-    let parser_model_id =
-        super::resolve_engine_model_id(&engine_config).unwrap_or_else(|| model_id.clone());
-    let enforce_parser = engine_config.enforce_parser.clone();
-
-    let tool_parser_name = enforce_parser.clone().unwrap_or_else(|| {
-        StreamToolParser::parser_name_for_model(&model_type, &parser_model_id).to_string()
-    });
-    let enable_tool_grammar = use_tool_grammar(
-        engine_config.enable_tool_grammar,
-        tool_choice_required,
-        &tool_parser_name,
-    );
     let grammar = if request_has_structured_constraint(&request)
-        || (enable_tool_grammar && !resolved_tools.is_empty())
+        || request_has_tool_grammar(&request, engine_config.enable_tool_grammar)
     {
+        let enforce_parser = engine_config.enforce_parser.clone();
+        let tool_parser_name = if let Some(ref enforced) = enforce_parser {
+            enforced.clone()
+        } else {
+            let parser_model_id =
+                super::resolve_engine_model_id(&engine_config).unwrap_or_else(|| model_id.clone());
+            StreamToolParser::parser_name_for_model(&model_type, &parser_model_id).to_string()
+        };
+
         // Set max_tokens on request if not already set (needed by grammar dispatcher)
         let mut grammar_request = request.clone();
-        grammar_request.tools = Some(resolved_tools.clone());
-        if matches!(
-            grammar_request.tool_choice,
-            Some(ToolChoice::Allowed { .. })
-        ) {
-            grammar_request.tool_choice = Some(if tool_choice_required {
-                ToolChoice::required()
-            } else {
-                ToolChoice::auto()
-            });
-        }
         if grammar_request.max_tokens.is_none() {
             grammar_request.max_tokens = Some(max_tokens);
         }
@@ -605,7 +450,7 @@ pub async fn chat_completion(
             &grammar_request,
             &guidance_tokens,
             &tool_config,
-            enable_tool_grammar,
+            engine_config.enable_tool_grammar,
             tool_parser_name,
             &tokenizer,
             Some(chat_template),
@@ -615,6 +460,56 @@ pub async fn chat_completion(
     } else {
         None
     };
+
+    let mcp_tools = data
+        .mcp_manager
+        .as_ref()
+        .map(|manager| manager.cached_tools())
+        .unwrap_or_default();
+    let mut resolved_tools = resolve_tools(request.tools.as_deref(), &mcp_tools);
+    let mut forced_tool_name: Option<String> = None;
+    let mut tool_choice_required = false;
+
+    // Set tool mode for streaming tool call handling:
+    // - None: No tools, ignore </tool_call> detection
+    // - Some(true): Tools enabled, finish stream at </tool_call> for external handling
+    match request.tool_choice.as_ref() {
+        Some(ToolChoice::Mode(ToolChoiceMode::None)) => {
+            resolved_tools.clear();
+        }
+        Some(ToolChoice::Function { function, .. }) => {
+            tool_choice_required = true;
+            forced_tool_name = Some(function.name.clone());
+        }
+        Some(ToolChoice::Mode(ToolChoiceMode::Required)) => {
+            tool_choice_required = true;
+        }
+        Some(ToolChoice::Mode(ToolChoiceMode::Auto)) | None => {}
+    }
+
+    if tool_choice_required && resolved_tools.is_empty() {
+        return ChatResponder::ValidationError(
+            "tool_choice requires at least one tool but none were provided".to_string(),
+        );
+    }
+
+    if let Some(name) = forced_tool_name.clone() {
+        let selected = resolved_tools
+            .iter()
+            .find(|tool| tool.function.name == name)
+            .cloned();
+        match selected {
+            Some(tool) => {
+                resolved_tools = vec![tool];
+            }
+            None => {
+                return ChatResponder::ValidationError(format!(
+                    "tool_choice requires tool '{}' but it was not provided",
+                    name
+                ));
+            }
+        }
+    }
 
     let tool_schemas = Arc::new(build_tool_schema_map(&resolved_tools));
     let has_tools = !resolved_tools.is_empty();
@@ -629,6 +524,10 @@ pub async fn chat_completion(
     if let Err(err) = validate_openai_tool_messages(&chat_messages) {
         return ChatResponder::ValidationError(err);
     }
+    let parser_model_id =
+        super::resolve_engine_model_id(&engine_config).unwrap_or_else(|| model_id.clone());
+    let enforce_parser = engine_config.enforce_parser.clone();
+
     let (messages, image_data) = match build_messages_and_images(&chat_messages, img_cfg.as_ref()) {
         Ok(output) => output,
         Err(e) => {
@@ -647,25 +546,34 @@ pub async fn chat_completion(
     // GuidanceState defers grammar constraints until reasoning ends.
     if let Some(g) = grammar {
         params.grammar = Some(g);
-        if params.thinking != Some(false) && !guidance_tokens.reasoning_end_ids.is_empty() {
+        if !guidance_tokens.reasoning_end_ids.is_empty() {
             params.guidance_reasoning_end_ids = guidance_tokens.reasoning_end_ids.clone();
         }
     }
-
-    let preprocessed = {
-        let e = data.engine.read();
-        let prompt_tools = configure_chat_prompt(&request, &resolved_tools);
-        match e.preprocess_one(&params, &messages, prompt_tools, false) {
-            Ok(p) => p,
-            Err(e) => return ChatResponder::ValidationError(format!("Preprocess failed: {e}")),
-        }
-    };
 
     if use_stream {
         let session_id = params.session_id.clone();
         if let Some(sid) = session_id {
             crate::log_warn!("Stream request has session_id {sid}");
         }
+        let preprocessed = {
+            let e = data.engine.read();
+            match e.preprocess(
+                std::slice::from_ref(&params),
+                std::slice::from_ref(&messages),
+                &resolved_tools,
+                false,
+            ) {
+                Ok(mut p) => p.pop().expect("preprocess returned 0 items for 1 input"),
+                Err(e) => {
+                    crate::log_error!("Stream preprocess failed: {:?}", e);
+                    return ChatResponder::ValidationError(format!(
+                        "Stream preprocess failed: {:?}",
+                        e
+                    ));
+                }
+            }
+        };
         let (seq_id, prompt_length, prefilled_reasoning_end, stream) = {
             let mut e = data.engine.write();
             match e.generate_stream(preprocessed, image_data, &logger) {
@@ -703,6 +611,7 @@ pub async fn chat_completion(
             enforce_parser.clone(),
         );
         tool_parser.set_initial_reasoning_end_marker(prefilled_reasoning_end.clone());
+        tool_parser.set_detect_tools_in_reasoning(crate::utils::env::stream_as_reasoning_content());
         let forced_tool_name = forced_tool_name.clone();
         let stream_tool_schemas = tool_schemas.clone();
         if let Some(ref l) = logger {
@@ -790,10 +699,7 @@ pub async fn chat_completion(
                                     if text.is_empty() {
                                         continue;
                                     }
-                                    if !tool_parser.in_code_block()
-                                        && !tool_parser.in_reasoning()
-                                        && tool_parser.contains_tool_markup(&text)
-                                    {
+                                    if tool_parser.contains_tool_markup(&text) {
                                         suppressed_tool_markup.push_str(&text);
                                         crate::log_warn!(
                                             "[Seq {}] Suppressing {} tool-markup chars pending final tool parsing",
@@ -1007,13 +913,33 @@ pub async fn chat_completion(
                                 }
                             }
                             if pending_tool_calls.is_empty() {
-                                let (_, calls) = tool_parser
-                                    .parse_assistant_output(
-                                        tool_parser.accumulated_output(),
-                                        prefilled_reasoning_end.as_deref(),
-                                    )
-                                    .await;
-                                pending_tool_calls.extend(calls);
+                                let accumulated = tool_parser.accumulated_output().to_string();
+                                let reparsed =
+                                    tool_parser.parse_complete_with_fallback(&accumulated).await;
+                                if !reparsed.is_empty() {
+                                    crate::log_warn!(
+                                        "[Seq {}] Recovered {} tool call(s) from full-output fallback parse",
+                                        current_seq_id,
+                                        reparsed.len()
+                                    );
+                                    pending_tool_calls.extend(reparsed);
+                                } else {
+                                    let stripped =
+                                        tool_parser.accumulated_output_without_reasoning();
+                                    if stripped != accumulated && !stripped.trim().is_empty() {
+                                        let reparsed_stripped = tool_parser
+                                            .parse_complete_with_fallback(&stripped)
+                                            .await;
+                                        if !reparsed_stripped.is_empty() {
+                                            crate::log_warn!(
+                                                "[Seq {}] Recovered {} tool call(s) from reasoning-stripped fallback parse",
+                                                current_seq_id,
+                                                reparsed_stripped.len()
+                                            );
+                                            pending_tool_calls.extend(reparsed_stripped);
+                                        }
+                                    }
+                                }
                             }
                             if pending_tool_calls.is_empty() && !suppressed_tool_markup.is_empty() {
                                 let safe_suppressed = tool_parser
@@ -1074,10 +1000,15 @@ pub async fn chat_completion(
                             forced_tool_name.as_deref(),
                         );
 
-                        let mut valid_calls = validated_calls;
-                        if single_call {
-                            valid_calls.truncate(1);
-                        }
+                        let (valid_calls, invalid_feedback) = if !invalid_calls.is_empty()
+                            && !strict_tool_call_validation_enabled()
+                        {
+                            crate::log_error!("Invalid tool call feedback {:?}", invalid_feedback);
+                            (pending_tool_calls, None)
+                        } else {
+                            (validated_calls, invalid_feedback)
+                        };
+
                         let tool_calls: Option<Vec<crate::server::PublicToolCall>> =
                             if valid_calls.is_empty() {
                                 None
@@ -1134,7 +1065,12 @@ pub async fn chat_completion(
                                 }
                             }
                         }
-                        let missing_call = tool_choice_required && !has_any_tool_calls;
+                        if tool_choice_required && !has_any_tool_calls {
+                            crate::log_warn!(
+                                "[Seq {}] Tool choice required but no tool calls were produced",
+                                current_seq_id
+                            );
+                        }
                         // Send final chunk
                         let final_chunk = ChatCompletionChunk {
                             id: format!("seq-{}", current_seq_id),
@@ -1149,23 +1085,14 @@ pub async fn chat_completion(
                                     reasoning_content: None,
                                     tool_calls: None,
                                 },
-                                finish_reason: if missing_call {
-                                    None
-                                } else if has_any_tool_calls {
+                                finish_reason: if has_any_tool_calls {
                                     Some("tool_calls".to_string())
                                 } else if total_decoded_tokens >= max_tokens {
                                     Some("length".to_string())
                                 } else {
                                     Some("stop".to_string())
                                 },
-                                error: missing_call.then(|| {
-                                    vec![ErrorMsg {
-                                        message: Some(
-                                            "Model did not produce a valid required tool call"
-                                                .into(),
-                                        ),
-                                    }]
-                                }),
+                                error: None,
                             }],
                             usage: include_usage.then_some({
                                 let engine = engine_clone.read();
@@ -1276,9 +1203,20 @@ pub async fn chat_completion(
             let _ = response_tx.try_send(ChatResponse::Done);
         });
 
-        ChatResponder::Streamer(Streamer::new(client_rx, Some(disconnect_tx)))
+        ChatResponder::Streamer(
+            Sse::new(Streamer::new(client_rx, Some(disconnect_tx))).keep_alive(
+                KeepAlive::new()
+                    .interval(Duration::from_millis(
+                        env::var("KEEP_ALIVE_INTERVAL")
+                            .map(|val| val.parse::<u64>().unwrap_or(100))
+                            .unwrap_or(100),
+                    ))
+                    .text("keep-alive-text"),
+            ),
+        )
     } else {
         // Non-streaming
+        let current_params = params.clone();
         let mut total_prompt_tokens = 0;
         let mut total_decoded_tokens = 0;
         let mut total_prompt_time_taken = 0f32;
@@ -1293,11 +1231,24 @@ pub async fn chat_completion(
             "Received completion request with {} messages",
             messages.len()
         );
-        let prefilled_end =
-            super::parser::detect_prefilled_reasoning_end_marker(&preprocessed.prompt);
+        let preprocessed = {
+            let e = data.engine.read();
+            match e.preprocess(
+                std::slice::from_ref(&current_params),
+                std::slice::from_ref(&messages),
+                &resolved_tools,
+                false,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    crate::log_error!("Preprocess failed: {:?}", e);
+                    return ChatResponder::InternalError(format!("Internal server error {:?}", e));
+                }
+            }
+        };
         let receivers = {
             let mut e = data.engine.write();
-            match e.generate_sync(vec![preprocessed], image_data, &logger) {
+            match e.generate_sync(preprocessed, image_data, &logger) {
                 Ok(receivers) => receivers,
                 Err(e) => {
                     crate::log_error!("Completion generation failed: {:?}", e);
@@ -1308,20 +1259,16 @@ pub async fn chat_completion(
         if let Some(ref l) = logger {
             l.log_start_response();
         }
-        let results = match LLMEngine::collect_chat_results(
-            receivers,
-            tokenizer.clone(),
-            logger.clone(),
-            has_tools,
-        )
-        .await
-        {
-            Ok(results) => results,
-            Err(e) => {
-                crate::log_error!("Failed to collect completion results: {:?}", e);
-                return ChatResponder::InternalError(format!("Internal server error {:?}", e));
-            }
-        };
+        let results =
+            match LLMEngine::collect_sync_results(receivers, tokenizer.clone(), logger.clone())
+                .await
+            {
+                Ok(results) => results,
+                Err(e) => {
+                    crate::log_error!("Failed to collect completion results: {:?}", e);
+                    return ChatResponder::InternalError(format!("Internal server error {:?}", e));
+                }
+            };
 
         // Per-seq cached counts and decode_output snapshots read after the
         // loop, summed/scanned into single figures for the response Usage.
@@ -1348,9 +1295,22 @@ pub async fn chat_completion(
                     resolved_tools.clone(),
                     enforce_parser.clone(),
                 );
-                let (preamble, mut parsed_calls) = tool_parser
-                    .parse_assistant_output(&output.decode_output, prefilled_end.as_deref())
+                let mut parsed_calls = tool_parser
+                    .parse_complete_with_fallback(&output.decode_output)
                     .await;
+                if parsed_calls.is_empty() {
+                    let stripped =
+                        crate::server::parser::strip_reasoning_blocks(&output.decode_output);
+                    if stripped != output.decode_output && !stripped.trim().is_empty() {
+                        parsed_calls = tool_parser.parse_complete_with_fallback(&stripped).await;
+                        if !parsed_calls.is_empty() {
+                            crate::log_warn!(
+                                "Recovered {} tool call(s) from reasoning-stripped fallback parse",
+                                parsed_calls.len()
+                            );
+                        }
+                    }
+                }
                 let dropped =
                     retain_tool_calls_forced_name(&mut parsed_calls, forced_tool_name.as_deref());
                 if dropped > 0 {
@@ -1372,15 +1332,10 @@ pub async fn chat_completion(
                     forced_tool_name.as_deref(),
                 );
 
-                let mut valid_calls = validated_calls;
-                if single_call {
-                    valid_calls.truncate(1);
-                }
+                let valid_calls = validated_calls;
                 if valid_calls.is_empty() {
                     if tool_choice_required {
-                        return ChatResponder::ModelError(
-                            "Model did not produce a valid required tool call".into(),
-                        );
+                        crate::log_warn!("Tool choice required but no tool calls were produced");
                     }
                     let fallback_text = if let Some(feedback) = invalid_feedback {
                         feedback
@@ -1403,10 +1358,7 @@ pub async fn chat_completion(
                             function: tc.function,
                         })
                         .collect();
-                    (
-                        (!preamble.trim().is_empty()).then(|| preamble.to_owned()),
-                        Some(public_calls),
-                    )
+                    (None, Some(public_calls))
                 }
             } else {
                 (Some(output.decode_output), None)
@@ -1738,25 +1690,6 @@ pub async fn detokenize(
 mod tests {
     use super::*;
 
-    #[test]
-    fn wrap_up_preserves_only_agent_prompt_tools() {
-        let mut request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "messages":[{"role":"user","content":"finish"}],
-            "tools":[crate::tools::function_tool("read_file", "Read").build()],
-            "tool_choice":"none",
-            "extra_body":{"stable_agent_prefix":true}
-        }))
-        .unwrap();
-        let disabled = vec![];
-        assert_eq!(configure_chat_prompt(&request, &disabled).len(), 1);
-        assert!(disabled.is_empty());
-        assert!(!crate::utils::guidance_grammar::request_has_tool_grammar(
-            &request, true
-        ));
-        request.extra_body = None;
-        assert!(configure_chat_prompt(&request, &disabled).is_empty());
-    }
-
     fn make_test_ctx() -> (StreamingContext, tokio::sync::mpsc::Receiver<ChatResponse>) {
         let (tx, rx) = tokio::sync::mpsc::channel(256);
         let ctx = StreamingContext::new(1, "test-model".to_string(), 0, tx);
@@ -1936,7 +1869,6 @@ mod tests {
                 role: "assistant".to_string(),
                 content: None,
                 tool_calls: Some(vec![crate::tools::new_tool_call("call_1", "lookup", "{}")]),
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1953,7 +1885,6 @@ mod tests {
                 role: "assistant".to_string(),
                 content: None,
                 tool_calls: Some(vec![crate::tools::new_tool_call("call_1", "lookup", "{}")]),
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1971,7 +1902,6 @@ mod tests {
                 role: "assistant".to_string(),
                 content: None,
                 tool_calls: Some(vec![crate::tools::new_tool_call("call_1", "lookup", "{}")]),
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1990,7 +1920,6 @@ mod tests {
                 role: "assistant".to_string(),
                 content: None,
                 tool_calls: Some(vec![crate::tools::new_tool_call("call_1", "lookup", "{}")]),
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -2011,7 +1940,6 @@ mod tests {
                     crate::tools::new_tool_call("call_1", "lookup", "{}"),
                     crate::tools::new_tool_call("call_2", "lookup", "{}"),
                 ]),
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },

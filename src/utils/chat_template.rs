@@ -6,16 +6,6 @@ use regex::Regex;
 use std::sync::OnceLock;
 use tokenizers::Tokenizer;
 
-pub use openai_protocol::responses::MessagePhase as AssistantPhase;
-
-pub(crate) fn assistant_phase(finish: &str) -> Option<AssistantPhase> {
-    match finish {
-        "tool_calls" => Some(AssistantPhase::Commentary),
-        "stop" => Some(AssistantPhase::FinalAnswer),
-        _ => None,
-    }
-}
-
 #[cfg(feature = "python")]
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[pyclass]
@@ -30,8 +20,6 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<AssistantPhase>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
 }
 
@@ -46,8 +34,6 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<AssistantPhase>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
 }
 
@@ -59,7 +45,6 @@ impl Message {
             content,
             num_images,
             tool_calls: None,
-            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }
@@ -76,13 +61,48 @@ pub enum ApplyChatTemplateError {
     RenderTemplateError(#[source] minijinja::Error),
 }
 
-/// Break the token itself, including non-XML markers such as [TOOL_CALLS].
-/// Appending a separator leaves the original special token recognizable.
-pub(crate) fn escape_marker(token: &str) -> String {
-    match token.char_indices().nth(1) {
-        Some((i, _)) => format!("{}\u{200c}{}", &token[..i], &token[i..]),
-        None => token.to_owned(),
+fn escape_special_tokens_in_text(
+    content: &str,
+    escape_tokens: &[String],
+    preserve_tokens: &[String],
+) -> String {
+    if escape_tokens.is_empty() || content.is_empty() {
+        return content.to_string();
     }
+
+    // Protect model-required markers (e.g. multimodal image markers) from
+    // escaping by swapping them to temporary sentinels first.
+    let mut protected = content.to_string();
+    let mut sentinels: Vec<(String, String)> = Vec::new();
+    for (idx, token) in preserve_tokens.iter().enumerate() {
+        if token.is_empty() || !protected.contains(token) {
+            continue;
+        }
+        let sentinel = format!("__XINFER_PRESERVE_TOKEN_{}__", idx);
+        protected = protected.replace(token, &sentinel);
+        sentinels.push((sentinel, token.clone()));
+    }
+
+    let mut escaped = protected;
+    for token in escape_tokens {
+        if token.is_empty() {
+            continue;
+        }
+        // Insert ZWNJ after '<' so textual tags remain visible but cannot be
+        // recognized as tokenizer special/added-token spans.
+        let escaped_token = if let Some(rest) = token.strip_prefix('<') {
+            format!("<\u{200C}{}", rest)
+        } else {
+            format!("{}\u{200C}", token)
+        };
+        escaped = escaped.replace(token, &escaped_token);
+    }
+
+    for (sentinel, token) in sentinels {
+        escaped = escaped.replace(&sentinel, &token);
+    }
+
+    escaped
 }
 
 fn should_escape_marker(token: &str) -> bool {
@@ -135,7 +155,6 @@ pub struct ChatTemplate {
     messages: Vec<Message>,
     escape_tokens: Vec<String>,
     preserve_tokens: Vec<String>,
-    marker_pattern: Option<Regex>,
     add_generation_prompt: bool,
     enable_thinking: bool,
     /// Optional per-request reasoning effort exposed to Jinja templates.
@@ -258,20 +277,9 @@ impl ChatTemplate {
 
         if should_escape_nested_xml_tool_markers(tool_markers) {
             tokens.extend(
-                [
-                    "<function=",
-                    "</function>",
-                    "<parameter=",
-                    "</parameter>",
-                    "<tool_response>",
-                    "</tool_response>",
-                    "<arg_key>",
-                    "</arg_key>",
-                    "<arg_value>",
-                    "</arg_value>",
-                ]
-                .into_iter()
-                .map(|s| s.to_string()),
+                ["<function=", "</function>", "<parameter=", "</parameter>"]
+                    .into_iter()
+                    .map(|s| s.to_string()),
             );
         }
 
@@ -298,7 +306,6 @@ impl ChatTemplate {
             messages: Vec::new(),
             escape_tokens: Vec::new(),
             preserve_tokens: Vec::new(),
-            marker_pattern: None,
             add_generation_prompt,
             enable_thinking,
             reasoning_effort: None,
@@ -322,7 +329,6 @@ impl ChatTemplate {
             content,
             num_images,
             tool_calls: None,
-            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         });
@@ -331,25 +337,6 @@ impl ChatTemplate {
     pub fn set_messages(&mut self, messages: &Vec<Message>) {
         self.messages.clear();
         self.messages.extend(messages.clone());
-    }
-
-    /// Qwen3.5 normally drops the empty thinking markers on earlier assistant
-    /// messages whenever the last user message moves. Keep those markers (and
-    /// the tool-call placeholder) stable without replaying private reasoning.
-    fn stabilize_tool_history(source: &mut String) {
-        if !source.contains("ns.last_query_index") || !source.contains("<think>") {
-            return;
-        }
-        static LAST_QUERY: OnceLock<Regex> = OnceLock::new();
-        let condition = LAST_QUERY.get_or_init(|| {
-            Regex::new(r"(\{%-?\s*if\s+loop\.index0\s*>\s*ns\.last_query_index)(\s*-?%\})").unwrap()
-        });
-        *source = condition
-            .replace_all(
-                source,
-                "${1} or reasoning_content == '' or reasoning_content == '...'${2}",
-            )
-            .into_owned();
     }
 
     pub fn set_enable_thinking(&mut self, enable: bool) {
@@ -369,7 +356,6 @@ impl ChatTemplate {
         tokens.sort_by_key(|token| std::cmp::Reverse(token.len()));
         tokens.dedup();
         self.escape_tokens = tokens;
-        self.compile_markers();
     }
 
     pub fn set_preserve_tokens(&mut self, mut tokens: Vec<String>) {
@@ -377,58 +363,10 @@ impl ChatTemplate {
         tokens.sort_by_key(|token| std::cmp::Reverse(token.len()));
         tokens.dedup();
         self.preserve_tokens = tokens;
-        self.compile_markers();
-    }
-
-    fn compile_markers(&mut self) {
-        // Match longest first, in a single pass. No temporary strings that
-        // could collide with literal user content or be escaped a second time.
-        let mut tokens: Vec<_> = self
-            .escape_tokens
-            .iter()
-            .chain(&self.preserve_tokens)
-            .collect();
-        tokens.sort_by_key(|t| std::cmp::Reverse(t.len()));
-        self.marker_pattern = if tokens.is_empty() {
-            None
-        } else {
-            let pattern = tokens
-                .into_iter()
-                .map(|t| regex::escape(t))
-                .collect::<Vec<_>>()
-                .join("|");
-            Some(Regex::new(&pattern).expect("literal marker pattern"))
-        };
     }
 
     pub fn escape_text(&self, content: &str) -> String {
-        let Some(pattern) = &self.marker_pattern else {
-            return content.to_owned();
-        };
-        pattern
-            .replace_all(content, |m: &regex::Captures<'_>| {
-                let marker = &m[0];
-                if self.preserve_tokens.iter().any(|p| p == marker) {
-                    marker.to_string()
-                } else {
-                    escape_marker(marker)
-                }
-            })
-            .into_owned()
-    }
-
-    fn escape_argument_strings(&self, value: &mut serde_json::Value) {
-        use serde_json::Value;
-        match value {
-            Value::String(text) => *text = self.escape_text(text),
-            Value::Array(items) => items
-                .iter_mut()
-                .for_each(|v| self.escape_argument_strings(v)),
-            Value::Object(map) => map
-                .values_mut()
-                .for_each(|v| self.escape_argument_strings(v)),
-            _ => {}
-        }
+        escape_special_tokens_in_text(content, &self.escape_tokens, &self.preserve_tokens)
     }
 
     #[allow(dead_code)]
@@ -481,11 +419,6 @@ impl ChatTemplate {
                         }
                         if need_escape {
                             escaped.content = self.escape_text(&escaped.content);
-                            for call in escaped.tool_calls.iter_mut().flatten() {
-                                if let Some(args) = call.pointer_mut("/function/arguments") {
-                                    self.escape_argument_strings(args);
-                                }
-                            }
                         }
                     }
                     _ => {
@@ -516,14 +449,6 @@ impl ChatTemplate {
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         let template = normalize_template_source(self.chat_template.as_ref().unwrap());
         let mut template = template.replace("[::-1]", "|reverse");
-        if !tools.is_empty()
-            && self
-                .messages
-                .iter()
-                .any(|message| message.tool_calls.is_some())
-        {
-            Self::stabilize_tool_history(&mut template);
-        }
         if template.find("{{ meta }}").is_some() {
             template = template.replace("{%- set meta = message.get(\"metadata\", \"\") %}", "");
             template = template.replace("{{ meta }}", "");
@@ -821,88 +746,6 @@ You are MiniMax.
     }
 
     #[test]
-    fn escapes_literal_markers_only_in_rendered_data() {
-        let mut chat = build_template("{{ messages|tojson }}", false);
-        chat.set_escape_tokens(
-            [
-                "<tool_call>",
-                "</tool_call>",
-                "[TOOL_CALLS]",
-                "<|im_end|>",
-                "<|patch|>",
-                "</parameter>",
-            ]
-            .map(String::from)
-            .to_vec(),
-        );
-        chat.set_preserve_tokens(vec!["<|patch|>".into()]);
-        let literal = "<tool_call>[TOOL_CALLS]</tool_call> <|im_end|> </parameter> __XINFER_PRESERVE_TOKEN_0__ <|patch|>";
-        chat.append_message("user".into(), literal.into(), 0);
-        chat.append_message("assistant".into(), String::new(), 0);
-        chat.messages[1].tool_calls = Some(vec![serde_json::json!({
-            "id":"c1","function":{"name":"lookup","arguments":{"items":[literal]}}
-        })]);
-        chat.append_message("tool".into(), literal.into(), 0);
-        let original = serde_json::to_value(&chat.messages).unwrap();
-        let rendered = chat.escaped_messages_for_render();
-        let escaped = &rendered[0].content;
-        assert!(!escaped.contains("<tool_call>"));
-        assert!(!escaped.contains("[TOOL_CALLS]"));
-        assert!(!escaped.contains("<|im_end|>"));
-        assert!(!escaped.contains("</parameter>"));
-        assert!(escaped.contains("__XINFER_PRESERVE_TOKEN_0__ <|patch|>"));
-        assert_eq!(chat.escape_text(escaped), *escaped);
-        assert_eq!(rendered[2].content, *escaped);
-        let call = &rendered[1].tool_calls.as_ref().unwrap()[0];
-        assert_eq!(call["function"]["name"], "lookup");
-        assert_eq!(call["function"]["arguments"]["items"][0], escaped.as_str());
-        assert_eq!(serde_json::to_value(&chat.messages).unwrap(), original);
-        assert_eq!(chat.escaped_messages_for_render()[0].content, *escaped);
-    }
-
-    #[test]
-    fn agent_followup_preserves_qwen_history_without_replaying_reasoning() {
-        let source = r#"
-            {%- set ns = namespace(last_query_index=0) %}
-            {%- for message in messages %}
-                {%- if message.role == 'user' %}{% set ns.last_query_index = loop.index0 %}{% endif %}
-            {%- endfor %}
-            {%- for message in messages %}
-                {%- if message.role == 'assistant' %}
-                    {%- set reasoning_content = message.reasoning_content|default('') %}
-                    {%- if loop.index0 > ns.last_query_index %}
-                        {{- '<think>' + reasoning_content + '</think>' }}
-                    {%- endif %}
-                {%- endif %}
-                {{- message.content }}
-            {%- endfor %}"#;
-        let mut chat = build_template(source, false);
-        chat.append_message("user".into(), "task".into(), 0);
-        chat.append_message("assistant".into(), "call".into(), 0);
-        chat.append_message("tool".into(), "result".into(), 0);
-        let prefix = chat.apply_chat_template(&vec![], false).unwrap();
-        assert!(prefix.contains("<think></think>"));
-        chat.append_message("user".into(), "continue".into(), 0);
-        assert!(!chat
-            .apply_chat_template(&vec![], false)
-            .unwrap()
-            .starts_with(&prefix));
-        chat.messages[1].tool_calls = Some(vec![
-            serde_json::json!({"function":{"name":"lookup","arguments":{}}}),
-        ]);
-        let tools = vec![crate::tools::function_tool("lookup", "lookup").build()];
-        assert!(chat
-            .apply_chat_template(&tools, false)
-            .unwrap()
-            .starts_with(&prefix));
-        chat.messages[1].reasoning_content = Some("private".into());
-        assert!(!chat
-            .apply_chat_template(&tools, false)
-            .unwrap()
-            .contains("private"));
-    }
-
-    #[test]
     fn normalize_template_source_strips_unsupported_ensure_ascii_kwarg() {
         let source = "{{ value | tojson(ensure_ascii=False) }}";
 
@@ -957,7 +800,6 @@ You are MiniMax.
             content: "Find the latest OpenAI release.".to_string(),
             num_images: 0,
             tool_calls: None,
-            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }]);
@@ -996,7 +838,6 @@ You are MiniMax.
             content: "<think>cached reasoning</think>\nHello".to_string(),
             num_images: 0,
             tool_calls: None,
-            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }];
@@ -1019,7 +860,6 @@ You are MiniMax.
             content: "Inspect".into(),
             num_images: 0,
             tool_calls: None,
-            phase: None,
             tool_call_id: None,
             reasoning_content: None,
         }];
@@ -1032,7 +872,6 @@ You are MiniMax.
         messages.push(Message {
             role:"assistant".into(),content:String::new(),num_images:0,
             tool_calls:Some(vec![serde_json::json!({"id":"a","type":"function","function":{"name":"read_file","arguments":{"path":"lib.rs"}}})]),
-            phase: None,
             tool_call_id:None,reasoning_content:None,
         });
         messages.push(Message {
@@ -1040,7 +879,6 @@ You are MiniMax.
             content: "hello".into(),
             num_images: 0,
             tool_calls: None,
-            phase: None,
             tool_call_id: Some("a".into()),
             reasoning_content: None,
         });
@@ -1064,7 +902,6 @@ You are MiniMax.
                 content: "Search for X".to_string(),
                 num_images: 0,
                 tool_calls: None,
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1077,7 +914,6 @@ You are MiniMax.
                     "type": "function",
                     "function": {"name": "search", "arguments": {"q": "X"}}
                 })]),
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1086,7 +922,6 @@ You are MiniMax.
                 content: "result: found X".to_string(),
                 num_images: 0,
                 tool_calls: None,
-                phase: None,
                 tool_call_id: Some("call_1".to_string()),
                 reasoning_content: None,
             },
@@ -1173,7 +1008,6 @@ You are MiniMax.
                 content: "Hello".to_string(),
                 num_images: 0,
                 tool_calls: None,
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1182,7 +1016,6 @@ You are MiniMax.
                 content: "<think>\n</think>\nHi there!".to_string(),
                 num_images: 0,
                 tool_calls: None,
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1191,7 +1024,6 @@ You are MiniMax.
                 content: "Do something".to_string(),
                 num_images: 0,
                 tool_calls: None,
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1233,7 +1065,6 @@ You are MiniMax.
                 content: "Search for X".to_string(),
                 num_images: 0,
                 tool_calls: None,
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1244,7 +1075,6 @@ You are MiniMax.
                 tool_calls: Some(vec![serde_json::json!({
                     "function": {"name": "search", "arguments": {"q": "X"}}
                 })]),
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1253,7 +1083,6 @@ You are MiniMax.
                 content: "result: found X".to_string(),
                 num_images: 0,
                 tool_calls: None,
-                phase: None,
                 tool_call_id: Some("call_1".to_string()),
                 reasoning_content: None,
             },
@@ -1287,7 +1116,6 @@ You are MiniMax.
                 content: "Hello".to_string(),
                 num_images: 0,
                 tool_calls: None,
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1296,7 +1124,6 @@ You are MiniMax.
                 content: "<think>I need to think</think>\nHi!".to_string(),
                 num_images: 0,
                 tool_calls: None,
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1305,7 +1132,6 @@ You are MiniMax.
                 content: "Next question".to_string(),
                 num_images: 0,
                 tool_calls: None,
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1398,7 +1224,6 @@ You are MiniMax.
                 content: "Search for OpenAI release".to_string(),
                 num_images: 0,
                 tool_calls: None,
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1412,7 +1237,6 @@ You are MiniMax.
                         "arguments": {"query": "OpenAI release"}
                     }
                 })]),
-                phase: None,
                 tool_call_id: None,
                 reasoning_content: None,
             },
@@ -1421,7 +1245,6 @@ You are MiniMax.
                 content: "Found: OpenAI released GPT-5".to_string(),
                 num_images: 0,
                 tool_calls: None,
-                phase: None,
                 tool_call_id: Some("call_1".to_string()),
                 reasoning_content: None,
             },

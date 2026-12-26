@@ -99,36 +99,12 @@ pub fn function_tool(name: impl Into<String>, description: impl Into<String>) ->
 pub enum ToolChoice {
     /// String modes: "auto" | "none" | "required"
     Mode(ToolChoiceMode),
-    Allowed {
-        #[serde(rename = "type")]
-        choice_type: AllowedType,
-        allowed_tools: AllowedTools,
-    },
     /// Force a specific tool
     Function {
         #[serde(rename = "type")]
         choice_type: ToolChoiceType,
         function: ToolChoiceFunction,
     },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum AllowedType {
-    #[serde(rename = "allowed_tools")]
-    AllowedTools,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AllowedTools {
-    pub mode: ToolChoiceMode,
-    pub tools: Vec<AllowedFunction>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AllowedFunction {
-    #[serde(rename = "type")]
-    pub kind: ToolChoiceType,
-    pub function: ToolChoiceFunction,
 }
 
 impl ToolChoice {

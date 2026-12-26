@@ -50,21 +50,15 @@ impl RecipientDecoder {
 
 // Sync collection receives only the tokenizer and output IDs. Keep the
 // recipient delimiters until they have been interpreted, then skip EOS.
-pub(crate) fn decode(
-    tokenizer: &Tokenizer,
-    ids: &[u32],
-    preserve_markers: bool,
-) -> candle_core::Result<String> {
+pub(crate) fn decode(tokenizer: &Tokenizer, ids: &[u32]) -> candle_core::Result<String> {
     let is_recipient_message = tokenizer
         .token_to_id("<|message|>")
         .is_some_and(|id| ids.contains(&id))
         && tokenizer.token_to_id("<|eom|>").is_some()
         && tokenizer.token_to_id("<|patch|>").is_some();
     if !is_recipient_message {
-        // Match StreamDecoder when parsing tools or reasoning. Tokenizers may mark the
-        // call envelope as special even when its payload is plain text.
         return tokenizer
-            .decode(ids, !preserve_markers)
+            .decode(ids, true)
             .map_err(|e| candle_core::Error::msg(e.to_string()));
     }
     let mut decoder = RecipientDecoder::default();

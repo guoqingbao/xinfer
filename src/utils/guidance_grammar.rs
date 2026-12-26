@@ -1806,7 +1806,6 @@ pub fn build_guided_decoding_grammar(
 
     // Build a synthetic request with tools and constraint info
     let synthetic_request = crate::server::ChatCompletionRequest {
-        parallel_tool_calls: None,
         messages: vec![],
         model: None,
         temperature: None,
@@ -1873,7 +1872,6 @@ mod tests {
 
     fn request() -> ChatCompletionRequest {
         ChatCompletionRequest {
-            parallel_tool_calls: None,
             messages: vec![],
             model: None,
             temperature: None,

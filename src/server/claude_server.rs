@@ -7,7 +7,7 @@ use crate::server::logger::ChatCompletionLogger;
 use crate::server::parser::{BufferedFinalizeResult, StreamResult, StreamToolParser};
 use crate::tools::helpers::{
     build_invalid_tool_call_feedback, build_tool_schema_map, filter_tool_calls,
-    retain_tool_calls_forced_name,
+    retain_tool_calls_forced_name, strict_tool_call_validation_enabled,
 };
 use crate::tools::{Tool, ToolCall, ToolChoice};
 use crate::utils::config::{ReasoningEffort, SamplingParams};
@@ -39,10 +39,19 @@ use tokio::task;
 use tokio::time;
 use uuid::Uuid;
 
+const STABLE_CLAUDE_SETTINGS_FILENAME: &str =
+    "claude-settings-00000000-0000-0000-0000-000000000000.json";
 const STABLE_ANTHROPIC_CCH: &str = "00000";
 
+static CLAUDE_SETTINGS_UUID_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"claude-settings-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.json",
+    )
+    .expect("valid claude-settings UUID regex")
+});
+
 static ANTHROPIC_BILLING_CCH_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?m)^(x-anthropic-billing-header:[^\n]*\bcch=)[^;\s]+")
+    Regex::new(r"(x-anthropic-billing-header:[^\n]*\bcch=)[^;\s]+")
         .expect("valid anthropic billing cch regex")
 });
 
@@ -200,7 +209,17 @@ pub struct ClaudeThinkingConfig {
     pub budget_tokens: Option<usize>,
 }
 
-pub type ClaudeTokenCountRequest = ClaudeMessageRequest;
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClaudeTokenCountRequest {
+    pub model: String,
+    pub messages: Vec<ClaudeMessage>,
+    #[serde(default)]
+    pub system: Option<ClaudeSystem>,
+    #[serde(default)]
+    pub tools: Option<Vec<ClaudeTool>>,
+    #[serde(default, flatten)]
+    pub extra: HashMap<String, Value>,
+}
 
 #[derive(Debug, Serialize)]
 pub struct ClaudeTokenCountResponse {
@@ -624,6 +643,13 @@ fn parse_claude_assistant_output(text: &str) -> ParsedClaudeAssistantOutput {
 }
 
 fn normalize_claude_volatile_text(text: &mut String) -> usize {
+    let mut occurrences = CLAUDE_SETTINGS_UUID_RE.find_iter(text.as_str()).count();
+    if occurrences > 0 {
+        *text = CLAUDE_SETTINGS_UUID_RE
+            .replace_all(text.as_str(), STABLE_CLAUDE_SETTINGS_FILENAME)
+            .into_owned();
+    }
+
     let cch_occurrences = ANTHROPIC_BILLING_CCH_RE
         .captures_iter(text.as_str())
         .count();
@@ -632,23 +658,76 @@ fn normalize_claude_volatile_text(text: &mut String) -> usize {
             .replace_all(text.as_str(), format!("${{1}}{STABLE_ANTHROPIC_CCH}"))
             .into_owned();
     }
-    cch_occurrences
+    occurrences += cch_occurrences;
+    occurrences
 }
 
-// Only the per-request checksum in Claude Code's system billing header
-// is metadata. Paths, schemas, tool arguments and results are model input.
-fn normalize_claude_request_for_prefix_cache(request: &mut ClaudeMessageRequest) -> usize {
-    match request.system.as_mut() {
-        Some(ClaudeSystem::Text(text)) => normalize_claude_volatile_text(text),
-        Some(ClaudeSystem::Blocks(blocks)) => blocks
-            .iter_mut()
-            .map(|block| match block {
-                ClaudeContentBlock::Text { text } => normalize_claude_volatile_text(text),
-                _ => 0,
-            })
-            .sum(),
-        None => 0,
+fn normalize_json_strings(value: &mut Value) -> usize {
+    match value {
+        Value::String(text) => normalize_claude_volatile_text(text),
+        Value::Array(items) => items.iter_mut().map(normalize_json_strings).sum(),
+        Value::Object(map) => map.values_mut().map(normalize_json_strings).sum(),
+        _ => 0,
     }
+}
+
+fn normalize_tool_result_content(content: &mut ClaudeToolResultContent) -> usize {
+    match content {
+        ClaudeToolResultContent::Text(text) => normalize_claude_volatile_text(text),
+        ClaudeToolResultContent::Blocks(blocks) => normalize_content_blocks(blocks),
+    }
+}
+
+fn normalize_content_blocks(blocks: &mut [ClaudeContentBlock]) -> usize {
+    let mut normalized = 0usize;
+    for block in blocks {
+        normalized += match block {
+            ClaudeContentBlock::Text { text } => normalize_claude_volatile_text(text),
+            ClaudeContentBlock::Thinking { thinking, .. } => {
+                normalize_claude_volatile_text(thinking)
+            }
+            ClaudeContentBlock::RedactedThinking { data } => normalize_claude_volatile_text(data),
+            ClaudeContentBlock::ToolUse { input, .. } => normalize_json_strings(input),
+            ClaudeContentBlock::ToolResult { content, .. } => {
+                normalize_tool_result_content(content)
+            }
+            ClaudeContentBlock::Image { .. } => 0,
+        };
+    }
+    normalized
+}
+
+fn normalize_claude_content(content: &mut ClaudeContent) -> usize {
+    match content {
+        ClaudeContent::Text(text) => normalize_claude_volatile_text(text),
+        ClaudeContent::Blocks(blocks) => normalize_content_blocks(blocks),
+    }
+}
+
+fn normalize_claude_system(system: &mut ClaudeSystem) -> usize {
+    match system {
+        ClaudeSystem::Text(text) => normalize_claude_volatile_text(text),
+        ClaudeSystem::Blocks(blocks) => normalize_content_blocks(blocks),
+    }
+}
+
+fn normalize_claude_request_for_prefix_cache(request: &mut ClaudeMessageRequest) -> usize {
+    let mut normalized = 0usize;
+    if let Some(system) = request.system.as_mut() {
+        normalized += normalize_claude_system(system);
+    }
+    for message in &mut request.messages {
+        normalized += normalize_claude_content(&mut message.content);
+    }
+    if let Some(tools) = request.tools.as_mut() {
+        for tool in tools {
+            if let Some(description) = tool.description.as_mut() {
+                normalized += normalize_claude_volatile_text(description);
+            }
+            normalized += normalize_json_strings(&mut tool.input_schema);
+        }
+    }
+    normalized
 }
 
 fn claude_tools_to_tools(tools: &[ClaudeTool]) -> Vec<Tool> {
@@ -683,7 +762,6 @@ fn system_to_chat_message(system: &ClaudeSystem) -> Result<ChatMessage, String> 
         role: "system".to_string(),
         content: Some(content),
         tool_calls: None,
-        phase: None,
         tool_call_id: None,
         reasoning_content: None,
     })
@@ -806,7 +884,6 @@ fn flush_chat_message(
             role: role.to_string(),
             content,
             tool_calls,
-            phase: None,
             tool_call_id: None,
             reasoning_content,
         });
@@ -963,10 +1040,7 @@ fn validate_claude_tool_result_protocol(messages: &[ClaudeMessage]) -> Result<()
 
         for (block_idx, block) in blocks.iter().enumerate() {
             match block {
-                ClaudeContentBlock::ToolUse { id, name, input } => {
-                    if name.trim().is_empty() || !input.is_object() {
-                        return Err(format!("messages[{idx}].content[{block_idx}] tool_use requires a name and object input"));
-                    }
+                ClaudeContentBlock::ToolUse { id, .. } => {
                     if role != "assistant" {
                         return Err(format!(
                             "messages[{idx}].content[{block_idx}] tool_use blocks must be in assistant messages"
@@ -1185,7 +1259,6 @@ fn convert_claude_message(message: &ClaudeMessage) -> Result<Vec<ChatMessage>, S
                             role: "tool".to_string(),
                             content: Some(MessageContentType::PureText(text)),
                             tool_calls: None,
-                            phase: None,
                             tool_call_id: Some(tool_use_id.clone()),
                             reasoning_content: None,
                         });
@@ -2006,45 +2079,6 @@ fn thinking_to_bool(thinking: &Option<ClaudeThinking>) -> Option<bool> {
     }
 }
 
-fn claude_sampling_params(request: &ClaudeMessageRequest, max_tokens: usize) -> SamplingParams {
-    let mut params = SamplingParams::new_with_max_tokens(max_tokens);
-    params.temperature = request.temperature;
-    params.top_k = request.top_k.map(|v| v as isize);
-    params.top_p = request.top_p;
-    // Messages clients opt into thinking blocks. Do not inherit the model's
-    // thinking default and send its internal reasoning as ordinary text.
-    params.thinking = Some(thinking_to_bool(&request.thinking).unwrap_or(false));
-    if let Some(effort) = request
-        .reasoning_effort
-        .as_ref()
-        .map(|value| ReasoningEffort::from_str(value.clone()))
-    {
-        params.thinking = Some(effort.is_enabled());
-        params.reasoning_effort = Some(effort);
-    }
-    params
-}
-
-fn select_claude_tools(
-    data: &ServerData,
-    request: &ClaudeMessageRequest,
-) -> Result<(Vec<Tool>, bool, Option<String>), ClaudeResponder> {
-    let tools = claude_tools_to_tools(request.tools.as_deref().unwrap_or_default());
-    let choice = tool_choice_to_openai(&request.tool_choice);
-    super::server::select_tools(data, Some(&tools), choice.as_ref()).map_err(|message| {
-        ClaudeResponder::Error(
-            ClaudeErrorResponse {
-                response_type: "error",
-                error: ClaudeErrorBody {
-                    error_type: "invalid_request_error".to_string(),
-                    message,
-                },
-            },
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-    })
-}
-
 pub async fn messages(
     State(data): State<Arc<ServerData>>,
     request: Json<ClaudeMessageRequest>,
@@ -2095,19 +2129,96 @@ pub async fn messages(
             .unwrap_or(600),
     );
 
-    let mut params = claude_sampling_params(&request, max_tokens);
-    let anthropic_thinking_enabled = params.thinking == Some(true);
+    let anthropic_thinking = thinking_to_bool(&request.thinking);
+    let anthropic_thinking_enabled = anthropic_thinking == Some(true);
+    let mut params = SamplingParams::new_with_max_tokens(max_tokens);
+    params.temperature = request.temperature;
+    params.top_k = request.top_k.map(|v| v as isize);
+    params.top_p = request.top_p;
+    params.thinking = anthropic_thinking;
+    if let Some(effort) = request
+        .reasoning_effort
+        .as_ref()
+        .map(|value| ReasoningEffort::from_str(value.clone()))
+    {
+        params.thinking = Some(effort.is_enabled());
+        params.reasoning_effort = Some(effort);
+    }
     if let Some(stop_sequences) = &request.stop_sequences {
         if !stop_sequences.is_empty() {
             params.stop_sequences = Some(stop_sequences.clone());
         }
     }
 
-    let (resolved_tools, tool_choice_required, forced_tool_name) =
-        match select_claude_tools(&data, &request) {
-            Ok(selection) => selection,
-            Err(err) => return err,
-        };
+    let request_tools = request.tools.as_deref().unwrap_or_default();
+    let mcp_tools = data
+        .mcp_manager
+        .as_ref()
+        .map(|manager| manager.cached_tools())
+        .unwrap_or_default();
+    let converted_tools = claude_tools_to_tools(request_tools);
+    let mut resolved_tools = if !converted_tools.is_empty() {
+        converted_tools
+    } else {
+        mcp_tools.clone()
+    };
+    let mut forced_tool_name: Option<String> = None;
+    let mut tool_choice_required = false;
+
+    match request.tool_choice.as_ref() {
+        Some(ClaudeToolChoice::None) => {
+            resolved_tools.clear();
+        }
+        Some(ClaudeToolChoice::Tool { name }) => {
+            tool_choice_required = true;
+            forced_tool_name = Some(name.clone());
+        }
+        Some(ClaudeToolChoice::Any) => {
+            tool_choice_required = true;
+        }
+        Some(ClaudeToolChoice::Auto) | None => {}
+    }
+
+    if let Some(name) = forced_tool_name.clone() {
+        let selected = resolved_tools
+            .iter()
+            .find(|tool| tool.function.name == name)
+            .cloned();
+        match selected {
+            Some(tool) => {
+                resolved_tools = vec![tool];
+            }
+            None => {
+                return ClaudeResponder::Error(
+                    ClaudeErrorResponse {
+                        response_type: "error",
+                        error: ClaudeErrorBody {
+                            error_type: "invalid_request_error".to_string(),
+                            message: format!(
+                                "tool_choice requires tool '{}' but it was not provided",
+                                name
+                            ),
+                        },
+                    },
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                );
+            }
+        }
+    }
+
+    if tool_choice_required && resolved_tools.is_empty() {
+        return ClaudeResponder::Error(
+            ClaudeErrorResponse {
+                response_type: "error",
+                error: ClaudeErrorBody {
+                    error_type: "invalid_request_error".to_string(),
+                    message: "tool_choice requires at least one tool but none were provided"
+                        .to_string(),
+                },
+            },
+            StatusCode::UNPROCESSABLE_ENTITY,
+        );
+    }
     let use_claude_thinking_blocks = anthropic_thinking_enabled;
 
     let tool_schemas = Arc::new(build_tool_schema_map(&resolved_tools));
@@ -2116,6 +2227,7 @@ pub async fn messages(
     } else {
         None
     };
+    let _tool_choice = tool_choice_to_openai(&request.tool_choice);
 
     let (model_type, tool_config, engine_config) = {
         let e = data.engine.read();
@@ -2139,12 +2251,7 @@ pub async fn messages(
         e.img_cfg.clone()
     };
 
-    let enable_tool_grammar = super::server::use_tool_grammar(
-        engine_config.enable_tool_grammar,
-        tool_choice_required,
-        &tool_parser_name,
-    );
-    if enable_tool_grammar && !resolved_tools.is_empty() {
+    if engine_config.enable_tool_grammar && !resolved_tools.is_empty() {
         let engine = data.engine.read();
         let model_type = engine.model_type.clone();
         let model_id = model_id.clone();
@@ -2161,7 +2268,7 @@ pub async fn messages(
             forced_tool_name.clone(),
             max_tokens,
             params.reasoning_effort.clone(),
-            enable_tool_grammar,
+            engine_config.enable_tool_grammar,
             &engine.tokenizer,
             &model_type,
             &model_id,
@@ -2169,10 +2276,7 @@ pub async fn messages(
             engine_config.disable_reasoning,
         );
 
-        if params.grammar.is_some()
-            && params.thinking != Some(false)
-            && !guidance_tokens.reasoning_end_ids.is_empty()
-        {
+        if params.grammar.is_some() && !guidance_tokens.reasoning_end_ids.is_empty() {
             params.guidance_reasoning_end_ids = guidance_tokens.reasoning_end_ids.clone();
         }
 
@@ -2385,6 +2489,9 @@ pub async fn messages(
             let use_claude_thinking_stream = anthropic_thinking_enabled;
             let mut thinking_stream =
                 use_claude_thinking_stream.then(ClaudeThinkingStreamEmitter::new);
+            if use_claude_thinking_stream && should_parse_tools {
+                tool_parser.set_detect_tools_in_reasoning(true);
+            }
 
             let mut current_stream = stream;
             'stream: loop {
@@ -2428,10 +2535,7 @@ pub async fn messages(
                                     if text.is_empty() {
                                         continue;
                                     }
-                                    if !tool_parser.in_code_block()
-                                        && !tool_parser.in_reasoning()
-                                        && tool_parser.contains_tool_markup(&text)
-                                    {
+                                    if tool_parser.contains_tool_markup(&text) {
                                         suppressed_tool_markup.push_str(&text);
                                         crate::log_warn!(
                                             "[Seq {}] Suppressing {} tool-markup chars pending final tool parsing",
@@ -2723,13 +2827,33 @@ pub async fn messages(
                                 }
                             }
                             if pending_tool_calls.is_empty() {
-                                let (_, calls) = tool_parser
-                                    .parse_assistant_output(
-                                        tool_parser.accumulated_output(),
-                                        prefilled_reasoning_end.as_deref(),
-                                    )
-                                    .await;
-                                pending_tool_calls.extend(calls);
+                                let accumulated = tool_parser.accumulated_output().to_string();
+                                let reparsed =
+                                    tool_parser.parse_complete_with_fallback(&accumulated).await;
+                                if !reparsed.is_empty() {
+                                    crate::log_warn!(
+                                        "[Seq {}] Recovered {} tool call(s) from full-output fallback parse",
+                                        seq_id,
+                                        reparsed.len()
+                                    );
+                                    pending_tool_calls.extend(reparsed);
+                                } else {
+                                    let stripped =
+                                        tool_parser.accumulated_output_without_reasoning();
+                                    if stripped != accumulated && !stripped.trim().is_empty() {
+                                        let reparsed_stripped = tool_parser
+                                            .parse_complete_with_fallback(&stripped)
+                                            .await;
+                                        if !reparsed_stripped.is_empty() {
+                                            crate::log_warn!(
+                                                "[Seq {}] Recovered {} tool call(s) from reasoning-stripped fallback parse",
+                                                seq_id,
+                                                reparsed_stripped.len()
+                                            );
+                                            pending_tool_calls.extend(reparsed_stripped);
+                                        }
+                                    }
+                                }
                             }
                             if pending_tool_calls.is_empty() && !suppressed_tool_markup.is_empty() {
                                 let safe_suppressed = tool_parser
@@ -2782,46 +2906,57 @@ pub async fn messages(
                             );
                         }
 
-                        let (tool_calls, has_tool_calls, invalid_feedback) =
-                            if pending_tool_calls.is_empty() {
-                                (Vec::new(), false, None)
-                            } else {
-                                let (validated_calls, invalid) = filter_tool_calls(
-                                    &pending_tool_calls,
-                                    stream_tool_schemas.as_ref(),
+                        let (tool_calls, has_tool_calls, invalid_feedback) = if pending_tool_calls
+                            .is_empty()
+                        {
+                            (Vec::new(), false, None)
+                        } else {
+                            let (validated_calls, invalid) = filter_tool_calls(
+                                &pending_tool_calls,
+                                stream_tool_schemas.as_ref(),
+                            );
+                            if !invalid.is_empty() {
+                                crate::log_error!(
+                                    "[Seq {}] Found {} invalid tool call(s): {:?}",
+                                    seq_id,
+                                    invalid.len(),
+                                    invalid
                                 );
-                                if !invalid.is_empty() {
+                            }
+
+                            if !invalid.is_empty() {
+                                log_tool_calls("Invalid", seq_id, &invalid);
+                                if let Some(ref l) = stream_logger {
+                                    l.log_tool_calls("Invalid", &invalid);
+                                }
+                            }
+                            let invalid_feedback = build_invalid_tool_call_feedback(
+                                &invalid,
+                                stream_tool_schemas.as_ref(),
+                                forced_tool_name.as_deref(),
+                            );
+
+                            let (final_tool_calls, invalid_feedback) =
+                                if !invalid.is_empty() && !strict_tool_call_validation_enabled() {
                                     crate::log_error!(
-                                        "[Seq {}] Found {} invalid tool call(s): {:?}",
-                                        seq_id,
-                                        invalid.len(),
-                                        invalid
+                                        "Invalid tool call feedback {:?}",
+                                        invalid_feedback
                                     );
-                                }
-
-                                if !invalid.is_empty() {
-                                    log_tool_calls("Invalid", seq_id, &invalid);
-                                    if let Some(ref l) = stream_logger {
-                                        l.log_tool_calls("Invalid", &invalid);
-                                    }
-                                }
-                                let invalid_feedback = build_invalid_tool_call_feedback(
-                                    &invalid,
-                                    stream_tool_schemas.as_ref(),
-                                    forced_tool_name.as_deref(),
-                                );
-
-                                let final_tool_calls = validated_calls;
-                                if final_tool_calls.is_empty() {
-                                    (Vec::new(), false, invalid_feedback)
+                                    (pending_tool_calls, None)
                                 } else {
-                                    log_tool_calls("Valid", seq_id, &final_tool_calls);
-                                    if let Some(ref l) = stream_logger {
-                                        l.log_tool_calls("Valid", &final_tool_calls);
-                                    }
-                                    (final_tool_calls, true, invalid_feedback)
+                                    (validated_calls, invalid_feedback)
+                                };
+
+                            if final_tool_calls.is_empty() {
+                                (Vec::new(), false, invalid_feedback)
+                            } else {
+                                log_tool_calls("Valid", seq_id, &final_tool_calls);
+                                if let Some(ref l) = stream_logger {
+                                    l.log_tool_calls("Valid", &final_tool_calls);
                                 }
-                            };
+                                (final_tool_calls, true, invalid_feedback)
+                            }
+                        };
 
                         if tool_choice_required && !has_tool_calls {
                             if let Some(ref name) = forced_tool_name {
@@ -3148,8 +3283,6 @@ pub async fn messages(
                 }
             }
         };
-        let prefilled_end =
-            super::parser::detect_prefilled_reasoning_end_marker(&preprocessed[0].prompt);
         let receivers = {
             let mut e = data.engine.write();
             match e.generate_sync(preprocessed, image_data, &logger) {
@@ -3171,28 +3304,22 @@ pub async fn messages(
         if let Some(ref l) = logger {
             l.log_start_response();
         }
-        let results = match LLMEngine::collect_chat_results(
-            receivers,
-            tokenizer,
-            logger.clone(),
-            !resolved_tools.is_empty() || use_claude_thinking_blocks,
-        )
-        .await
-        {
-            Ok(results) => results,
-            Err(err) => {
-                return ClaudeResponder::Error(
-                    ClaudeErrorResponse {
-                        response_type: "error",
-                        error: ClaudeErrorBody {
-                            error_type: "server_error".to_string(),
-                            message: format!("Failed to collect results: {err:?}"),
+        let results =
+            match LLMEngine::collect_sync_results(receivers, tokenizer, logger.clone()).await {
+                Ok(results) => results,
+                Err(err) => {
+                    return ClaudeResponder::Error(
+                        ClaudeErrorResponse {
+                            response_type: "error",
+                            error: ClaudeErrorBody {
+                                error_type: "server_error".to_string(),
+                                message: format!("Failed to collect results: {err:?}"),
+                            },
                         },
-                    },
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                );
-            }
-        };
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                    );
+                }
+            };
 
         let output = match results.into_iter().next() {
             Some(output) => output,
@@ -3217,13 +3344,9 @@ pub async fn messages(
             resolved_tools.clone(),
             enforce_parser.clone(),
         );
-        let (preamble, mut parsed_calls) = if resolved_tools.is_empty() {
-            ("", Vec::new())
-        } else {
-            tool_parser
-                .parse_assistant_output(&output.decode_output, prefilled_end.as_deref())
-                .await
-        };
+        let mut parsed_calls = tool_parser
+            .parse_complete_with_fallback(&output.decode_output)
+            .await;
         let dropped = retain_tool_calls_forced_name(&mut parsed_calls, forced_tool_name.as_deref());
         if dropped > 0 {
             crate::log_warn!(
@@ -3267,32 +3390,37 @@ pub async fn messages(
             }
         }
         let content = if has_tool_calls {
-            // Emit the native envelope only as tool_use blocks, never as a
-            // duplicate text block that a client feeds back on the next turn.
-            let mut blocks = Vec::new();
-            let text = if use_claude_thinking_blocks {
-                let parsed = parse_claude_assistant_output(preamble);
-                blocks.extend(parsed.thinking_blocks.into_iter().map(|block| {
-                    ClaudeContentBlockOut::Thinking {
+            if use_claude_thinking_blocks {
+                let parsed = parse_claude_assistant_output(&output.decode_output);
+                let mut blocks = parsed
+                    .thinking_blocks
+                    .into_iter()
+                    .map(|block| ClaudeContentBlockOut::Thinking {
                         thinking: block.thinking,
                         signature: Some(block.signature),
+                    })
+                    .collect::<Vec<_>>();
+                if !parsed.text.is_empty() {
+                    let safe_text = tool_parser.sanitize_tool_markup_for_display(&parsed.text);
+                    if !safe_text.is_empty() {
+                        blocks.push(ClaudeContentBlockOut::Text { text: safe_text });
                     }
-                }));
-                parsed.text
+                }
+                blocks.extend(tool_calls_to_blocks(&valid_calls));
+                blocks
             } else {
-                preamble.to_owned()
-            };
-            if !text.trim().is_empty() {
-                blocks.push(ClaudeContentBlockOut::Text { text });
+                let safe_text = tool_parser.sanitize_tool_markup_for_display(&output.decode_output);
+                let mut blocks = Vec::new();
+                if !safe_text.is_empty() {
+                    blocks.push(ClaudeContentBlockOut::Text { text: safe_text });
+                }
+                blocks.extend(tool_calls_to_blocks(&valid_calls));
+                blocks
             }
-            blocks.extend(tool_calls_to_blocks(&valid_calls));
-            blocks
         } else {
             let safe_text = if let Some(feedback) = invalid_feedback {
                 feedback
-            } else if !resolved_tools.is_empty()
-                && tool_parser.contains_tool_markup(&output.decode_output)
-            {
+            } else if tool_parser.contains_tool_markup(&output.decode_output) {
                 tool_parser.sanitize_tool_markup_for_display(&output.decode_output)
             } else {
                 output.decode_output.clone()
@@ -3361,7 +3489,23 @@ pub async fn count_tokens(
     State(data): State<Arc<ServerData>>,
     request: Json<ClaudeTokenCountRequest>,
 ) -> ClaudeResponder {
-    let mut message_request = request.0;
+    let request = request.0;
+    let mut message_request = ClaudeMessageRequest {
+        model: request.model.clone(),
+        messages: request.messages.clone(),
+        system: request.system.clone(),
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        stream: None,
+        stop_sequences: None,
+        tools: request.tools.clone(),
+        tool_choice: None,
+        thinking: None,
+        reasoning_effort: None,
+        extra: request.extra.clone(),
+    };
     let normalized = normalize_claude_request_for_prefix_cache(&mut message_request);
     if normalized > 0 {
         crate::log_info!(
@@ -3406,30 +3550,45 @@ pub async fn count_tokens(
         }
     };
 
-    let (tools, _, _) = match select_claude_tools(&data, &message_request) {
-        Ok(selection) => selection,
-        Err(err) => return err,
-    };
-    let params = claude_sampling_params(&message_request, 1);
-    match data
-        .engine
-        .read()
-        .preprocess_one(&params, &messages, &tools, false)
-    {
-        Ok(input) => ClaudeResponder::TokenCount(ClaudeTokenCountResponse {
-            input_tokens: input.token_ids.len(),
-        }),
-        Err(err) => ClaudeResponder::Error(
-            ClaudeErrorResponse {
-                response_type: "error",
-                error: ClaudeErrorBody {
-                    error_type: "server_error".to_string(),
-                    message: format!("Preprocessing failed: {err:?}"),
+    let engine = data.engine.read();
+    let mut template = engine.get_chat_template();
+    template.set_messages(&messages);
+    let prompt = match template.apply_chat_template(&Vec::new(), false) {
+        Ok(prompt) => prompt,
+        Err(err) => {
+            return ClaudeResponder::Error(
+                ClaudeErrorResponse {
+                    response_type: "error",
+                    error: ClaudeErrorBody {
+                        error_type: "server_error".to_string(),
+                        message: format!("Failed to apply chat template: {err:?}"),
+                    },
                 },
-            },
-            StatusCode::INTERNAL_SERVER_ERROR,
-        ),
-    }
+                StatusCode::INTERNAL_SERVER_ERROR,
+            );
+        }
+    };
+
+    let tokenizer = engine.tokenizer.clone();
+    let encoding = match tokenizer.encode(prompt.as_str(), true) {
+        Ok(encoding) => encoding,
+        Err(err) => {
+            return ClaudeResponder::Error(
+                ClaudeErrorResponse {
+                    response_type: "error",
+                    error: ClaudeErrorBody {
+                        error_type: "server_error".to_string(),
+                        message: format!("Tokenization failed: {err:?}"),
+                    },
+                },
+                StatusCode::INTERNAL_SERVER_ERROR,
+            );
+        }
+    };
+
+    ClaudeResponder::TokenCount(ClaudeTokenCountResponse {
+        input_tokens: encoding.get_ids().len(),
+    })
 }
 
 #[cfg(test)]
@@ -3732,15 +3891,6 @@ mod tests {
     }
 
     #[test]
-    fn thinking_is_opt_in_for_messages_and_token_counting() {
-        let request: ClaudeMessageRequest = serde_json::from_value(json!({
-            "model":"test", "messages":[{"role":"user", "content":"Hello"}]
-        }))
-        .unwrap();
-        assert_eq!(claude_sampling_params(&request, 100).thinking, Some(false));
-    }
-
-    #[test]
     fn accepts_thinking_config() {
         let request = ClaudeMessageRequest {
             model: "default".to_string(),
@@ -3891,7 +4041,7 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_only_system_billing_checksum_for_prefix_cache() {
+    fn normalizes_claude_settings_uuid_for_prefix_cache_stability() {
         let mut request = ClaudeMessageRequest {
             model: "default".to_string(),
             messages: vec![ClaudeMessage {
@@ -3950,12 +4100,19 @@ mod tests {
             extra: HashMap::new(),
         };
 
-        let original = serde_json::to_string(&request).unwrap();
-        assert_eq!(normalize_claude_request_for_prefix_cache(&mut request), 1);
-        assert_eq!(
-            serde_json::to_string(&request).unwrap(),
-            original.replace("cch=abcde", "cch=00000")
-        );
+        let normalized = normalize_claude_request_for_prefix_cache(&mut request);
+        assert_eq!(normalized, 7);
+
+        let serialized = serde_json::to_string(&request).unwrap();
+        assert!(serialized.contains(STABLE_CLAUDE_SETTINGS_FILENAME));
+        assert!(serialized.contains("cch=00000"));
+        assert!(!serialized.contains("cch=abcde"));
+        assert!(!serialized.contains("20fc829c-5ec4-43a6-93f9-62663f5517b1"));
+        assert!(!serialized.contains("90a7db64-23ee-477b-b8f3-e97eb1ba1d1f"));
+        assert!(!serialized.contains("d6d53ae3-d79a-4df0-adde-80d87aa3e471"));
+        assert!(!serialized.contains("aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb"));
+        assert!(!serialized.contains("ffffffff-ffff-ffff-ffff-ffffffffffff"));
+        assert!(!serialized.contains("12345678-1234-1234-1234-123456789abc"));
     }
 
     #[test]
