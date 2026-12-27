@@ -251,3 +251,48 @@
 .modelEntry details summary {
   display: block;
 }
+.draftOptions {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 10px;
+  padding: 10px 12px;
+  color: var(--muted);
+  background: var(--light);
+  border-radius: 10px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.draftOptions strong {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.draftOptions svg {
+  width: 15px;
+  height: 15px;
+}
+.draftName {
+  min-width: 0;
+  flex: 1 1 185px;
+}
+.draftName b {
+  display: block;
+  font-size: 13px;
+  color: var(--fg);
+  margin-bottom: 3px;
+}
+.draftOptions button {
+  white-space: normal;
+}
+.modelEntry:has(.draftOptions) > div {
+  flex: 1;
+}
+@media (max-width: 600px) {
+  .modelEntry:has(.draftOptions) > div,
+  .draftOptions button {
+    width: 100%;
+  }
+}

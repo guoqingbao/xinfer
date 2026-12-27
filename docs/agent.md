@@ -29,6 +29,10 @@ Open **Settings → Inference server** to restart or stop the server. Confirm th
 
 **Model library** scans the local Hugging Face hub cache, including cached snapshots and their linked files. The search path follows `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, then `HF_HOME/hub`, with the usual default of `~/.cache/huggingface/hub` on Linux and macOS. Choose **Add model cache folder** for a trusted absolute path on the server. The library checks the folder and its immediate subfolders. Add a deeper directory directly if needed. Removing a folder only removes its saved scan location. Use **Rescan models** after changing files or GPU workloads.
 
+**DFlash2** drafts appear alongside matching Qwen3.5, Qwen3-VL and Qwen4 targets. Discovery checks the model family, hidden size, vocabulary and target layers. Keep the Qwen version in the draft folder name if the checkpoint does not identify its target. For a directly launched local model, xInfer also checks adjacent folders with `dflash` in their names. Older DFlash checkpoints appear with an explanation and cannot be enabled.
+
+If the active model has a compatible draft, choose **Restart with DFlash2** to keep the target and GPU placement and use the draft’s default proposal count. For another target, choose **Switch with DFlash2**. Review both paths and the GPUs before confirming. The server checks the draft and available memory again. **DFlash2 active** shows the configured draft when acceleration is already enabled.
+
 Expand **Model details** to check the architecture, disk size, path and planned GPU placement. The support check uses architecture, quantization, build features and required files. It cannot verify every tensor or tokenizer without loading the model. Model discovery never downloads weights.
 
 * **Fits on** compares estimated GPU weights against CUDA device capacity or the Metal recommended working set. It includes a reserve of 10% of each shard or 2 GiB per GPU, whichever is larger. Qwen4 safetensors estimates exclude CPU-backed n-gram tables. NCCL builds can split weights across compatible GPUs.

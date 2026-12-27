@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import {
   Box,
+  Zap,
   Cpu,
   Folder,
   FolderPlus,
@@ -67,6 +68,52 @@ function Capacity({ gpus, metal }) {
     </div>
   )
 }
+function DraftOptions({ model, choose, busy }) {
+  const t = useT()
+  if (!model?.drafts?.length) return null
+  return (
+    <div className="draftOptions">
+      <strong>
+        <Zap />
+        {model.drafts.some((draft) => draft.devices.length)
+          ? t('DFlash2 available', '可用 DFlash2 加速')
+          : t('Matching DFlash2 draft', '匹配的 DFlash2 草稿模型')}
+      </strong>
+      {model.drafts.map((draft) => (
+        <div key={draft.id} className="modelLine">
+          <div className="draftName">
+            <b title={draft.path}>{draft.name}</b>
+            <div>
+              {size(draft.bytes)} ·{' '}
+              {t(`Up to ${draft.proposals} draft tokens`, `最多预测 ${draft.proposals} 个 token`)}
+            </div>
+            {!draft.devices.length && (
+              <div>
+                {t(
+                  'Unavailable with current memory or server settings',
+                  '当前显存或服务配置不允许启用',
+                )}
+              </div>
+            )}
+          </div>
+          {!!draft.devices.length && (
+            <button
+              className={model.current ? 'primary' : 'secondary'}
+              disabled={busy}
+              onClick={() => choose({ action: 'switch', model, draft })}
+            >
+              {model.current ? <RotateCw /> : <ArrowRightLeft />}
+              {model.current
+                ? t('Restart with DFlash2', '重启并启用 DFlash2')
+                : t('Switch with DFlash2', '切换并启用 DFlash2')}
+            </button>
+          )}
+        </div>
+      ))}
+    </div>
+  )
+}
+
 function Entry({ model: m, choose, busy }) {
   const t = useT()
   const required = m.required
@@ -75,6 +122,9 @@ function Entry({ model: m, choose, busy }) {
       ? t('Does not fit', '容量不足')
       : t('Size unknown', '大小未知')
   const reason = {
+    'Requires a DFlash2 checkpoint': '此版本仅支持 DFlash2 草稿模型',
+    'Incomplete draft configuration': '草稿模型配置不完整',
+    'No matching target in the library': '模型库中没有匹配的主模型',
     'Missing tokenizer': '缺少分词器',
     'Unsupported architecture': '不支持的架构',
     'Missing or incomplete weights': '权重缺失或不完整',
@@ -92,16 +142,22 @@ function Entry({ model: m, choose, busy }) {
         <div className="modelTitle">
           <b>{m.name}</b>
           <span className={'modelBadge ' + (m.supported ? 'valid' : '')}>
-            {m.supported ? t('Supported', '支持') : t('Unsupported', '不支持')}
+            {m.draft_kind
+              ? t(m.draft_kind + ' draft', m.draft_kind + ' 草稿模型')
+              : m.supported
+                ? t('Supported', '支持')
+                : t('Unsupported', '不支持')}
           </span>
           {m.current && <span className="modelBadge liveModel">{t('Active', '运行中')}</span>}
         </div>
         <div className="modelFacts">
           <b>{m.format.replace('Unquantized', t('Unquantized', '未量化'))}</b>
-          <span>
-            {size(m.gpu_bytes)} {t('GPU weights', 'GPU 权重')}
-          </span>
-          <span>{required}</span>
+          {!!m.gpu_bytes && (
+            <span>
+              {size(m.gpu_bytes)} {t('GPU weights', 'GPU 权重')}
+            </span>
+          )}
+          {!m.draft_kind && <span>{required}</span>}
         </div>
         {m.reason ? (
           <small>{t(m.reason, reason || m.reason)}</small>
@@ -121,6 +177,7 @@ function Entry({ model: m, choose, busy }) {
           {m.devices.length > 0 && <div>{gpuIds(m.devices)}</div>}
           <code>{m.path}</code>
         </details>
+        {!m.current && <DraftOptions model={m} choose={choose} busy={busy} />}
       </div>
       {m.devices.length > 0 && (
         <button
@@ -168,11 +225,17 @@ export function ServerSettings({ db, notify }) {
     scan()
   }, [db.instance])
   const action = pending?.action,
-    model = pending?.model
+    model = pending?.model,
+    draft = pending?.draft,
+    current = data?.models.find((m) => m.current)
   const labels = {
     stop: t('Stop server', '停止服务'),
     restart: t('Restart server', '重启服务'),
-    switch: t('Switch model', '切换模型'),
+    switch: draft
+      ? model.current
+        ? t('Restart with DFlash2', '重启并启用 DFlash2')
+        : t('Switch with DFlash2', '切换并启用 DFlash2')
+      : t('Switch model', '切换模型'),
   }
   async function confirm() {
     setBusy(true)
@@ -182,7 +245,8 @@ export function ServerSettings({ db, notify }) {
         action,
         instance: db.instance,
         model: model?.id,
-        devices: model?.devices,
+        draft: draft?.id,
+        devices: draft?.devices ?? model?.devices,
       })
       setStatus(action)
       ask(null)
@@ -194,8 +258,18 @@ export function ServerSettings({ db, notify }) {
   }
   const list = data?.models.filter(
     (m) =>
-      (!eligible || m.devices.length) &&
-      [m.name, m.path, m.format, m.arch].join(' ').toLowerCase().includes(query.trim().toLowerCase()),
+      (!eligible || m.devices.length || m.drafts?.some((d) => d.devices.length)) &&
+      [
+        m.name,
+        m.path,
+        m.format,
+        m.arch,
+        m.draft_kind,
+        ...(m.drafts || []).flatMap((d) => ['DFlash2', d.name, d.path]),
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(query.trim().toLowerCase()),
   )
   const disabled = !db.managed || !!status
   return (
@@ -229,6 +303,17 @@ export function ServerSettings({ db, notify }) {
             </button>
           </div>
         </div>
+        {data?.active_draft ? (
+          <div className="draftOptions">
+            <strong>
+              <Zap />
+              {t('DFlash2 active', 'DFlash2 已启用')}
+            </strong>
+            <code>{data.active_draft}</code>
+          </div>
+        ) : (
+          <DraftOptions model={current} choose={ask} busy={busy || disabled || !!pending} />
+        )}
         {status ? (
           <div className="note" role="status">
             {status === 'stop' ? (
@@ -261,7 +346,11 @@ export function ServerSettings({ db, notify }) {
           {t('Model library', '模型库')} {data && <small>· {data.models.length}</small>}
         </h3>
         <div className="inline">
-          <IconButton disabled={busy} title={t('Rescan models', '重新扫描模型')} onClick={() => scan()}>
+          <IconButton
+            disabled={busy}
+            title={t('Rescan models', '重新扫描模型')}
+            onClick={() => scan()}
+          >
             <RefreshCw className={busy && !status ? 'spin' : ''} />
           </IconButton>
           <button className="secondary" disabled={busy} onClick={() => add(!adding)}>
@@ -355,14 +444,19 @@ export function ServerSettings({ db, notify }) {
             )}
             {!data.single_node && (
               <div className="note">
-                {t('Switching is available on single-node servers only.', '仅单节点服务支持模型切换。')}
+                {t(
+                  'Switching is available on single-node servers only.',
+                  '仅单节点服务支持模型切换。',
+                )}
               </div>
             )}
             <div className="modelResults">
               {list.map((m) => (
                 <Entry key={m.id} model={m} busy={busy || disabled} choose={ask} />
               ))}
-              {!list.length && <div className="note">{t('No matching models', '没有匹配的模型')}</div>}
+              {!list.length && (
+                <div className="note">{t('No matching models', '没有匹配的模型')}</div>
+              )}
             </div>
           </>
         )}
@@ -387,15 +481,25 @@ export function ServerSettings({ db, notify }) {
                   'Stop inference, chat and the agent workspace? You’ll need to start xInfer again from the terminal.',
                   '确定停止推理、聊天和智能体工作区吗？需要在终端中重新启动 xInfer。',
                 )
-              : action === 'restart'
-                ? t(
-                    'Stop the current server and restart with the same model and settings?',
-                    '确定停止当前服务并使用相同的模型和配置重启吗？',
-                  )
-                : t(
-                    'Stop the current model and restart the server with the selected model?',
-                    '确定停止当前模型并使用所选模型重启服务吗？',
-                  )}
+              : draft
+                ? model.current
+                  ? t(
+                      'Restart the current model with this draft? Your other launch settings will be preserved.',
+                      '使用此草稿模型重启当前模型？其他启动设置将保留。',
+                    )
+                  : t(
+                      'Switch to this model and enable the selected DFlash2 draft?',
+                      '切换到此模型并启用所选 DFlash2 草稿模型？',
+                    )
+                : action === 'restart'
+                  ? t(
+                      'Stop the current server and restart with the same model and settings?',
+                      '确定停止当前服务并使用相同的模型和配置重启吗？',
+                    )
+                  : t(
+                      'Stop the current model and restart the server with the selected model?',
+                      '确定停止当前模型并使用所选模型重启服务吗？',
+                    )}
           </div>
           <div className="note">
             {db.model}
@@ -406,9 +510,17 @@ export function ServerSettings({ db, notify }) {
                   → {model.name} · {model.format}
                 </strong>
                 <br />
-                {gpuIds(model.devices)}
+                {gpuIds(draft?.devices ?? model.devices)}
                 <br />
                 <code>{model.path}</code>
+                {draft && (
+                  <>
+                    <br />
+                    <strong>DFlash2 · {draft.name}</strong>
+                    <br />
+                    <code>{draft.path}</code>
+                  </>
+                )}
               </>
             )}
           </div>

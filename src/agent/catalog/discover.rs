@@ -101,7 +101,7 @@ fn ple_bytes(p: &Path) -> Result<u64> {
 }
 
 fn safetensors(m: &mut Model) -> Result<()> {
-    let p = &m.path;
+    let p = m.path.clone();
     let config = json_file(&p.join("config.json")).context("Missing or invalid config.json")?;
     let text = &config["text_config"];
     m.arch = config["architectures"][0]
@@ -113,6 +113,18 @@ fn safetensors(m: &mut Model) -> Result<()> {
         .as_u64()
         .or(config["num_attention_heads"].as_u64())
         .unwrap_or(0) as usize;
+    let dim = |field: &str| {
+        text[field]
+            .as_u64()
+            .or_else(|| config[field].as_u64())
+            .unwrap_or(0) as usize
+    };
+    m.shape = draft::Shape {
+        hidden: dim("hidden_size"),
+        layers: dim("num_hidden_layers"),
+        vocab: dim("vocab_size"),
+    };
+    let draft_result = draft::inspect(m, &config);
     let (format, ok) = quant(&config);
     m.format = format;
     let index = p.join("model.safetensors.index.json");
@@ -156,6 +168,9 @@ fn safetensors(m: &mut Model) -> Result<()> {
     );
     m.gpu_bytes = m.bytes.saturating_sub(cpu);
     ensure!(ok, "Unsupported quantization for this build");
+    if m.draft_kind.is_some() {
+        return draft_result;
+    }
     ensure!(
         ["tokenizer.json", "tokenizer-compat/tokenizer.json"]
             .iter()
@@ -221,6 +236,7 @@ fn gguf(m: &mut Model, parts: &[PathBuf]) -> Result<()> {
         "Invalid GGUF header"
     );
     let mut ftype = None;
+    let mut nextn = 0;
     let count = u64le(&mut r)?;
     for _ in 0..count.min(4096) {
         let key = string(&mut r)?;
@@ -229,17 +245,41 @@ fn gguf(m: &mut Model, parts: &[PathBuf]) -> Result<()> {
             ("general.architecture", 8) => m.arch = canonical_gguf_arch(&string(&mut r)?),
             ("general.file_type", 4) => ftype = Some(u32le(&mut r)?),
             (_, 4) if key.ends_with(".attention.head_count") => m.heads = u32le(&mut r)? as usize,
+            (_, 4) if key.ends_with(".embedding_length") => {
+                m.shape.hidden = u32le(&mut r)? as usize
+            }
+            (_, 4) if key.ends_with(".block_count") => m.shape.layers = u32le(&mut r)? as usize,
+            (_, 4) if key.ends_with(".nextn_predict_layers") => nextn = u32le(&mut r)? as usize,
+            (_, 4) if key.ends_with(".vocab_size") => m.shape.vocab = u32le(&mut r)? as usize,
             (_, 9) => {
                 let element = u32le(&mut r)?;
                 let n = u64le(&mut r)?;
+                if key == "tokenizer.ggml.tokens" {
+                    m.shape.vocab = n as usize;
+                    // A large vocabulary is often the last metadata field we need.
+                    if !m.arch.is_empty()
+                        && ftype.is_some()
+                        && m.heads > 0
+                        && m.shape.layers > 0
+                        && m.shape.hidden > 0
+                    {
+                        break;
+                    }
+                }
                 skip(&mut r, element, n)?
             }
             _ => skip(&mut r, ty, 1)?,
         }
-        if !m.arch.is_empty() && ftype.is_some() && m.heads > 0 {
+        if !m.arch.is_empty()
+            && ftype.is_some()
+            && m.heads > 0
+            && (!m.arch.starts_with("Qwen")
+                || (m.shape.vocab > 0 && m.shape.layers > 0 && m.shape.hidden > 0))
+        {
             break;
         }
     }
+    m.shape.layers = m.shape.layers.saturating_sub(nextn);
     let kind = match ftype.unwrap_or(u32::MAX) {
         0 => "F32",
         1 => "F16",
@@ -307,7 +347,9 @@ fn inspect(path: PathBuf, parts: Option<Vec<PathBuf>>) -> Model {
         None => safetensors(&mut m),
     };
     let tokenizer = tokenizers::Tokenizer::new(tokenizers::models::bpe::BPE::default());
-    m.reason = if !m.arch.is_empty() && get_arch_rope(&tokenizer, m.arch.clone()).is_err() {
+    m.reason = if m.draft_kind.is_some() {
+        result.err().map(|e| e.to_string())
+    } else if !m.arch.is_empty() && get_arch_rope(&tokenizer, m.arch.clone()).is_err() {
         Some("Unsupported architecture".into())
     } else if let Err(e) = result {
         Some(e.to_string())
@@ -316,11 +358,58 @@ fn inspect(path: PathBuf, parts: Option<Vec<PathBuf>>) -> Model {
     } else {
         None
     };
-    m.supported = m.reason.is_none();
+    m.supported = m.reason.is_none() && m.draft_kind.is_none();
     let mut h = DefaultHasher::new();
     (&m.path, &m.arch, &m.format, m.bytes).hash(&mut h);
     m.id = format!("{:016x}", h.finish());
     m
+}
+
+// A directly launched target may live outside the configured library. Include
+// it and only DFlash sibling folders, without registering its entire parent.
+pub(super) fn scan_current(roots: Vec<PathBuf>, current: Option<PathBuf>) -> (Vec<Model>, bool) {
+    let Some(path) = current else {
+        return scan(roots);
+    };
+    let (mut models, mut truncated) = scan(roots);
+    if !models
+        .iter()
+        .any(|m| m.path.canonicalize().ok().as_ref() == Some(&path))
+    {
+        let parts = path.is_file().then(|| vec![path.clone()]);
+        models.push(inspect(path.clone(), parts));
+    }
+    // GGUF checkpoints can sit beside the draft or in their own subdirectory.
+    let levels = if path.is_file() { 2 } else { 1 };
+    for parent in path
+        .ancestors()
+        .skip(1)
+        .take(levels)
+        .filter(|p| p.parent().is_some())
+    {
+        if let Ok(entries) = fs::read_dir(parent) {
+            for e in entries.take(8192).flatten() {
+                if models.len() >= 512 {
+                    truncated = true;
+                    break;
+                }
+                if e.file_type().is_ok_and(|ty| ty.is_dir())
+                    && e.file_name()
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains("dflash")
+                    && !models.iter().any(|m| m.path == e.path())
+                    && e.path().join("config.json").is_file()
+                {
+                    let draft = inspect(e.path(), None);
+                    if draft.draft_kind.is_some() {
+                        models.push(draft);
+                    }
+                }
+            }
+        }
+    }
+    (models, truncated)
 }
 
 pub(super) fn scan(roots: Vec<PathBuf>) -> (Vec<Model>, bool) {
@@ -475,11 +564,15 @@ mod tests {
         let mut data = b"GGUF".to_vec();
         data.extend(3u32.to_le_bytes());
         data.extend(1u64.to_le_bytes());
-        data.extend(3u64.to_le_bytes());
+        data.extend(7u64.to_le_bytes());
         for (key, val) in [
             ("general.architecture", None),
             ("general.file_type", Some(25u32)),
             ("qwen35.attention.head_count", Some(16)),
+            ("qwen35.embedding_length", Some(2048)),
+            ("qwen35.block_count", Some(41)),
+            ("qwen35.nextn_predict_layers", Some(1)),
+            ("qwen35.vocab_size", Some(248320)),
         ] {
             data.extend((key.len() as u64).to_le_bytes());
             data.extend(key.as_bytes());
@@ -499,6 +592,9 @@ mod tests {
         let (v, _) = scan(vec![root.clone()]);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].format, "GGUF · IQ4_NL");
+        assert_eq!(v[0].shape.hidden, 2048);
+        assert_eq!(v[0].shape.layers, 40);
+        assert_eq!(v[0].shape.vocab, 248320);
         assert_eq!(v[0].gpu_bytes, 2 * data.len() as u64);
         assert!(v[0].supported);
         fs::remove_dir_all(root)?;
