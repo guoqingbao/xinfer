@@ -441,14 +441,29 @@ fn prune(tok: &tokenizers::Tokenizer, history: &[Value]) -> Result<Option<Vec<Va
     Ok((removed >= 20_000).then_some(pruned))
 }
 
+fn continue_request(body: &mut Value) {
+    let feedback = "The previous response was interrupted. Continue the original task from the last received text and completed tool results. Do not repeat earlier prose or completed actions. No tool call from the interrupted response ran. If a tool call was cut off, issue a complete smaller call now, splitting large edits into separate steps. Follow the current tool permissions.";
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":feedback}));
+}
+
 pub(super) async fn prepare(
     app: &App,
     s: &Session,
     messages: &mut Vec<Value>,
     tools: &[Value],
     next: NextStep,
+    retrying: bool,
 ) -> Result<(Value, bool)> {
-    let request = |history: &[Value]| request(&app.model, s.thinking, history, tools, next);
+    let request = |history: &[Value]| {
+        let mut body = request(&app.model, s.thinking, history, tools, next);
+        if retrying {
+            continue_request(&mut body);
+        }
+        body
+    };
     let mut body = request(messages);
     let before = tokens(app, &body)?;
     let trigger = threshold(app.limit, s.compact_percent);
@@ -581,6 +596,64 @@ mod tests {
         let user = json!({"role":"user","content":"Print the working directory"});
         db.event("one", "user", user.clone())?;
         Ok((db, vec![user]))
+    }
+
+    #[tokio::test]
+    async fn timeout_keeps_text_and_retries_without_unfinished_tools() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut buf = [0; 4096];
+            stream.read(&mut buf).await?;
+            let delta = json!({"content":"First part ✓","tool_calls":[
+                {"id":"never-run","function":{"name":"run","arguments":"{}"}}
+            ]});
+            let data = json!({"id":"seq-9","choices":[{"delta":delta}]});
+            let partial = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {data}\n\n"
+            );
+            stream.write_all(partial.as_bytes()).await?;
+            // Keep the socket open without a finish reason or a [DONE] event.
+            stream.read_to_end(&mut Vec::new()).await?;
+            Ok::<_, std::io::Error>(())
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .read_timeout(Duration::from_millis(250))
+            .build()?
+            .get(url)
+            .send()
+            .await?;
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            receive(response, None, true, |_| None),
+        )
+        .await?;
+        let interrupted = result.unwrap_err().downcast::<Interrupted>()?;
+        server.abort();
+        let (db, mut messages) = test_turn()?;
+        interrupted.save(&db, "one", &mut messages)?;
+        assert_eq!(db.history("one")?, messages);
+        assert_eq!(
+            messages[1],
+            json!({"role":"assistant","phase":"commentary","content":"First part ✓"})
+        );
+        let tools = executor::tools(true, true, false);
+        for step in [NextStep::Continue, NextStep::WrapUp] {
+            let mut body = request("model", false, &messages, &tools, step);
+            continue_request(&mut body);
+            assert_eq!(body["messages"][1], messages[1]);
+            let last = body["messages"].as_array().unwrap().last().unwrap();
+            assert!(last["content"].as_str().unwrap().contains("interrupted"));
+            assert_eq!(body["tool_choice"] == "none", step == NextStep::WrapUp);
+            assert!(!body.to_string().contains("never-run"));
+            let req: ChatCompletionRequest = serde_json::from_value(body)?;
+            build_messages_and_images(&req.messages, None)?;
+        }
+        assert_eq!(db.events_before("one", 0)?.0.len(), 2);
+        Ok(())
     }
 
     #[test]

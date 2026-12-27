@@ -210,7 +210,9 @@ impl Prepared {
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(600))
+                // A streamed generation can outlive any single read.
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(turn::INFERENCE_IDLE)
                 .build()?,
             jobs: Mutex::new(HashMap::new()),
             sharing: AsyncMutex::new(None),

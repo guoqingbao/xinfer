@@ -579,6 +579,7 @@ async fn turn(
     let mut step = 0u64;
     let mut work = harness::Work::default();
     let mut reminder = None;
+    let mut retry = None;
     loop {
         if let Some(text) = instruction.take().or_else(|| pending.try_recv().ok()) {
             let msg = json!({"role":"user","content":text});
@@ -588,30 +589,37 @@ async fn turn(
             progress = Progress::default();
             work = harness::Work::default();
             reminder = None;
+            retry = None;
         }
         if let Some(job) = app.jobs.lock().get_mut(&s.id) {
             job.status = "thinking".into();
             job.partial.clear();
             job.decode = None;
         }
-        let next = match progress.next_step(s.max_continuous_tool_calls) {
-            NextStep::WrapUp => {
-                let recovery = work.recover();
-                if recovery != NextStep::WrapUp {
-                    progress.stalled = 0;
-                }
-                recovery
-            }
-            NextStep::Continue => reminder.take().unwrap_or_else(|| {
-                if work.checkpoint() {
-                    NextStep::Refocus
-                } else {
-                    NextStep::Continue
-                }
-            }),
-            other => other,
-        };
-        let (body, compacted) = compact::prepare(app, s, &mut messages, &tools, next).await?;
+        // A continuation keeps the original tool policy and progress counters.
+        let retrying = retry.is_some();
+        let next =
+            retry
+                .take()
+                .unwrap_or_else(|| match progress.next_step(s.max_continuous_tool_calls) {
+                    NextStep::WrapUp => {
+                        let recovery = work.recover();
+                        if recovery != NextStep::WrapUp {
+                            progress.stalled = 0;
+                        }
+                        recovery
+                    }
+                    NextStep::Continue => reminder.take().unwrap_or_else(|| {
+                        if work.checkpoint() {
+                            NextStep::Refocus
+                        } else {
+                            NextStep::Continue
+                        }
+                    }),
+                    other => other,
+                });
+        let (body, compacted) =
+            compact::prepare(app, s, &mut messages, &tools, next, retrying).await?;
         if compacted {
             counts.clear();
             // Previously visible results may only exist as excerpts now.
@@ -634,10 +642,31 @@ async fn turn(
             },
             &mut counts,
         )?;
-        let (assistant, usage, finish) = tokio::select! {
+        let result = tokio::select! {
             biased;
             Some(text)=pending.recv()=>{instruction=Some(text); continue}
-            response=generate(app,Some(&s.id),body)=>response?,
+            response=generate(app,Some(&s.id),body)=>response,
+        };
+        let (assistant, usage, finish) = match result {
+            Ok(complete) => complete,
+            Err(err) => {
+                let interrupted = err.downcast::<Interrupted>()?;
+                if let Some(job) = app.jobs.lock().get_mut(&s.id) {
+                    job.partial.clear();
+                    job.decode = None;
+                }
+                interrupted.save(&app.db, &s.id, &mut messages)?;
+                ensure!(
+                    !retrying,
+                    "Model stream interrupted again during continuation. Received text was saved."
+                );
+                app.rec.log(
+                    "agent",
+                    format!("{} · model stream interrupted, continuing", s.id),
+                );
+                retry = Some(next);
+                continue;
+            }
         };
         let calls = assistant["tool_calls"]
             .as_array()
@@ -822,11 +851,65 @@ async fn turn(
     }
 }
 
+pub(super) const INFERENCE_IDLE: Duration = Duration::from_secs(600);
+
+// Only assistant text can cross a broken stream boundary. Tool deltas are
+// executable only after a complete, validated response with a finish reason.
+#[derive(Debug, thiserror::Error)]
+#[error("Model stream interrupted")]
+struct Interrupted(String);
+
+impl Interrupted {
+    fn save(self, db: &Store, id: &str, messages: &mut Vec<Value>) -> Result<()> {
+        if !self.0.trim().is_empty() {
+            let partial = json!({"role":"assistant","phase":"commentary","content":self.0});
+            db.event(id, "assistant", partial.clone())?;
+            messages.push(partial);
+        }
+        Ok(())
+    }
+}
+
+// SSE keep-alive comments prove the connection is open, not that the model
+// is making progress. A buffered tool call may only advance the engine counter.
+struct StreamActivity {
+    last: tokio::time::Instant,
+    sampled: tokio::time::Instant,
+    tokens: usize,
+}
+impl StreamActivity {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            last: now,
+            sampled: now,
+            tokens: 0,
+        }
+    }
+
+    fn stalled(
+        &mut self,
+        now: tokio::time::Instant,
+        sample: impl FnOnce() -> Option<usize>,
+    ) -> bool {
+        if now.duration_since(self.sampled.max(self.last)) >= Duration::from_secs(5) {
+            self.sampled = now;
+            if let Some(tokens) = sample().filter(|&n| n > self.tokens) {
+                self.tokens = tokens;
+                self.last = now;
+            }
+        }
+        now.duration_since(self.last) >= INFERENCE_IDLE
+    }
+}
+
 // xInfer normalizes each model's native tool syntax into a complete indexed
 // OpenAI tool delta followed by a finish chunk and an optional usage chunk.
 async fn generate(app: &App, id: Option<&str>, body: Value) -> Result<(Value, Value, String)> {
     let stream_text = body["tool_choice"] != "none";
-    let mut res = app.client.post(&app.api).json(&body).send().await?;
+    let res = match app.client.post(&app.api).json(&body).send().await {
+        Err(e) if e.is_timeout() => return Err(Interrupted(String::new()).into()),
+        result => result?,
+    };
     if !res.status().is_success() {
         anyhow::bail!(
             "Inference {}: {}",
@@ -834,13 +917,35 @@ async fn generate(app: &App, id: Option<&str>, body: Value) -> Result<(Value, Va
             executor::clip(res.text().await?, 1200)
         );
     }
+    receive(res, id.map(|id| (app, id)), stream_text, |seq| {
+        app.engine
+            .try_read()?
+            .agent_decode_progress(seq, now() as usize)
+            .map(|(tokens, _)| tokens)
+    })
+    .await
+}
+
+async fn receive(
+    mut res: reqwest::Response,
+    session: Option<(&App, &str)>,
+    stream_text: bool,
+    decoded: impl Fn(usize) -> Option<usize>,
+) -> Result<(Value, Value, String)> {
     let mut queue = Vec::new();
     let mut content = String::new();
     let mut calls = Vec::new();
     let mut finish = None;
     let mut usage = Value::Null;
-    let mut attached = false;
-    while let Some(bytes) = res.chunk().await? {
+    let mut seq = None;
+    let mut activity = StreamActivity::new(tokio::time::Instant::now());
+    'stream: loop {
+        let bytes = match res.chunk().await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(e) if e.is_timeout() || e.is_body() || e.is_decode() => break,
+            Err(e) => return Err(e.into()),
+        };
         queue.extend_from_slice(&bytes);
         ensure!(queue.len() <= 2 * 1024 * 1024, "Inference event too large");
         while let Some(i) = queue.iter().position(|v| *v == b'\n') {
@@ -850,21 +955,21 @@ async fn generate(app: &App, id: Option<&str>, body: Value) -> Result<(Value, Va
             };
             let text = text.trim();
             if text == "[DONE]" {
-                break;
+                break 'stream;
             }
             let chunk: Value = serde_json::from_str(text)?;
+            activity.last = tokio::time::Instant::now();
             // The opening role chunk identifies the request before prefill,
             // including steps that only emit reasoning or a buffered tool call.
-            if let Some(id) = id.filter(|_| !attached) {
-                if let Some(seq) = chunk["id"]
+            if seq.is_none() {
+                seq = chunk["id"]
                     .as_str()
                     .and_then(|s| s.strip_prefix("seq-"))
-                    .and_then(|s| s.parse().ok())
-                {
+                    .and_then(|s| s.parse().ok());
+                if let (Some((app, id)), Some(seq)) = (session, seq) {
                     if let Some(j) = app.jobs.lock().get_mut(id) {
                         j.decode = Some(metrics::Decode::new(seq));
                     }
-                    attached = true;
                 }
             }
             if chunk["usage"].is_object() {
@@ -878,7 +983,7 @@ async fn generate(app: &App, id: Option<&str>, body: Value) -> Result<(Value, Va
             let delta = &choice["delta"];
             if let Some(token) = delta["content"].as_str() {
                 content.push_str(token);
-                if let Some(id) = id.filter(|_| stream_text) {
+                if let Some((app, id)) = session.filter(|_| stream_text) {
                     if let Some(j) = app.jobs.lock().get_mut(id) {
                         // Hold a possible standalone tool envelope until the
                         // stream resolves it as a structured call or text.
@@ -902,12 +1007,17 @@ async fn generate(app: &App, id: Option<&str>, body: Value) -> Result<(Value, Va
                 finish = Some(v.to_string());
             }
         }
+        if activity.stalled(tokio::time::Instant::now(), || seq.and_then(&decoded)) {
+            break;
+        }
     }
+    let Some(finish) = finish else {
+        return Err(Interrupted(content).into());
+    };
     let mut msg = json!({"role":"assistant","content":content});
     if !calls.is_empty() {
         msg["tool_calls"] = json!(calls);
     }
-    let finish = finish.context("Interrupted model stream")?;
     // Local chat templates generally don't emit Responses metadata. Only
     // classify complete assistant text, never calls, tool results or reasoning.
     if !content.trim().is_empty() {
@@ -923,6 +1033,25 @@ async fn generate(app: &App, id: Option<&str>, body: Value) -> Result<(Value, Va
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_generation_progress_extends_the_idle_window() {
+        let start = tokio::time::Instant::now();
+        let mut activity = StreamActivity::new(start);
+        let mut now = start;
+        // A long tool invocation can be entirely buffered by the API server.
+        for n in 1..=150 {
+            now += Duration::from_secs(5);
+            assert!(!activity.stalled(now, || Some(n)));
+        }
+        assert!(now - start > INFERENCE_IDLE);
+        // Keep-alives with an unchanged token counter cannot mask a stall.
+        assert!(activity.stalled(now + INFERENCE_IDLE, || Some(150)));
+        let mut text = StreamActivity::new(start);
+        text.last = start + INFERENCE_IDLE - Duration::from_secs(1);
+        assert!(!text.stalled(start + INFERENCE_IDLE, || None));
+        assert!(text.stalled(text.last + INFERENCE_IDLE, || None));
+    }
+
     #[test]
     fn tool_requests_are_distinct_from_explanations() {
         assert!(bare_invocation(
