@@ -20,7 +20,7 @@ import {
   LoaderCircle,
   Server,
 } from 'lucide-react'
-import { api, useT, IconButton, CopyButton, Modal, Changes, Diff, short, num, pct, base } from './lib'
+import { api, useT, IconButton, CopyButton, Modal, Changes, RevisionKind, Diff, short, num, pct, base } from './lib'
 
 export function Bar({ items, className = '' }) {
   return (
@@ -172,10 +172,15 @@ export function Review({ revision, close }) {
       <div className="row diffhead">
         <FileCode2 />
         <strong>{revision.path || t('Working tree', '工作区')}</strong>
-        <Changes diff={revision.diff} />
-        <CopyButton text={revision.diff} />
+        <RevisionKind kind={revision.kind} />
+        {revision.diff && <Changes diff={revision.diff} />}
+        {revision.diff && <CopyButton text={revision.diff} />}
       </div>
-      <Diff diff={revision.diff} />
+      {revision.kind && !revision.diff ? (
+        <p className="muted">{t('No text preview available', '无可用文本预览')}</p>
+      ) : (
+        <Diff diff={revision.diff} />
+      )}
     </Modal>
   )
 }

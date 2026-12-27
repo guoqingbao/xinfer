@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { addPromptUsage, timeline } from './timeline.mjs'
+import { addPromptUsage, fileRevisions, timeline } from './timeline.mjs'
 test('group related calls before each plain message and preserve approvals', () => {
   const events = []
   const add = (kind, data = {}) => events.push({ kind, data, id: events.length + 1 })
@@ -79,4 +79,27 @@ test('session hit rate uses token totals across turns, compaction and cold promp
   assert.deepEqual(totals, { input: 1600, cached: 1200 })
   assert.equal(totals.cached / totals.input, 0.75)
   assert.deepEqual(addPromptUsage(null, []), { input: 0, cached: 0 })
+})
+
+test('show every saved file revision alongside its tool, including legacy direct writes', () => {
+  const revisions = [
+    { path: 'new', kind: 'added', diff: '--- /dev/null\n+++ new\n' },
+    { path: 'old', kind: 'deleted', diff: '--- old\n+++ /dev/null\n' },
+    { path: 'empty', kind: 'added', diff: '' },
+  ]
+  const [group] = timeline([
+    { kind: 'call', data: { id: 'a' } },
+    { kind: 'tool', data: { id: 'a', revisions } },
+    { kind: 'call', data: { id: 'b' } },
+    { kind: 'tool', data: { id: 'b', path: 'edit', diff: '--- before\n+++ after\n' } },
+    { kind: 'call', data: { id: 'pending' } },
+  ])
+  const all = group.items.flatMap((item) => fileRevisions(item.result))
+  assert.deepEqual(all.slice(0, 3), revisions)
+  assert.equal(all[3].kind, 'modified')
+  assert.equal(all.length, 4)
+  for (const { path, kind, diff } of revisions.slice(0, 2)) {
+    assert.deepEqual(fileRevisions({ path, diff, revisions: [] }), [{ path, kind, diff }])
+  }
+  assert.deepEqual(fileRevisions({ output: 'unchanged', diff: '' }), [])
 })

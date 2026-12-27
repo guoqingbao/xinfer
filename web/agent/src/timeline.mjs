@@ -1,3 +1,18 @@
+// Shell calls can touch several paths. Direct file tools and older sessions
+// carry a single unified diff, with /dev/null marking a missing side.
+export function fileRevisions(result) {
+  if (result?.revisions?.length) return result.revisions
+  if (!result?.diff) return []
+  const { path, diff } = result
+  let kind
+  if (path) {
+    if (/^(--- \/dev\/null$|new file mode )/m.test(diff)) kind = 'added'
+    else if (/^(\+\+\+ \/dev\/null$|deleted file mode )/m.test(diff)) kind = 'deleted'
+    else kind = 'modified'
+  }
+  return [{ path, diff, kind }]
+}
+
 // Tool deltas, usage events and approval decisions can arrive in different
 // polls. Only visible messages and terminal events end a group.
 export function timeline(events, older = false) {

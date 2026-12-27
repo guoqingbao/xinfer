@@ -120,6 +120,73 @@ async fn paths_permissions_and_atomic_edits() -> Result<()> {
 }
 #[cfg(unix)]
 #[tokio::test]
+async fn shell_revisions_preserve_each_file_at_the_time_of_the_call() -> Result<()> {
+    let p = Project::new();
+    let gate = AsyncMutex::new(());
+    let run = |command: &str| {
+        executor::execute_local(
+            &gate,
+            &p.0,
+            ".",
+            call("run", json!({"command":command})),
+            true,
+        )
+    };
+    let setup = run("git init -q && echo gone > old && echo base > changed && git add old changed && echo dirty > changed && echo unrelated > existing && echo temporary > scratch").await?;
+    assert!(!setup.error, "{}", setup.output);
+    let result =
+        run("rm old scratch && echo fresh > 'new file' && echo updated > changed && exit 1")
+            .await?;
+    assert!(result.error);
+    let files = json!(result.revisions);
+    assert_eq!(files.as_array().unwrap().len(), 4, "{files}");
+    for (i, path, kind, line) in [
+        (0, "changed", "modified", "-dirty"),
+        (1, "new file", "added", "+fresh"),
+        (2, "old", "deleted", "-gone"),
+        (3, "scratch", "deleted", "-temporary"),
+    ] {
+        assert_eq!(files[i]["path"], path);
+        assert_eq!(files[i]["kind"], kind);
+        assert!(files[i]["diff"].as_str().unwrap().contains(line));
+    }
+    assert!(run("git add -A").await?.revisions.is_empty());
+    assert!(run("cat existing").await?.revisions.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn revisions_outside_git_include_empty_and_binary_files() -> Result<()> {
+    let p = Project::new();
+    let created = p
+        .run("write_file", json!({"path":"empty", "content":""}))
+        .await?;
+    assert!(created.diff.starts_with("--- /dev/null"));
+    let result = executor::execute(
+        &p.0,
+        ".",
+        call(
+            "run",
+            json!({"command":r"rm empty && printf '\000' > binary"}),
+        ),
+        true,
+        true,
+    )
+    .await?;
+    let files = json!(result.revisions);
+    assert_eq!(
+        files,
+        json!([
+            {"path":"binary","kind":"added","diff":""},
+            {"path":"empty","kind":"deleted","diff":""}
+        ])
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn git_inspector_stays_responsive_during_a_shell_command() -> Result<()> {
     use tokio::time::{sleep, timeout};
     let p = Project::new();
@@ -238,8 +305,17 @@ fn history_never_replays_incomplete_calls() -> Result<()> {
     assert_eq!(db.history("1")?, vec![user.clone(), assistant, user]);
     db.event("1", "assistant", calls)?;
     db.event("1", "tool", json!({"id":"a","output":"ok"}))?;
-    db.event("1", "tool", json!({"id":"b","output":"second"}))?;
-    assert_eq!(db.history("1")?.last().unwrap()["content"], "second");
+    let revisions = json!([{"path":"gone","kind":"deleted","diff":"-removed"}]);
+    db.event(
+        "1",
+        "tool",
+        json!({"id":"b","output":"second","revisions":revisions}),
+    )?;
+    let page = db.events_before("1", 0)?.0;
+    assert_eq!(page.last().unwrap()["data"]["revisions"], revisions);
+    let history = db.history("1")?;
+    assert_eq!(history.last().unwrap()["content"], "second");
+    assert!(!json!(history).to_string().contains("removed"));
     Ok(())
 }
 

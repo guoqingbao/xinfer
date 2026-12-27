@@ -296,6 +296,7 @@ impl Store {
             if kind == "tool" {
                 if let Some(fields) = data.as_object_mut() {
                     fields.remove("diff");
+                    fields.remove("revisions");
                     fields.remove("sources");
                 }
                 size += data["output"].as_str().map_or(0, str::len);

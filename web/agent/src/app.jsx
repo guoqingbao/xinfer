@@ -62,6 +62,7 @@ import {
   Logo,
   Diff,
   Changes,
+  RevisionKind,
   Markdown,
   Modal,
   timestamp,
@@ -73,7 +74,7 @@ import {
 import { Inspector, Review, KV } from './inspector'
 import { Logs } from './activity'
 import { Settings as Preferences, Stats } from './pages'
-import { addPromptUsage, timeline } from './timeline.mjs'
+import { addPromptUsage, fileRevisions, timeline } from './timeline.mjs'
 import './app.css'
 
 function preference(key, initial) {
@@ -872,7 +873,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
                                 {' '}
                                 {activity.filter((x) => !x.error).length} / {activity.length}{' '}
                                 {t('tools succeeded', '工具成功')} ·{' '}
-                                {activity.filter((x) => x.diff).length} {t('file revisions', '文件修订')}
+                                {activity.flatMap(fileRevisions).length} {t('file revisions', '文件修订')}
                               </>
                             )}
                           </div>
@@ -1127,7 +1128,8 @@ function Revision({ result, review }) {
     <button className="revision" onClick={() => review(result)}>
       <FileCode2 />
       <span>{result.path || t('View revision', '查看更改')}</span>
-      <Changes diff={result.diff} />
+      <RevisionKind kind={result.kind} />
+      {result.diff && <Changes diff={result.diff} />}
       <ChevronRight />
     </button>
   )
@@ -1139,7 +1141,7 @@ function ToolGroup({ items, saved, active, approval, decision, review }) {
   const last = items.at(-1)
   const current = active && !last.result ? last : null
   const waiting = current && current.d.ticket === approval
-  const changes = items.filter((x) => x.result?.diff)
+  const changes = items.flatMap((x) => fileRevisions(x.result))
   const failed = items.filter((x) => x.result?.error && !x.result.skipped).length
   const skipped = items.filter((x) => x.result?.skipped).length
   const incomplete = !active && !last.result
@@ -1199,7 +1201,7 @@ function ToolGroup({ items, saved, active, approval, decision, review }) {
       {!expanded && waiting && (
         <Tool key={current.id} d={current.d} approval busy decision={decision} review={review} />
       )}
-      {!expanded && !!changes.length && <Revision result={changes.at(-1).result} review={review} />}
+      {!expanded && changes.map((change, i) => <Revision key={i} result={change} review={review} />)}
     </div>
   )
 }
@@ -1426,7 +1428,7 @@ function Tool({ d, result, approval, decision, review, busy, approved, scope }) 
           <ApprovalButtons decision={decision} />
         </div>
       )}
-      {result?.diff && <Revision result={result} review={review} />}
+      {fileRevisions(result).map((change, i) => <Revision key={i} result={change} review={review} />)}
     </div>
   )
 }

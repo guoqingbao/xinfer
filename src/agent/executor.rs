@@ -3,6 +3,7 @@ use super::*;
 mod inspection;
 #[cfg(unix)]
 mod managed;
+mod revisions;
 use cap_std::{ambient_authority, fs::Dir};
 pub(super) use inspection::Inspection;
 #[cfg(unix)]
@@ -35,6 +36,8 @@ pub(super) struct Outcome {
     pub output: String,
     #[serde(default)]
     pub diff: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<revisions::Revision>,
     #[serde(default)]
     pub error: bool,
     // A client shell can exit zero after a server error. This local signal
@@ -837,13 +840,16 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
                 let _ = dir.remove_file(&tmp);
             }
             result?;
-            let diff = similar::TextDiff::configure()
+            let mut diff = similar::TextDiff::configure()
                 .timeout(Duration::from_millis(350))
                 .diff_lines(&before, &after)
                 .unified_diff()
                 .context_radius(3)
                 .header(if exists { "before" } else { "/dev/null" }, "after")
                 .to_string();
+            if !exists && diff.is_empty() {
+                diff = format!("--- /dev/null\n+++ {}\n", path.display());
+            }
             let mut output = format!("Wrote {} bytes to {}", after.len(), path.display());
             if call.name == "edit_file" && !diff.is_empty() {
                 output.push('\n');
@@ -917,19 +923,25 @@ fn spawn(cwd: &Path, program: &str, args: &[&str]) -> Result<tokio::process::Chi
     c.process_group(0);
     Ok(c.spawn()?)
 }
+const PROCESS_OUTPUT_LIMIT: usize = 256_000;
+
 async fn process(cwd: &Path, program: &str, args: &[&str]) -> Result<(bool, String)> {
-    timed_process(cwd, program, args, 60).await
+    timed_process(cwd, program, args, 60, PROCESS_OUTPUT_LIMIT).await
 }
 async fn timed_process(
     cwd: &Path,
     program: &str,
     args: &[&str],
     seconds: u64,
+    stdout_limit: usize,
 ) -> Result<(bool, String)> {
     let mut child = spawn(cwd, program, args)?;
     #[cfg(unix)]
     let _group = ChildGroup(child.id().context("No PID")? as i32);
-    async fn collect(mut pipe: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    async fn collect(
+        mut pipe: impl tokio::io::AsyncRead + Unpin,
+        limit: usize,
+    ) -> std::io::Result<Vec<u8>> {
         let mut data = vec![];
         let mut tail = std::collections::VecDeque::<u8>::new();
         let mut buf = [0u8; 8192];
@@ -938,7 +950,7 @@ async fn timed_process(
             if n == 0 {
                 break;
             }
-            let left = 256000usize.saturating_sub(data.len());
+            let left = limit.saturating_sub(data.len());
             data.extend_from_slice(&buf[..n.min(left)]);
             if n > left {
                 tail.extend(&buf[left..n]);
@@ -954,7 +966,7 @@ async fn timed_process(
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (status, mut out, err) = tokio::time::timeout(Duration::from_secs(seconds), async {
-        tokio::try_join!(child.wait(), collect(stdout), collect(stderr))
+        tokio::try_join!(child.wait(), collect(stdout, stdout_limit), collect(stderr, PROCESS_OUTPUT_LIMIT))
     })
     .await
     .with_context(|| format!("Process timed out after {seconds}s. Use timeout_seconds for longer jobs or start_process for test servers."))??;
@@ -964,6 +976,9 @@ async fn timed_process(
     Ok((status.success(), String::from_utf8_lossy(&out).into_owned()))
 }
 async fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    git_with_limit(cwd, args, PROCESS_OUTPUT_LIMIT).await
+}
+async fn git_with_limit(cwd: &Path, args: &[&str], limit: usize) -> Result<String> {
     let mut cmd = vec![
         "--no-pager",
         "--literal-pathspecs",
@@ -979,7 +994,7 @@ async fn git(cwd: &Path, args: &[&str]) -> Result<String> {
         "diff.renames=false",
     ];
     cmd.extend_from_slice(args);
-    let (ok, text) = process(cwd, "git", &cmd).await?;
+    let (ok, text) = timed_process(cwd, "git", &cmd, 60, limit).await?;
     ensure!(ok, "{}", clip(text, 4096));
     Ok(text)
 }
@@ -1136,19 +1151,35 @@ pub(super) async fn execute(
             ensure!(timeout > 0, "Set timeout_seconds between 1 and 600");
             let dir = match call.args["workdir"].as_str() {
                 Some(wd) => directory(&path, wd)?,
-                None => path,
+                None => path.clone(),
             };
             let shell = if cfg!(unix) && Path::new("/bin/bash").is_file() {
                 "/bin/bash"
             } else {
                 "sh"
             };
-            let (ok, text) = timed_process(&dir, shell, &["-c", cmd], timeout).await?;
-            Ok(Outcome {
-                output: command_output(text),
-                error: !ok,
-                ..Default::default()
-            })
+            let workspace = dir
+                .ancestors()
+                .take_while(|p| p.starts_with(root))
+                .find(|p| p.join(".git").exists())
+                .unwrap_or(&path);
+            let before = revisions::snapshot(workspace).await;
+            let result =
+                timed_process(&dir, shell, &["-c", cmd], timeout, PROCESS_OUTPUT_LIMIT).await;
+            let mut out = match result {
+                Ok((ok, text)) => Outcome {
+                    output: command_output(text),
+                    error: !ok,
+                    ..Default::default()
+                },
+                Err(err) => Outcome::failed(err),
+            };
+            if let Some(before) = before {
+                if let Some(after) = revisions::snapshot(workspace).await {
+                    out.revisions = revisions::changes(workspace, before, after).await;
+                }
+            }
+            Ok(out)
         }
         _ => tokio::task::spawn_blocking(move || files(&path, &call)).await?,
     }

@@ -815,7 +815,7 @@ async fn turn(
             } else {
                 out.output
             };
-            app.db.event(&s.id,"tool",json!({"name":call.name,"path":call.args["path"],"id":id,"output":output,"diff":out.diff,"sources":out.sources,"skipped":duplicate,"error":out.error,"ms":ms}))?;
+            app.db.event(&s.id,"tool",json!({"name":call.name,"path":call.args["path"],"id":id,"output":output,"diff":out.diff,"revisions":out.revisions,"sources":out.sources,"skipped":duplicate,"error":out.error,"ms":ms}))?;
             messages.push(json!({"role":"tool","tool_call_id":id,"content":output}));
         }
         progress.finish_batch(calls.len(), made_progress);
