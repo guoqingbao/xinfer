@@ -230,6 +230,17 @@ xinfer --m unsloth/Qwen3.5-4B-GGUF --f Qwen3.5-4B-Q4_K_M.gguf
 
 > Docker 内构建请参考 [**在 Docker 中运行 xInfer →**](docs/docker.md)
 
+### 使用 DFlash2 加速 Qwen4
+
+在 GPU 0 上使用 Qwen4-35B-A3B-FP8 和配套的 [DFlash2 草稿模型](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 启动智能体。请将以下两个路径替换为本地模型目录。
+
+```bash
+xinfer --m /data/Qwen4-35B-A3B-FP8 --d 0 \
+  --draft-model /data/Qwen4-35B-A3B-Dflash2 --agent
+```
+
+该草稿模型默认每步最多预测 7 个 token。启用 CUDA Graph 后，处理单个请求时，Qwen4 会根据草稿的置信度选择验证 2、4 或 7 个 token。如需将每步预测上限调低至 4 个 token，可添加 `--num-speculative-tokens 4`。详见[推测解码指南](docs/speculative_decoding.md)。
+
 ### 运行模型
 
 使用 `--agent` 时，推理 API 默认位于 `http://127.0.0.1:8000/v1/`，Chat UI 使用端口 8001，Agent UI 使用端口 8002。可用 `--port` 修改 API 端口，两个界面分别使用其后的两个端口。聊天界面有独立的访问设置，工作区令牌仅保护 Agent UI。

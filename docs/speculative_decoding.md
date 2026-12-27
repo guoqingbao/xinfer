@@ -47,6 +47,10 @@ Typical values: **3–7** draft tokens. Higher values increase acceptance varian
 ### CLI
 
 ```bash
+# Qwen4 FP8 with a matching local DFlash2 checkpoint (seven proposals)
+xinfer --m /data/Qwen4-35B-A3B-FP8 --d 0 \
+  --draft-model /data/Qwen4-35B-A3B-Dflash2 --ui-server
+
 # Qwen3.8 target + DFlash2 draft (HuggingFace id or local path)
 xinfer --m Qwen/Qwen3.8-... --d 0,1 \
   --draft-model <your-dflash2-draft-repo-or-path> \
@@ -62,9 +66,11 @@ xinfer --m Qwen/Qwen3.8-... --d 0,1 \
 
 Draft weights must be **safetensors** (GGUF draft models are not supported). The checkpoint must be **DFlash2** (`architectures` contains `DFlash2` or `dflash_config.selector_top_k` is set).
 
+For a single Qwen4 request, the previous target token anchors the next block. The target samples each verification row using the request's sampling settings. Only matching drafts and the first target continuation are emitted. Requests with grammar constraints or active repetition penalties fall back to ordinary decode. On CUDA, graph replay covers drafting and verification. The causal Qwen4 draft graph proposes the configured maximum and uses cumulative draft confidence to choose a shorter verification block when possible. With the default seven proposals, the target verifies two, four, or seven proposals plus the anchor.
+
 ### Requirements
 
-- Target: **Qwen3.5**, **Qwen3.5 MoE**, **Qwen3-VL**, or **Qwen3.8** (dense) today.
+- Target: **Qwen3.5**, **Qwen3.5 MoE**, **Qwen3-VL**, **Qwen3.8** (dense), or **Qwen4**.
 - Draft: matching-family **DFlash2** checkpoint.
 - Recommended build: `cuda,nccl,flashinfer,cutlass` (CUDA graphs optional; disable with `--disable-cuda-graph` for debugging).
 
@@ -108,8 +114,8 @@ engine = Engine(cfg, "bf16")
 
 - **Throughput:** Speedup depends on draft acceptance rate and model size. Monitor logs for `MTP Stats` / `DFlash2 Stats` acceptance summaries.
 - **Memory:** Verify passes append up to `N+1` tokens per step; ensure KV budget via `--kv-fraction` and `--max-num-seqs`.
-- **Hybrid models:** Qwen3.5 GDN layers require state rollback on rejected drafts; this is handled automatically.
-- **Batching:** Speculative decode is optimized for `batch_size=1` decode steps; larger batches use a batched DFlash2 path.
+- **Hybrid models** restore the saved state for the accepted prefix when the target rejects a proposal. For Qwen4 this includes GDN, PLE and sparse attention state.
+- **Batching** affects when the server uses DFlash2. The scheduler uses speculative decoding for a single active decode row and ordinary decoding when it batches multiple rows.
 - **PD disaggregation:** Do not combine speculative decode with PD client/server modes on hybrid Mamba models.
 
 ---

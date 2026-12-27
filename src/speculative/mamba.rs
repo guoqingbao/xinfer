@@ -11,6 +11,7 @@ impl ModelRunner {
             Model::Qwen3_5(m) => m.mtp_rollback_mamba_at(seq_id, keep_tokens, snapshot_offset),
             Model::Qwen3_5MoE(m) => m.mtp_rollback_mamba_at(seq_id, keep_tokens, snapshot_offset),
             Model::Qwen3VL(m) => m.mtp_rollback_mamba_at(seq_id, keep_tokens, snapshot_offset),
+            Model::Qwen4(m) => m.mtp_rollback_mamba_at(seq_id, keep_tokens, snapshot_offset),
             _ => Ok(false),
         }
     }

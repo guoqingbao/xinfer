@@ -234,6 +234,17 @@ xinfer --m /path/to/model.gguf --kvcache-dtype q8_0
 
 > For Docker builds, refer to [**Run xInfer in Docker →**](docs/docker.md)
 
+### Qwen4 with DFlash2
+
+Start the agent on GPU 0 with Qwen4-35B-A3B-FP8 and its matching [DFlash2 draft model](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). Replace the two paths with your local checkpoint directories.
+
+```bash
+xinfer --m /data/Qwen4-35B-A3B-FP8 --d 0 \
+  --draft-model /data/Qwen4-35B-A3B-Dflash2 --agent
+```
+
+This draft model proposes up to seven tokens per step by default. For a single request, CUDA graphs let Qwen4 verify two, four, or seven proposals based on draft confidence. To lower the maximum, add `--num-speculative-tokens 4`. See [Speculative decoding](docs/speculative_decoding.md) for details.
+
 ### Running Models
 
 With `--agent`, the inference API defaults to `http://127.0.0.1:8000/v1/`, Chat UI uses port 8001 and Agent UI uses port 8002. Changing `--port` moves the two UIs to the next two ports. The workspace token protects Agent UI only. Secure the chat listener separately.

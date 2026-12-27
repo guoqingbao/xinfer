@@ -257,6 +257,15 @@ impl LLMEngine {
         #[cfg(feature = "nvtx")]
         let use_runner = false;
 
+        // The parent schedules verification pages and sends its config to each rank.
+        // Resolve the checkpoint's default width before spawning the runners.
+        if use_runner
+            && crate::speculative::uses_dflash(&econfig)
+            && econfig.num_speculative_tokens.is_none()
+        {
+            crate::speculative::dflash::prepare_dflash(&mut econfig, &config)?;
+        }
+
         let runners = if !use_runner {
             let device = crate::utils::new_device(device_ids[0])?;
             log_info!("Loading model...");

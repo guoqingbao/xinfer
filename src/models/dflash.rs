@@ -39,7 +39,7 @@ pub struct DFlashModelConfig {
     pub attention_bias: Option<bool>,
     #[serde(default)]
     pub block_size: Option<usize>,
-    pub num_target_layers: usize,
+    pub num_target_layers: Option<usize>,
     #[serde(default)]
     pub dflash_config: Option<DFlashConfig>,
     pub hidden_act: Option<String>,
@@ -91,8 +91,42 @@ impl DFlashModelConfig {
             .as_ref()
             .and_then(|c| c.target_layer_ids.clone())
             .unwrap_or_else(|| {
-                build_target_layer_ids(self.num_target_layers, self.num_hidden_layers)
+                self.num_target_layers
+                    .map(|count| build_target_layer_ids(count, self.num_hidden_layers))
+                    .unwrap_or_default()
             })
+    }
+
+    pub(crate) fn validate_target(
+        &self,
+        layers: usize,
+        hidden_size: usize,
+        vocab_size: Option<usize>,
+        requested: Option<usize>,
+    ) -> Result<usize> {
+        let ids = self.target_layer_ids();
+        if ids.is_empty()
+            || ids.iter().any(|&i| i >= layers)
+            || ids.windows(2).any(|w| w[0] >= w[1])
+        {
+            candle_core::bail!(
+                "DFlash2 needs increasing target layer IDs in 0..{layers}, got {ids:?}"
+            );
+        }
+        if self.hidden_size != hidden_size
+            || vocab_size.is_some_and(|v| v != self.vocab_size)
+            || self
+                .mask_token_id()
+                .is_some_and(|id| id as usize >= self.vocab_size)
+        {
+            candle_core::bail!("DFlash2 hidden size, vocabulary or mask token incompatible with target (hidden={hidden_size}, vocab={vocab_size:?})");
+        }
+        let block = self.block_size();
+        let proposals = requested.unwrap_or_else(|| block.saturating_sub(1));
+        if proposals == 0 || proposals >= block || block >= self.max_position_embeddings {
+            candle_core::bail!("Invalid DFlash2 proposal count {proposals} for block size {block} (includes anchor)");
+        }
+        Ok(proposals)
     }
 
     pub fn mask_token_id(&self) -> Option<u32> {
@@ -150,7 +184,7 @@ fn build_target_layer_ids(num_target_layers: usize, num_draft_layers: usize) -> 
     }
     let start = 1usize;
     let end = num_target_layers.saturating_sub(3);
-    let span = end - start;
+    let span = end.saturating_sub(start);
     (0..num_draft_layers)
         .map(|i| start + (i * span) / (num_draft_layers - 1))
         .collect()
@@ -194,9 +228,8 @@ fn apply_rotary_pos_emb(
 }
 
 /// Optional sliding-window bias for draft queries over [ctx | noise].
-/// DFlash2 checkpoints set `is_causal=false` (block diffusion / encoder-only), so we
-/// do NOT apply a causal triangle — only a local window when configured.
-fn build_dflash_attn_bias(
+/// Causal drafts (including Qwen4) also mask future proposal positions.
+pub(crate) fn build_dflash_attn_bias(
     ctx_len: usize,
     q_len: usize,
     sliding_window: Option<usize>,
@@ -307,6 +340,7 @@ pub struct DFlashCandidateSelector {
     successor_codebook: Tensor,
     hidden_projection: ReplicatedLinear,
     top_k: usize,
+    shard_offsets: Option<Tensor>,
 }
 
 impl DFlashCandidateSelector {
@@ -328,7 +362,31 @@ impl DFlashCandidateSelector {
             &None,
             dtype,
         )?;
+        // The CUDA selector consumes FP32. Convert once instead of recasting both
+        // vocabulary-sized codebooks every round.
+        #[cfg(feature = "cuda")]
+        let (predecessor_codebook, successor_codebook) = (
+            predecessor_codebook.to_dtype(DType::F32)?,
+            successor_codebook.to_dtype(DType::F32)?,
+        );
+        // The underlying top-k kernel uses one block per row. Split large
+        // vocabularies across SMs and merge the exact local winners.
+        let shard_offsets = if vb.device().is_cuda()
+            && vocab_size >= 65536
+            && vocab_size % 128 == 0
+            && top_k <= vocab_size / 128
+        {
+            let stride = vocab_size / 128;
+            Some(Tensor::from_vec(
+                (0..128).map(|i| (i * stride) as u32).collect(),
+                (1, 128, 1),
+                &vb.device(),
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
+            shard_offsets,
             predecessor_codebook,
             successor_codebook,
             hidden_projection,
@@ -342,8 +400,37 @@ impl DFlashCandidateSelector {
         logits: &Tensor,
         anchor_token: u32,
     ) -> Result<Vec<u32>> {
+        let anchor = Tensor::new(&[anchor_token], hidden_states.device())?;
+        self.select_device(hidden_states, logits, &anchor, false)?
+            .to_vec1::<u32>()
+    }
+
+    fn select_device(
+        &self,
+        hidden_states: &Tensor,
+        logits: &Tensor,
+        anchor: &Tensor,
+        confidence: bool,
+    ) -> Result<Tensor> {
         let logits = logits.contiguous()?.to_dtype(DType::F32)?;
-        let (unary_logits, candidate_ids) = attention_rs::topk::topk_select(&logits, self.top_k)?;
+        let (rows, vocab) = logits.dims2()?;
+        let (unary_logits, candidate_ids) = if let Some(offsets) = &self.shard_offsets {
+            let shards = offsets.dim(1)?;
+            let k = self.top_k;
+            let (values, local) = attention_rs::topk::topk_select(
+                &logits.reshape((rows * shards, vocab / shards))?,
+                k,
+            )?;
+            let ids = local
+                .reshape((rows, shards, k))?
+                .broadcast_add(offsets)?
+                .reshape((rows, shards * k))?;
+            let (values, indices) =
+                attention_rs::topk::topk_select(&values.reshape((rows, shards * k))?, k)?;
+            (values, ids.gather(&indices, 1)?)
+        } else {
+            attention_rs::topk::topk_select(&logits, self.top_k)?
+        };
         let hidden = self
             .hidden_projection
             .forward(hidden_states)?
@@ -354,9 +441,28 @@ impl DFlashCandidateSelector {
             &candidate_ids,
             &self.predecessor_codebook,
             &self.successor_codebook,
-            &Tensor::from_vec(vec![anchor_token], (1,), hidden_states.device())?,
+            anchor,
         )?;
-        selected.to_vec1::<u32>()
+        if !confidence {
+            return Ok(selected);
+        }
+
+        // Reconstruct the selector's conditional distribution on its small
+        // lattice. The predecessor is the previous selected token (or anchor).
+        let prev = Tensor::cat(&[anchor, &selected], 0)?.narrow(0, 0, rows)?;
+        let pred = self.predecessor_codebook.index_select(&prev, 0)?;
+        let succ = self
+            .successor_codebook
+            .index_select(&candidate_ids.flatten_all()?, 0)?
+            .reshape((rows, self.top_k, ()))?;
+        let edges = succ
+            .broadcast_mul(&(&hidden * pred)?.unsqueeze(1)?)?
+            .sum(D::Minus1)?;
+        let probs = candle_nn::ops::softmax_last_dim(&(&unary_logits + edges)?)?;
+        // Return both in one device-to-host copy. Quantization only affects
+        // the width heuristic, never which tokens the target accepts.
+        let confidence = (probs.max(D::Minus1)? * 65535.)?.to_dtype(DType::U32)?;
+        Tensor::cat(&[selected, confidence], 0)
     }
 }
 
@@ -371,10 +477,6 @@ pub struct DFlashAttention {
     num_kv_heads: usize,
     head_dim: usize,
     scaling: f64,
-    sliding_window: Option<usize>,
-    is_causal: bool,
-    dtype: DType,
-    device: Device,
 }
 
 impl DFlashAttention {
@@ -442,10 +544,6 @@ impl DFlashAttention {
             num_kv_heads,
             head_dim,
             scaling: (head_dim as f64).powf(-0.5),
-            sliding_window: config.sliding_window,
-            is_causal: config.is_causal.unwrap_or(false),
-            dtype,
-            device: vb.device(),
         })
     }
 
@@ -455,6 +553,7 @@ impl DFlashAttention {
         target_hidden: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
+        bias: Option<&Tensor>,
     ) -> Result<Tensor> {
         let q_len = hidden_states.dim(0)?;
         let ctx_len = target_hidden.dim(0)?;
@@ -482,37 +581,25 @@ impl DFlashAttention {
 
         let (q, k) = apply_rotary_pos_emb(&q, &k, cos, sin)?;
 
-        let k = if num_kv_groups > 1 {
-            k.unsqueeze(2)?
-                .expand((1, self.num_kv_heads, num_kv_groups, kv_len, self.head_dim))?
-                .reshape((1, self.num_heads, kv_len, self.head_dim))?
-        } else {
-            k
-        };
-        let v = if num_kv_groups > 1 {
-            v.unsqueeze(2)?
-                .expand((1, self.num_kv_heads, num_kv_groups, kv_len, self.head_dim))?
-                .reshape((1, self.num_heads, kv_len, self.head_dim))?
-        } else {
-            v
-        };
-
-        let mut attn_weights = (q.matmul(&k.t()?)? * self.scaling)?;
-        if let Some(attn_bias) = build_dflash_attn_bias(
-            ctx_len,
-            q_len,
-            self.sliding_window,
-            self.is_causal,
-            self.dtype,
-            &self.device,
-        )? {
-            attn_weights = attn_weights.broadcast_add(&attn_bias)?;
+        // GQA: fold query groups into the row dimension, keeping K/V compact.
+        let grouped = (1, self.num_kv_heads, num_kv_groups * q_len, self.head_dim);
+        let q = q.contiguous()?.reshape(grouped)?;
+        let mut scores =
+            (q.matmul(&k.t()?)? * self.scaling)?.reshape((1, self.num_heads, q_len, kv_len))?;
+        if let Some(mask) = bias {
+            scores = scores.broadcast_add(mask)?;
         }
-        let attn_weights = candle_nn::ops::softmax_last_dim(&attn_weights)?;
-        let attn_output = attn_weights.matmul(&v)?;
-
-        let attn_output = attn_output.transpose(1, 2)?.reshape((q_len, ()))?;
-
+        let weights = candle_nn::ops::softmax_last_dim(&scores)?.reshape((
+            1,
+            self.num_kv_heads,
+            num_kv_groups * q_len,
+            kv_len,
+        ))?;
+        let attn_output = weights
+            .matmul(&v.contiguous()?)?
+            .reshape((1, self.num_heads, q_len, self.head_dim))?
+            .transpose(1, 2)?
+            .reshape((q_len, ()))?;
         self.o_proj.forward(&attn_output)
     }
 }
@@ -607,6 +694,7 @@ impl DFlashDecoderLayer {
         target_hidden: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
+        bias: Option<&Tensor>,
     ) -> Result<Tensor> {
         let residual = hidden_states;
         let hidden_states = self.input_layernorm.forward(hidden_states)?;
@@ -614,7 +702,7 @@ impl DFlashDecoderLayer {
             self.attention_conv.prepare(&hidden_states)?;
         let attn_output = self
             .self_attn
-            .forward(&hidden_states, target_hidden, cos, sin)?;
+            .forward(&hidden_states, target_hidden, cos, sin, bias)?;
         let attn_output = self
             .attention_conv
             .finish(&attn_output, &attention_coefficients)?;
@@ -764,10 +852,15 @@ impl DFlashDraftModel {
     }
 
     pub fn concat_target_hiddens(&self, all_hidden_states: &[Tensor]) -> Result<Tensor> {
-        let selected: Vec<Tensor> = (0..self.target_layer_ids.len())
-            .map(|i| all_hidden_states[i + 1].clone())
-            .collect();
-        Tensor::cat(&selected, D::Minus1)?.to_dtype(self.dtype)
+        // The collector returns the embedding followed by just the requested taps.
+        if all_hidden_states.len() != self.target_layer_ids.len() + 1 {
+            candle_core::bail!(
+                "DFlash2 expected embedding plus {} target layers, got {} tensors",
+                self.target_layer_ids.len(),
+                all_hidden_states.len()
+            );
+        }
+        Tensor::cat(&all_hidden_states[1..], D::Minus1)?.to_dtype(self.dtype)
     }
 
     pub fn extract_and_project_hidden(&self, all_hidden_states: &[Tensor]) -> Result<Tensor> {
@@ -796,13 +889,31 @@ impl DFlashDraftModel {
         noise_embedding: &Tensor,
         positions: &Tensor,
     ) -> Result<Tensor> {
+        let bias = build_dflash_attn_bias(
+            target_hidden.dim(0)?,
+            noise_embedding.dim(0)?,
+            self.config.sliding_window,
+            self.config.is_causal.unwrap_or(false),
+            self.dtype,
+            &self.device,
+        )?;
+        self.forward_masked(target_hidden, noise_embedding, positions, bias.as_ref())
+    }
+
+    pub(crate) fn forward_masked(
+        &self,
+        target_hidden: &Tensor,
+        noise_embedding: &Tensor,
+        positions: &Tensor,
+        bias: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let positions_flat = positions.flatten_all()?;
         let (cos, sin) = self.rotary_emb.get_cos_sin(&positions_flat)?;
 
         let mut hidden_states = noise_embedding.clone();
 
         for layer in &self.layers {
-            hidden_states = layer.forward(&hidden_states, target_hidden, &cos, &sin)?;
+            hidden_states = layer.forward(&hidden_states, target_hidden, &cos, &sin, bias)?;
         }
 
         self.norm.forward(&hidden_states)
@@ -814,6 +925,17 @@ impl DFlashDraftModel {
 
     pub fn is_dflash2(&self) -> bool {
         true
+    }
+
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    pub(crate) fn select_device(
+        &self,
+        hidden: &Tensor,
+        logits: &Tensor,
+        anchor: &Tensor,
+    ) -> Result<Tensor> {
+        self.candidate_selector
+            .select_device(hidden, logits, anchor, true)
     }
 
     pub fn select_candidates(
@@ -828,5 +950,102 @@ impl DFlashDraftModel {
 
     pub fn dtype(&self) -> DType {
         self.dtype
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn qwen4_draft() -> DFlashModelConfig {
+        serde_json::from_str(
+            r#"{
+          "architectures":["DFlash2DraftModel"], "num_target_layers":null,
+          "num_hidden_layers":5, "hidden_size":2048, "intermediate_size":6144,
+          "num_attention_heads":16, "num_key_value_heads":2, "rms_norm_eps":1e-6,
+          "vocab_size":248320, "max_position_embeddings":1048576,
+          "sliding_window":2048, "is_causal":true, "block_size":8,
+          "dflash_config":{"target_layer_ids":[19,23,27,31,35],
+                           "num_target_layers":null, "mask_token_id":248077,
+                           "selector_rank":256, "selector_top_k":16}
+        }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn qwen4_explicit_taps_and_default_width() -> Result<()> {
+        let draft = qwen4_draft();
+        assert!(draft.is_dflash2());
+        assert_eq!(draft.target_layer_ids(), [19, 23, 27, 31, 35]);
+        assert_eq!(draft.target_layer_ids().len() * draft.hidden_size, 10240);
+        assert_eq!(draft.mask_token_id(), Some(248077));
+        assert_eq!(draft.validate_target(40, 2048, Some(248320), None)?, 7);
+        assert_eq!(draft.validate_target(40, 2048, None, Some(3))?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_incompatible_target_and_invalid_taps() {
+        let mut draft = qwen4_draft();
+        assert!(draft.validate_target(35, 2048, None, None).is_err());
+        assert!(draft.validate_target(40, 8192, None, None).is_err());
+        assert!(draft.validate_target(40, 2048, Some(100), None).is_err());
+        assert!(draft.validate_target(40, 2048, None, Some(8)).is_err());
+        for ids in [None, Some(vec![]), Some(vec![19, 19]), Some(vec![23, 19])] {
+            draft.dflash_config.as_mut().unwrap().target_layer_ids = ids;
+            assert!(draft.validate_target(40, 2048, None, None).is_err());
+        }
+        draft.dflash_config.as_mut().unwrap().target_layer_ids = None;
+        draft.num_target_layers = Some(40);
+        assert_eq!(draft.target_layer_ids(), [1, 10, 19, 28, 37]);
+    }
+
+    #[test]
+    fn qwen4_graph_left_padding_preserves_the_causal_window() -> Result<()> {
+        let bias = |context| -> Result<Tensor> {
+            Ok(
+                build_dflash_attn_bias(context, 4, Some(8), true, DType::F32, &Device::Cpu)?
+                    .unwrap(),
+            )
+        };
+        for rows in 1..=8 {
+            let mut padding = vec![0f32; 12];
+            padding[..8 - rows].fill(f32::NEG_INFINITY);
+            let mask = bias(8)?.broadcast_add(&Tensor::new(padding.as_slice(), &Device::Cpu)?)?;
+            assert_eq!(
+                mask.narrow(3, 8 - rows, rows + 4)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+                bias(rows)?.flatten_all()?.to_vec1::<f32>()?
+            );
+            if rows < 8 {
+                assert!(mask
+                    .narrow(3, 0, 8 - rows)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .iter()
+                    .all(|&v| v == f32::NEG_INFINITY));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_causal_window_masks_future_drafts() -> Result<()> {
+        let mask = build_dflash_attn_bias(3, 3, Some(4), true, DType::F32, &Device::Cpu)?
+            .unwrap()
+            .reshape((3, 6))?
+            .to_vec2::<f32>()?;
+        let neg = f32::NEG_INFINITY;
+        assert_eq!(
+            mask,
+            [
+                vec![0., 0., 0., 0., neg, neg],
+                vec![neg, 0., 0., 0., 0., neg],
+                vec![neg, neg, 0., 0., 0., 0.],
+            ]
+        );
+        Ok(())
     }
 }

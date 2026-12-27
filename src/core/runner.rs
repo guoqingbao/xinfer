@@ -242,7 +242,7 @@ impl Model {
                 target_layer_ids,
             ),
             _ => candle_core::bail!(
-                "forward_collecting_layers only supported for Qwen3.5 / Qwen3.5 MoE / Qwen3-VL"
+                "forward_collecting_layers only supported for Qwen3.5 / Qwen3.5 MoE / Qwen3-VL / Qwen4"
             ),
         }
     }
@@ -426,6 +426,9 @@ impl ModelRunner {
         stream: Option<LocalStream>,
     ) -> Result<Self> {
         attention_rs::reset_paged_attention_layer_counter();
+        // Load before sizing GDN snapshots and budgeting the remaining memory for KV.
+        let dflash_drafter =
+            crate::speculative::dflash::init_dflash_drafter(econfig, config, comm.clone(), &device)?;
         let requested_num_speculative = econfig.num_speculative_tokens.unwrap_or(0);
         let uses_dflash = crate::speculative::uses_dflash(econfig);
         let uses_builtin_mtp = crate::speculative::uses_builtin_mtp(econfig) && !uses_dflash;
@@ -680,7 +683,7 @@ impl ModelRunner {
             Model::Qwen4(model) => {
                 model.preallocate_mamba_cache(mamba_cache_capacity)?;
                 model.set_mamba_prefix_cache_capacity(mamba_prefix_capacity);
-                if config.mtp_enabled {
+                if builtin_mtp_enabled {
                     model.preallocate_mtp_hidden_buffer(econfig.max_num_parallel_reqs.max(8))?;
                 }
             }
@@ -902,22 +905,8 @@ impl ModelRunner {
         } else {
             (None, 0)
         };
-        let dflash_drafter =
-            crate::speculative::dflash::init_dflash_drafter(econfig, comm.clone(), &device)?;
-        // DFlash2 reuses the MTP verify CUDA-graph capturer. When only DFlash2 is
-        // enabled, borrow num_speculative for capture/replay sizing.
-        if mtp_num_speculative == 0 {
-            if let Some(drafter) = dflash_drafter.as_ref() {
-                mtp_num_speculative = drafter.num_speculative_tokens;
-                if econfig.num_speculative_tokens.is_none() {
-                    econfig.num_speculative_tokens = Some(drafter.num_speculative_tokens);
-                }
-                let max_seqs = econfig.max_num_parallel_reqs.max(1);
-                config.mtp_max_verify_tokens =
-                    max_seqs.saturating_mul(drafter.num_speculative_tokens.saturating_add(1));
-            }
-        }
         if let Some(drafter) = dflash_drafter.as_ref() {
+            mtp_num_speculative = drafter.num_speculative_tokens;
             let verify_len = drafter.num_speculative_tokens + 1;
             let layer_ids = drafter.target_layer_ids();
             match &model {
@@ -925,7 +914,7 @@ impl ModelRunner {
                 Model::Qwen3_5MoE(m) => {
                     m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?
                 }
-                Model::Qwen4(m) => m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?,
+                Model::Qwen4(m) => m.allocate_verify_taps(layer_ids, verify_len)?,
                 Model::Qwen3VL(m) => m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?,
                 _ => {}
             }
@@ -1266,8 +1255,11 @@ impl ModelRunner {
             match &seqs {
                 Seqs::SeqRefs(sequences) => {
                     for sequence in *sequences {
-                        let count = sequence
-                            .prefill_chunk_tokens(self.config.effective_prefill_chunk_size());
+                        let count = if is_prefill {
+                            sequence.prefill_chunk_tokens(self.config.effective_prefill_chunk_size())
+                        } else {
+                            1
+                        };
                         drafter.store_decode_hidden(
                             &projected.narrow(0, offset, count)?,
                             sequence.id,
@@ -1833,6 +1825,17 @@ impl ModelRunner {
         Ok((input_ids, positions, input_metadata))
     }
 
+    pub(crate) fn block_sampling(&self, seqs: &Seqs) -> Option<Sampling> {
+        let params = sampling_params_for_batch_index(seqs, 0);
+        let resolved = CachedSamplingParams::resolve(params, self.config.generation_cfg.as_ref());
+        // Grammar and penalty histories must advance one committed token at a time.
+        (params.grammar.is_none() && !resolved.has_penalty()).then_some(resolved.sampling)
+    }
+
+    pub(crate) fn sample_block(&self, logits: &Tensor, sampling: &Sampling) -> Result<Vec<u32>> {
+        self.logit_processor.sample_with_strategy(logits, sampling)
+    }
+
     pub(crate) fn sample(&self, logits: &Tensor, seqs: Seqs, is_prefill: bool) -> Result<Vec<u32>> {
         // All sampling, including guided decoding, operates on F32 logits.
         let logits = if logits.dtype() == DType::F32 {
@@ -2002,8 +2005,11 @@ impl ModelRunner {
         }
         let kv_cache_lock = self.gpu_kv_cache.lock().unwrap();
         let kv_pairs = kv_cache_lock.as_pairs();
-        self.decode_capturer.capture(&self.device, kv_pairs)?;
+        if self.dflash_drafter.is_none() || !matches!(self.model_type, ModelType::Qwen4) {
+            self.decode_capturer.capture(&self.device, kv_pairs)?;
+        }
 
+        self.capture_qwen4_draft()?;
         if self.mtp_num_speculative > 0 {
             // self.decode_capturer.model.sync()?;
             if let Some(mtp_cap) = &mut self.mtp_capturer {
@@ -2017,7 +2023,15 @@ impl ModelRunner {
                     label,
                     self.mtp_num_speculative
                 );
+                // Allocate shared rollback buffers at maximum width first.
                 mtp_cap.capture_mtp(&self.device, kv_pairs, self.mtp_num_speculative)?;
+                if self.dflash_drafter.is_some() && matches!(self.model_type, ModelType::Qwen4) {
+                    for width in crate::speculative::dflash::SHORT_WINDOWS {
+                        if width < self.mtp_num_speculative {
+                            mtp_cap.capture_mtp(&self.device, kv_pairs, width)?;
+                        }
+                    }
+                }
             }
         }
 
