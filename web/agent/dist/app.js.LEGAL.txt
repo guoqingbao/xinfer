@@ -62,6 +62,10 @@ lucide-react/dist/esm/icons/check.js:
 lucide-react/dist/esm/icons/chevron-down.js:
 lucide-react/dist/esm/icons/chevron-right.js:
 lucide-react/dist/esm/icons/circle-alert.js:
+lucide-react/dist/esm/icons/circle-check.js:
+lucide-react/dist/esm/icons/circle-dot.js:
+lucide-react/dist/esm/icons/circle-slash.js:
+lucide-react/dist/esm/icons/circle.js:
 lucide-react/dist/esm/icons/clipboard-list.js:
 lucide-react/dist/esm/icons/clock-3.js:
 lucide-react/dist/esm/icons/copy.js:

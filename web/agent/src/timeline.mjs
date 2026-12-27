@@ -1,3 +1,50 @@
+// Each successful todowrite result replaces the full plan. A proposal can
+// be rejected, skipped, or still waiting for its result in the next poll.
+export function todoItems(result) {
+  if (result?.name !== 'todowrite' || result.error || result.skipped) return null
+  try {
+    const items = JSON.parse(result.output)
+    if (
+      !Array.isArray(items) ||
+      !items.every(
+        (item) =>
+          typeof item?.content === 'string' &&
+          ['pending', 'in_progress', 'completed', 'cancelled'].includes(item.status),
+      )
+    )
+      return null
+    return items
+  } catch {
+    return null
+  }
+}
+
+export function latestTodos(events) {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const { kind, data } = events[i]
+    if (kind === 'user') break
+    if (kind !== 'tool') continue
+    const todos = todoItems(data)
+    if (todos) return todos
+  }
+  return []
+}
+
+// Shell calls can touch several paths. Direct file tools and older sessions
+// carry a single unified diff, with /dev/null marking a missing side.
+export function fileRevisions(result) {
+  if (result?.revisions?.length) return result.revisions
+  if (!result?.diff) return []
+  const { path, diff } = result
+  let kind
+  if (path) {
+    if (/^(--- \/dev\/null$|new file mode )/m.test(diff)) kind = 'added'
+    else if (/^(\+\+\+ \/dev\/null$|deleted file mode )/m.test(diff)) kind = 'deleted'
+    else kind = 'modified'
+  }
+  return [{ path, diff, kind }]
+}
+
 // Tool deltas, usage events and approval decisions can arrive in different
 // polls. Only visible messages and terminal events end a group.
 export function timeline(events, older = false) {
@@ -18,7 +65,7 @@ export function timeline(events, older = false) {
       pending.decision = data.allow
       pending.scope = data.scope
     } else if (kind === 'tool') {
-      if (pending?.d.id === data.id) {
+      if (pending && pending.d.id === data.id) {
         pending.result = data
         pending = undefined
       }

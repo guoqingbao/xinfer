@@ -250,6 +250,26 @@ impl Store {
         };
         Ok((events, older, context))
     }
+    // The successful tool result is the checkpoint. Do not restore a rejected
+    // plan, an older instruction's checklist, or any cross-session data.
+    pub fn checklist(&self, id: &str) -> Result<Option<String>> {
+        let db = self.0.lock();
+        let mut stmt = db.prepare(
+            "SELECT kind,data FROM events WHERE session=? AND kind IN ('user','tool') ORDER BY id DESC"
+        )?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, String>(0)? == "user" {
+                break;
+            }
+            let data: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            if data["name"] == "todowrite" && data["error"] == false {
+                return Ok(data["output"].as_str().map(str::to_owned));
+            }
+        }
+        Ok(None)
+    }
+
     // Only complete model turns are replayed. Interrupted tool calls are never re-executed.
     pub fn history(&self, id: &str) -> Result<Vec<Value>> {
         let db = self.0.lock();
@@ -269,11 +289,25 @@ impl Store {
                 history = serde_json::from_value(checkpoint["messages"].take())?;
                 break;
             }
-            size += raw.len();
-            if size > 1024 * 1024 && !tail.is_empty() {
+            // A large diff belongs in the UI, not in the model's replay budget.
+            // Stop at a user boundary so we never discard the entire preceding
+            // task just because its first tool result fell outside the window.
+            let mut data = serde_json::from_str::<Value>(&raw)?;
+            if kind == "tool" {
+                if let Some(fields) = data.as_object_mut() {
+                    fields.remove("diff");
+                    fields.remove("revisions");
+                    fields.remove("sources");
+                }
+                size += data["output"].as_str().map_or(0, str::len);
+            } else {
+                size += raw.len();
+            }
+            let full = size >= 8 * 1024 * 1024 && kind == "user";
+            tail.push((kind, data));
+            if full {
                 break;
             }
-            tail.push((kind, serde_json::from_str::<Value>(&raw)?));
         }
         let mut pending = vec![];
         let mut batch = 0;

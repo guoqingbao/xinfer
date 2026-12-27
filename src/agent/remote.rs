@@ -63,7 +63,7 @@ async fn serve(
     next.run(req).await
 }
 async fn dispatch(State(s): State<Service>, Json(req): Json<Request>) -> Reply {
-    let _guard = tokio::time::timeout(Duration::from_secs(8), s.gate.lock())
+    let _guard = tokio::time::timeout(Duration::from_secs(8), req.call.workspace_guard(&s.gate))
         .await
         .context("Executor busy")?;
     ensure!(!s.stop.is_cancelled(), "Sharing disabled");

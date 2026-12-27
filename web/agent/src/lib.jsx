@@ -192,6 +192,13 @@ export function Diff({ diff }) {
     </div>
   )
 }
+export function RevisionKind({ kind }) {
+  const t = useT()
+  if (kind === 'added') return <small className="ok">{t('Added', '新增')}</small>
+  if (kind === 'deleted') return <small className="bad">{t('Deleted', '已删除')}</small>
+  if (kind === 'modified') return <small className="muted">{t('Modified', '已修改')}</small>
+  return null
+}
 export function Changes({ diff }) {
   const lines = diff?.split('\n') || []
   return (

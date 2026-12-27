@@ -3,6 +3,7 @@ use super::*;
 mod inspection;
 #[cfg(unix)]
 mod managed;
+mod revisions;
 use cap_std::{ambient_authority, fs::Dir};
 pub(super) use inspection::Inspection;
 #[cfg(unix)]
@@ -35,8 +36,14 @@ pub(super) struct Outcome {
     pub output: String,
     #[serde(default)]
     pub diff: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<revisions::Revision>,
     #[serde(default)]
     pub error: bool,
+    // A client shell can exit zero after a server error. This local signal
+    // guides the next step without changing the command's reported status.
+    #[serde(skip)]
+    pub service_diagnostic: bool,
     #[serde(default)]
     pub repo: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,10 +94,25 @@ impl Call {
             Ok(&self.name)
         }
     }
+    // The inspector reads the live working tree even while a foreground tool
+    // owns the gate. Git runs with GIT_OPTIONAL_LOCKS=0. Keep the exception
+    // narrow so mutations, shell commands and model file reads stay ordered.
+    pub(super) async fn workspace_guard<'a>(
+        &self,
+        gate: &'a AsyncMutex<()>,
+    ) -> Option<tokio::sync::MutexGuard<'a, ()>> {
+        if self.name == "git" && matches!(self.action(), Ok("status" | "diff" | "log")) {
+            None
+        } else {
+            Some(gate.lock().await)
+        }
+    }
+
     pub fn writes(&self) -> bool {
         !matches!(
             self.action(),
-            Ok("read_file"
+            Ok("todowrite"
+                | "read_file"
                 | "list_files"
                 | "search"
                 | "glob"
@@ -192,7 +214,7 @@ pub(super) fn tools(write: bool, commands: bool, web: bool) -> Vec<Value> {
         ),
         spec(
             "read_file",
-            "Read a specific range of numbered UTF-8 lines. Use search to locate relevant lines first. The default start_line is 1.",
+            "Read numbered UTF-8 lines. Request the relevant section in one call, up to 500 lines for a small file. Reuse text already in the conversation.",
             &[path, ("start_line", "First line, 1-based, default 1"), ("limit", "Number of lines, 1-500, default 120. Up to 24000 source bytes"),
                 ("offset", "Legacy raw byte mode. Use only for a returned next_offset or long-line offset. Never combine with start_line")],
             &["path"],
@@ -205,7 +227,7 @@ pub(super) fn tools(write: bool, commands: bool, web: bool) -> Vec<Value> {
         ),
         spec(
             "search",
-            "Grep one file or a directory recursively. Returns path:line: text. Use the line number as read_file start_line.",
+            "Find text in a file or directory recursively. Returns path:line: text. Use context for nearby code and mode=regex for alternatives.",
             &[path, ("query", "Text or pattern to find"), ("mode", "literal (default) or regex (Rust syntax)"), ("context", "Surrounding lines per match, 0-5, default 0"), ("limit", "Maximum matches, 1-100, default 30")],
             &["query"],
         ),
@@ -245,15 +267,15 @@ pub(super) fn tools(write: bool, commands: bool, web: bool) -> Vec<Value> {
         ));
         list.push(spec(
             "edit_file",
-            "Replace one exact match. Preserve indentation and exclude read_file line numbers. Supply start_line to disambiguate repeated text.",
+            "Replace one exact match using source from a read, previous write or edit diff. Keep indentation, omit line numbers. Include unique context or start_line for repeated text.",
             &[path, ("old", "Exact original source text"), ("new", "Replacement"), ("start_line", "Optional 1-based line where old must begin")],
             &["path", "old", "new"],
         ));
         if commands {
             list.push(spec(
                 "run",
-                "Run a foreground shell command in the session directory. Default timeout 60 seconds. Never use & or nohup to launch a service here. The command group is cleaned up on return. Prefer built-in file and Git tools for inspection.",
-                &[("command", "Shell command"), ("timeout_seconds", "1 to 600 seconds")],
+                "Run a foreground command in the session directory for builds, tests or other shell tasks. Prefer read_file, search, glob and git for inspection. No background jobs.",
+                &[("command", "Shell command"), ("description", "Briefly describe what this command will accomplish"), ("timeout_seconds", "1 to 600 seconds, default 60")],
                 &["command"],
             ));
             #[cfg(unix)]
@@ -313,6 +335,28 @@ pub(super) fn clip(mut s: String, size: usize) -> String {
     }
     s
 }
+// Cargo and other builds put the useful diagnostic at the end of a long log.
+fn command_output(mut text: String) -> String {
+    if text.len() > 24000 {
+        let mut end = text.len() - 16000;
+        while !text.is_char_boundary(end) {
+            end += 1;
+        }
+        let tail = text.split_off(end);
+        text = clip(text, 8000);
+        text.push('\n');
+        text.push_str(&tail);
+    }
+    text
+}
+
+pub(super) fn guidance(root: &Path, cwd: &str) -> Result<String> {
+    let dir = Dir::open_ambient_dir(directory(root, cwd)?, ambient_authority())?;
+    let path = Path::new("AGENTS.md");
+    checked(&dir, path)?;
+    read(&dir, path)
+}
+
 fn checked(dir: &Dir, path: &Path) -> Result<()> {
     let mut prefix = PathBuf::new();
     for part in path.components() {
@@ -475,8 +519,12 @@ fn line_start(text: &str, line: usize) -> Result<usize> {
 }
 
 fn read_page(text: &str, call: &Call) -> Result<Outcome> {
-    const PAGE: usize = 24000;
-    let limit = call.number("limit", 120, 1, 500)?;
+    let page_size = if call.args.get("offset").is_some() {
+        24000
+    } else {
+        50 * 1024
+    };
+    let limit = call.number("limit", 120, 1, 2000)?;
     let raw = call.args.get("offset").is_some();
     ensure!(
         !raw || call.args.get("start_line").is_none(),
@@ -494,11 +542,11 @@ fn read_page(text: &str, call: &Call) -> Result<Outcome> {
     let mut end = pos;
     let mut count = 0;
     for source in remaining.split_inclusive('\n').take(limit) {
-        if end + source.len() > pos + PAGE {
+        if end + source.len() > pos + page_size {
             // Avoid splitting a source line unless that single line exceeds
             // the page. In that case a byte cursor can resume within it.
             if count == 0 {
-                end = pos + PAGE;
+                end = pos + page_size;
                 while !text.is_char_boundary(end) {
                     end -= 1;
                 }
@@ -565,6 +613,13 @@ fn edit(before: &str, call: &Call) -> Result<String> {
     };
     let old = source(call.arg("old")?);
     ensure!(!old.is_empty(), "Expected nonempty old text");
+    if call.args["replaceAll"] == true {
+        ensure!(
+            before.contains(&old),
+            "Original text not found. Check the current source and indentation."
+        );
+        return Ok(before.replace(&old, &source(call.arg("new")?)));
+    }
     let (base, section) = if call.args.get("start_line").is_some() {
         let line = call.number("start_line", 1, 1, usize::MAX)?;
         let start = line_start(before, line)?;
@@ -620,9 +675,7 @@ fn walk_files(dir: &Dir, path: &Path, mut visit: impl FnMut(&Path) -> bool) -> R
     Ok(true)
 }
 
-fn glob_files(dir: &Dir, path: &Path, call: &Call) -> Result<Outcome> {
-    let limit = call.number("limit", 50, 1, 100)?;
-    let pattern = call.arg("pattern")?;
+fn glob_pattern(pattern: &str) -> Result<regex::Regex> {
     ensure!(
         !pattern.is_empty() && pattern.len() <= 512,
         "Use a pattern of 1 to 512 bytes"
@@ -646,7 +699,12 @@ fn glob_files(dir: &Dir, path: &Path, call: &Call) -> Result<Outcome> {
         }
     }
     expr.push_str(r"\z");
-    let matcher = regex::Regex::new(&expr)?;
+    Ok(regex::Regex::new(&expr)?)
+}
+
+fn glob_files(dir: &Dir, path: &Path, call: &Call) -> Result<Outcome> {
+    let limit = call.number("limit", 50, 1, 100)?;
+    let matcher = glob_pattern(call.arg("pattern")?)?;
     let mut paths = Vec::new();
     let complete = walk_files(dir, path, |file| {
         if let Ok(name) = file.strip_prefix(path) {
@@ -682,7 +740,9 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
     )?;
     checked(&dir, path)?;
     match call.name.as_str() {
-        "list_files" => {
+        "list_files" | "read_file"
+            if call.name == "list_files" || dir.symlink_metadata(path)?.is_dir() =>
+        {
             let mut lines = vec![];
             for e in dir.read_dir(path)?.take(501) {
                 let e = e?;
@@ -705,12 +765,27 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
         "glob" => glob_files(&dir, path, call),
         "search" => {
             let mut search = Search::new(call)?;
+            let include = call.args["include"]
+                .as_str()
+                .map(glob_pattern)
+                .transpose()?;
+            let matches = |file: &Path| {
+                include.as_ref().is_none_or(|pattern| {
+                    pattern.is_match(&file.strip_prefix(path).unwrap_or(file).to_string_lossy())
+                        || file
+                            .file_name()
+                            .is_some_and(|name| pattern.is_match(&name.to_string_lossy()))
+                })
+            };
             if dir.symlink_metadata(path)?.is_file() {
-                let complete = search.scan(path, &read(&dir, path)?);
+                let complete = !matches(path) || search.scan(path, &read(&dir, path)?);
                 return Ok(search.finish(complete));
             }
             let mut bytes = 0;
             let complete = walk_files(&dir, path, |file| {
+                if !matches(file) {
+                    return true;
+                }
                 if let Ok(text) = read(&dir, file) {
                     bytes += text.len();
                     return bytes <= 32 * 1024 * 1024 && search.scan(file, &text);
@@ -765,13 +840,16 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
                 let _ = dir.remove_file(&tmp);
             }
             result?;
-            let diff = similar::TextDiff::configure()
+            let mut diff = similar::TextDiff::configure()
                 .timeout(Duration::from_millis(350))
                 .diff_lines(&before, &after)
                 .unified_diff()
                 .context_radius(3)
                 .header(if exists { "before" } else { "/dev/null" }, "after")
                 .to_string();
+            if !exists && diff.is_empty() {
+                diff = format!("--- /dev/null\n+++ {}\n", path.display());
+            }
             let mut output = format!("Wrote {} bytes to {}", after.len(), path.display());
             if call.name == "edit_file" && !diff.is_empty() {
                 output.push('\n');
@@ -819,7 +897,24 @@ fn spawn(cwd: &Path, program: &str, args: &[&str]) -> Result<tokio::process::Chi
         .env("LANG", "C.UTF-8")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0");
-    for name in ["PATH", "HOME", "USER", "TMPDIR", "SystemRoot"] {
+    // Keep the agent's device isolation and build toolchain, not arbitrary
+    // server credentials. Managed processes share this exact environment.
+    for name in [
+        "PATH",
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "SystemRoot",
+        "CUDA_VISIBLE_DEVICES",
+        "CUDA_DEVICE_ORDER",
+        "CUDA_HOME",
+        "CUDA_PATH",
+        "CUDA_COMPUTE_CAP",
+        "CARGO_BUILD_JOBS",
+        "RAYON_NUM_THREADS",
+        "LD_LIBRARY_PATH",
+        "LIBRARY_PATH",
+    ] {
         if let Some(v) = std::env::var_os(name) {
             c.env(name, v);
         }
@@ -828,35 +923,50 @@ fn spawn(cwd: &Path, program: &str, args: &[&str]) -> Result<tokio::process::Chi
     c.process_group(0);
     Ok(c.spawn()?)
 }
+const PROCESS_OUTPUT_LIMIT: usize = 256_000;
+
 async fn process(cwd: &Path, program: &str, args: &[&str]) -> Result<(bool, String)> {
-    timed_process(cwd, program, args, 60).await
+    timed_process(cwd, program, args, 60, PROCESS_OUTPUT_LIMIT).await
 }
 async fn timed_process(
     cwd: &Path,
     program: &str,
     args: &[&str],
     seconds: u64,
+    stdout_limit: usize,
 ) -> Result<(bool, String)> {
     let mut child = spawn(cwd, program, args)?;
     #[cfg(unix)]
     let _group = ChildGroup(child.id().context("No PID")? as i32);
-    async fn collect(mut pipe: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    async fn collect(
+        mut pipe: impl tokio::io::AsyncRead + Unpin,
+        limit: usize,
+    ) -> std::io::Result<Vec<u8>> {
         let mut data = vec![];
+        let mut tail = std::collections::VecDeque::<u8>::new();
         let mut buf = [0u8; 8192];
         loop {
             let n = pipe.read(&mut buf).await?;
             if n == 0 {
                 break;
             }
-            let left = 256000usize.saturating_sub(data.len());
+            let left = limit.saturating_sub(data.len());
             data.extend_from_slice(&buf[..n.min(left)]);
+            if n > left {
+                tail.extend(&buf[left..n]);
+                tail.drain(..tail.len().saturating_sub(16384));
+            }
+        }
+        if !tail.is_empty() {
+            data.extend_from_slice(b"\n[output truncated]\n");
+            data.extend(tail);
         }
         Ok(data)
     }
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (status, mut out, err) = tokio::time::timeout(Duration::from_secs(seconds), async {
-        tokio::try_join!(child.wait(), collect(stdout), collect(stderr))
+        tokio::try_join!(child.wait(), collect(stdout, stdout_limit), collect(stderr, PROCESS_OUTPUT_LIMIT))
     })
     .await
     .with_context(|| format!("Process timed out after {seconds}s. Use timeout_seconds for longer jobs or start_process for test servers."))??;
@@ -866,6 +976,9 @@ async fn timed_process(
     Ok((status.success(), String::from_utf8_lossy(&out).into_owned()))
 }
 async fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    git_with_limit(cwd, args, PROCESS_OUTPUT_LIMIT).await
+}
+async fn git_with_limit(cwd: &Path, args: &[&str], limit: usize) -> Result<String> {
     let mut cmd = vec![
         "--no-pager",
         "--literal-pathspecs",
@@ -881,7 +994,7 @@ async fn git(cwd: &Path, args: &[&str]) -> Result<String> {
         "diff.renames=false",
     ];
     cmd.extend_from_slice(args);
-    let (ok, text) = process(cwd, "git", &cmd).await?;
+    let (ok, text) = timed_process(cwd, "git", &cmd, 60, limit).await?;
     ensure!(ok, "{}", clip(text, 4096));
     Ok(text)
 }
@@ -1008,6 +1121,17 @@ async fn repository(root: &Path, cwd: &Path, call: &Call) -> Result<Outcome> {
     })
 }
 
+pub(super) async fn execute_local(
+    gate: &AsyncMutex<()>,
+    root: &Path,
+    cwd: &str,
+    call: Call,
+    write: bool,
+) -> Result<Outcome> {
+    let _guard = call.workspace_guard(gate).await;
+    execute(root, cwd, call, write, true).await
+}
+
 pub(super) async fn execute(
     root: &Path,
     cwd: &str,
@@ -1025,12 +1149,37 @@ pub(super) async fn execute(
             let cmd = call.arg("command")?;
             let timeout = seconds(&call, "timeout_seconds", 60, 600)?;
             ensure!(timeout > 0, "Set timeout_seconds between 1 and 600");
-            let (ok, text) = timed_process(&path, "sh", &["-c", cmd], timeout).await?;
-            Ok(Outcome {
-                output: clip(text, 24000),
-                error: !ok,
-                ..Default::default()
-            })
+            let dir = match call.args["workdir"].as_str() {
+                Some(wd) => directory(&path, wd)?,
+                None => path.clone(),
+            };
+            let shell = if cfg!(unix) && Path::new("/bin/bash").is_file() {
+                "/bin/bash"
+            } else {
+                "sh"
+            };
+            let workspace = dir
+                .ancestors()
+                .take_while(|p| p.starts_with(root))
+                .find(|p| p.join(".git").exists())
+                .unwrap_or(&path);
+            let before = revisions::snapshot(workspace).await;
+            let result =
+                timed_process(&dir, shell, &["-c", cmd], timeout, PROCESS_OUTPUT_LIMIT).await;
+            let mut out = match result {
+                Ok((ok, text)) => Outcome {
+                    output: command_output(text),
+                    error: !ok,
+                    ..Default::default()
+                },
+                Err(err) => Outcome::failed(err),
+            };
+            if let Some(before) = before {
+                if let Some(after) = revisions::snapshot(workspace).await {
+                    out.revisions = revisions::changes(workspace, before, after).await;
+                }
+            }
+            Ok(out)
         }
         _ => tokio::task::spawn_blocking(move || files(&path, &call)).await?,
     }

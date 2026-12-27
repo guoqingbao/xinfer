@@ -210,7 +210,9 @@ impl Prepared {
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(600))
+                // A streamed generation can outlive any single read.
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(turn::INFERENCE_IDLE)
                 .build()?,
             jobs: Mutex::new(HashMap::new()),
             sharing: AsyncMutex::new(None),
@@ -561,8 +563,8 @@ impl Workspace {
             return web::execute(&self.client, &call).await;
         }
         if s.executor == "local" {
-            let _guard = self.gate.lock().await;
-            executor::execute(&s.workspace, &s.cwd, call, s.mode != Mode::Read, true).await
+            executor::execute_local(&self.gate, &s.workspace, &s.cwd, call, s.mode != Mode::Read)
+                .await
         } else {
             self.remote(&s.executor)?.execute(s.cwd.clone(), call).await
         }
