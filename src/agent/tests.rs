@@ -118,6 +118,52 @@ async fn paths_permissions_and_atomic_edits() -> Result<()> {
     );
     Ok(())
 }
+#[cfg(unix)]
+#[tokio::test]
+async fn git_inspector_stays_responsive_during_a_shell_command() -> Result<()> {
+    use tokio::time::{sleep, timeout};
+    let p = Project::new();
+    let gate = AsyncMutex::new(());
+    let run = |call| executor::execute_local(&gate, &p.0, ".", call, true);
+    let git = |args| run(call("git", args));
+    let setup = run(call("run", json!({"command":
+        "git init -q && echo original > tracked && git add tracked && git -c user.name=Tests -c user.email=test@example.invalid commit -qm base"
+    }))).await?;
+    assert!(!setup.error, "{}", setup.output);
+    let shell = run(call(
+        "run",
+        json!({"command":
+            "echo staged > tracked && git add tracked && echo edited > tracked && echo created > new-file && sleep 30"
+        }),
+    ));
+    tokio::pin!(shell);
+    let review = async {
+        while !p.0.join("new-file").exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(gate.try_lock().is_err());
+        let status = git(json!({"action":"status"})).await?;
+        assert_eq!(status.repo["files"].as_array().unwrap().len(), 2);
+        for (path, staged, expected) in [
+            ("tracked", true, "+staged"),
+            ("tracked", false, "+edited"),
+            ("new-file", false, "+created"),
+        ] {
+            let diff = git(json!({"action":"diff","path":path,"staged":staged})).await?;
+            assert!(diff.diff.contains(expected), "{}", diff.diff);
+        }
+        assert!(git(json!({"action":"log"})).await?.output.contains("base"));
+        let stage = git(json!({"action":"stage","path":"new-file"}));
+        assert!(timeout(Duration::from_millis(50), stage).await.is_err());
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = &mut shell => panic!("shell finished before inspection: {result:?}"),
+        result = timeout(Duration::from_secs(5), review) => result??,
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn git_handles_unborn_dirty_and_staged_files() -> Result<()> {
     let p = Project::new();

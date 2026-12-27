@@ -561,8 +561,8 @@ impl Workspace {
             return web::execute(&self.client, &call).await;
         }
         if s.executor == "local" {
-            let _guard = self.gate.lock().await;
-            executor::execute(&s.workspace, &s.cwd, call, s.mode != Mode::Read, true).await
+            executor::execute_local(&self.gate, &s.workspace, &s.cwd, call, s.mode != Mode::Read)
+                .await
         } else {
             self.remote(&s.executor)?.execute(s.cwd.clone(), call).await
         }

@@ -91,6 +91,20 @@ impl Call {
             Ok(&self.name)
         }
     }
+    // The inspector reads the live working tree even while a foreground tool
+    // owns the gate. Git runs with GIT_OPTIONAL_LOCKS=0. Keep the exception
+    // narrow so mutations, shell commands and model file reads stay ordered.
+    pub(super) async fn workspace_guard<'a>(
+        &self,
+        gate: &'a AsyncMutex<()>,
+    ) -> Option<tokio::sync::MutexGuard<'a, ()>> {
+        if self.name == "git" && matches!(self.action(), Ok("status" | "diff" | "log")) {
+            None
+        } else {
+            Some(gate.lock().await)
+        }
+    }
+
     pub fn writes(&self) -> bool {
         !matches!(
             self.action(),
@@ -1090,6 +1104,17 @@ async fn repository(root: &Path, cwd: &Path, call: &Call) -> Result<Outcome> {
         diff,
         ..Default::default()
     })
+}
+
+pub(super) async fn execute_local(
+    gate: &AsyncMutex<()>,
+    root: &Path,
+    cwd: &str,
+    call: Call,
+    write: bool,
+) -> Result<Outcome> {
+    let _guard = call.workspace_guard(gate).await;
+    execute(root, cwd, call, write, true).await
 }
 
 pub(super) async fn execute(
