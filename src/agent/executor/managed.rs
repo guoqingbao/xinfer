@@ -4,7 +4,12 @@ use super::*;
 use std::collections::VecDeque;
 
 const LOG_BYTES: usize = 8192;
-type Log = Arc<Mutex<VecDeque<u8>>>;
+#[derive(Default)]
+struct Buffer {
+    bytes: VecDeque<u8>,
+    total: usize,
+}
+type Log = Arc<Mutex<Buffer>>;
 
 async fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin, log: Log) -> std::io::Result<()> {
     let mut buf = [0; LOG_BYTES];
@@ -14,9 +19,10 @@ async fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin, log: Log) -> std::io
             return Ok(());
         }
         let mut log = log.lock();
-        let excess = (log.len() + n).saturating_sub(LOG_BYTES);
-        log.drain(..excess);
-        log.extend(&buf[..n]);
+        log.total += n;
+        let excess = (log.bytes.len() + n).saturating_sub(LOG_BYTES);
+        log.bytes.drain(..excess);
+        log.bytes.extend(&buf[..n]);
     }
 }
 
@@ -34,6 +40,48 @@ impl Drop for Managed {
 pub(in crate::agent) struct TurnProcess(Option<Managed>);
 
 impl TurnProcess {
+    pub(in crate::agent) fn log_cursor(&self) -> Option<usize> {
+        self.0.as_ref().map(|p| p.log.lock().total)
+    }
+
+    // The client may exit successfully even though the service failed
+    // (for example curl piped through head). Include only fresh diagnostics,
+    // without changing the client exit status or repeating the startup log.
+    pub(in crate::agent) fn with_diagnostics(&self, cursor: usize, mut out: Outcome) -> Outcome {
+        if let Some(p) = &self.0 {
+            let mut log = p.log.lock();
+            let n = log.total.saturating_sub(cursor).min(log.bytes.len());
+            let offset = log.bytes.len() - n;
+            let text = String::from_utf8_lossy(&log.bytes.make_contiguous()[offset..]);
+            let mut lines = text
+                .lines()
+                .filter(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    [
+                        "error",
+                        "panicked",
+                        "failed",
+                        "exception",
+                        "fatal",
+                        "aborted",
+                    ]
+                    .iter()
+                    .any(|s| lower.contains(s))
+                })
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>();
+            if !lines.is_empty() {
+                lines.reverse();
+                out.service_diagnostic = true;
+                out.output
+                    .push_str("\n[Managed process diagnostics during this command]\n");
+                out.output.push_str(&clip(lines.join("\n"), 2400));
+            }
+        }
+        out
+    }
+
     pub(in crate::agent) fn has_handle(&self) -> bool {
         self.0.is_some()
     }
@@ -102,7 +150,7 @@ impl TurnProcess {
             .as_mut()
             .context("No managed process. Use start_process first.")?;
         let result = tokio::time::timeout(wait, &mut p.task).await;
-        let log = String::from_utf8_lossy(p.log.lock().make_contiguous()).into_owned();
+        let log = String::from_utf8_lossy(p.log.lock().bytes.make_contiguous()).into_owned();
         let elapsed = p.started.elapsed().as_secs();
         match result {
             Err(_) => Ok(Outcome::text(format!("Running for {elapsed}s. Check readiness before testing. Automatically stopped at end of turn or after 15 minutes.\n{log}"))),
