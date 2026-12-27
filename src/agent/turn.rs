@@ -1042,6 +1042,22 @@ mod tests {
     }
 
     #[test]
+    fn read_limits_match_each_tool_interface() {
+        for (local, name, path_key, max) in [
+            (false, "read_file", "path", 500),
+            (true, "read", "filePath", 2000),
+        ] {
+            let tools = toolbox::definitions(false, local, false);
+            let read = |limit| json!({"id":"1","function":{"name":name,"arguments":{(path_key):"lib.rs","limit":limit}}});
+            let calls = validate_calls(&[read(max)], &tools).unwrap();
+            let call = toolbox::native(calls.into_iter().next().unwrap(), ".");
+            assert_eq!(call.name, "read_file");
+            assert_eq!(call.args, json!({"path":"lib.rs","limit":max}));
+            assert!(validate_calls(&[read(max + 1)], &tools).is_err());
+        }
+    }
+
+    #[test]
     fn validate_entire_batch_and_normalize_arguments() {
         let tools = executor::tools(true, true, false);
         let read = json!({"id":"1","function":{"name":"read_file","arguments":{"path":"lib.rs","offset":10}}});

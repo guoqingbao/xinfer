@@ -697,10 +697,15 @@ async fn search_context_is_not_repeated_and_legacy_byte_offsets_resume() -> Resu
     assert!(one.output.contains("truncated") && !one.output.contains("fn stop"));
     let literal = p.run("search", json!({"query":"^fn"})).await?;
     assert!(literal.output.starts_with("No matches"));
+    // Both read schemas use this executor. The local tool allows 2,000 lines.
+    let page = p
+        .run("read_file", json!({"path":"src.rs","limit":2000}))
+        .await?;
+    assert!(page.output.contains("6: fn stop"));
     for args in [
         json!({"offset":1}),
         json!({"limit":0}),
-        json!({"limit":501}),
+        json!({"limit":2001}),
     ] {
         let mut args = args;
         args["path"] = json!("src.rs");
