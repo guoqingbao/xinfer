@@ -390,57 +390,6 @@ fn request(
     body
 }
 
-// OpenCode's pruning pass walks backwards across two user boundaries
-// before considering older completed outputs. Protect a further 40k tokens
-// and only rewrite the model history when it saves at least 20k tokens.
-fn prune(tok: &tokenizers::Tokenizer, history: &[Value]) -> Result<Option<Vec<Value>>> {
-    let mut keep = 0;
-    let mut removed = 0;
-    let mut pruned = history.to_vec();
-    let mut names = HashMap::new();
-    for call in history
-        .iter()
-        .filter_map(|m| m["tool_calls"].as_array())
-        .flatten()
-    {
-        if let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str()) {
-            names.insert(id, name);
-        }
-    }
-    let mut turns = 0;
-    for msg in pruned.iter_mut().rev() {
-        if msg["role"] == "user" {
-            turns += 1;
-        }
-        if turns < 2 || msg["role"] != "tool" {
-            continue;
-        }
-        let Some(text) = msg["content"].as_str() else {
-            continue;
-        };
-        let tokens = count(tok, text)?;
-        if keep < 40_000 {
-            keep += tokens;
-            continue;
-        }
-        let name = names
-            .get(msg["tool_call_id"].as_str().unwrap_or_default())
-            .copied();
-        if tokens < 512
-            || text.starts_with("Failed:")
-            || !matches!(
-                name,
-                Some("read" | "grep" | "glob" | "bash" | "read_file" | "search" | "run")
-            )
-        {
-            continue;
-        }
-        msg["content"] = json!(excerpt(tok, text, 160)?);
-        removed += tokens - 160;
-    }
-    Ok((removed >= 20_000).then_some(pruned))
-}
-
 fn continue_request(body: &mut Value) {
     let feedback = "The previous response was interrupted. Continue the original task from the last received text and completed tool results. Do not repeat earlier prose or completed actions. No tool call from the interrupted response ran. If a tool call was cut off, issue a complete smaller call now, splitting large edits into separate steps. Follow the current tool permissions.";
     body["messages"]
@@ -477,24 +426,6 @@ pub(super) async fn prepare(
     let reserve = (app.limit / 20).min(256);
     let hard = app.limit.saturating_sub(reserve);
     let mut used = before;
-    // Try cheap pruning at the start of a new turn or before summarizing.
-    // Do not discard evidence if pruning alone cannot avert compaction.
-    if before > 60_000
-        && (before >= trigger
-            || next == NextStep::Recover
-            || messages.last().is_some_and(|msg| msg["role"] == "user"))
-    {
-        if let Some(pruned) = prune(&app.tokenizer, messages)? {
-            let candidate = request(&pruned);
-            let after = tokens(app, &candidate)?;
-            if after + 20_000 <= before && after < trigger.min(hard) {
-                app.db.event(&s.id,"compaction",json!({"before":before,"after":after,
-                    "percent":s.compact_percent,"pruned":true,"fallback":false,"messages":&pruned[1..]}))?;
-                *messages = pruned;
-                return Ok((candidate, true));
-            }
-        }
-    }
     if let Some(mut plan) = plan(
         &app.tokenizer,
         messages,
@@ -942,27 +873,24 @@ mod tests {
     }
 
     #[test]
-    fn pruning_protects_recent_turns_and_preserves_call_ids() -> Result<()> {
+    fn follow_up_keeps_large_tool_results_below_the_session_threshold() -> Result<()> {
         let tok = tokenizer();
-        let mut history = vec![];
-        for (id, size) in [
-            ("old", 22_000),
-            ("kept", 41_000),
-            ("recent", 1024),
-            ("latest", 1024),
-        ] {
+        let mut history = vec![json!({"role":"system","content":"rules"})];
+        for (id, size) in [("old", 30_000), ("recent", 42_000)] {
             history.push(json!({"role":"user","content":id}));
-            history.push(
-                json!({"role":"assistant","tool_calls":[{"id":id,"function":{"name":"read"}}]}),
-            );
+            history.push(json!({"role":"assistant","tool_calls":[
+                {"id":id,"type":"function","function":{"name":"bash","arguments":"{}"}}
+            ]}));
             history.push(json!({"role":"tool","tool_call_id":id,"content":"line ".repeat(size)}));
         }
-        assert!(prune(&tok, &history[..9])?.is_none());
-        let pruned = prune(&tok, &history)?.unwrap();
-        assert_eq!(pruned[2]["tool_call_id"], "old");
-        assert!(pruned[2]["content"].as_str().unwrap().contains("omitted"));
-        assert_eq!(pruned[3..], history[3..]);
-        assert!(prune(&tok, &pruned)?.is_none());
+        history.push(json!({"role":"user","content":"Continue"}));
+        let limit = 917_760;
+        let trigger = threshold(limit, 80);
+        assert_eq!(trigger, 734_208);
+        let before = measure(&history)?;
+        assert!(plan(&tok, &history, measure, before, trigger, limit - 256)?.is_none());
+        let body = request("model", false, &history, &[], NextStep::Continue);
+        assert_eq!(body["messages"].as_array().unwrap(), &history);
         Ok(())
     }
 
