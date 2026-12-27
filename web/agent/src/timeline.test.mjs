@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { addPromptUsage, fileRevisions, timeline } from './timeline.mjs'
+import { addPromptUsage, fileRevisions, latestTodos, timeline, todoItems } from './timeline.mjs'
 test('group related calls before each plain message and preserve approvals', () => {
   const events = []
   const add = (kind, data = {}) => events.push({ kind, data, id: events.length + 1 })
@@ -102,4 +102,41 @@ test('show every saved file revision alongside its tool, including legacy direct
     assert.deepEqual(fileRevisions({ path, diff, revisions: [] }), [{ path, kind, diff }])
   }
   assert.deepEqual(fileRevisions({ output: 'unchanged', diff: '' }), [])
+})
+
+test('live task list follows successful results across polls and preserves past updates', () => {
+  const first = [{ content: 'Inspect', status: 'in_progress', priority: 'high' }]
+  const second = [
+    { content: 'Inspect', status: 'completed' },
+    { content: 'Port', status: 'in_progress' },
+    { content: 'Build', status: 'pending' },
+    { content: 'Optional', status: 'cancelled' },
+  ]
+  const call = (id, todos) => ({ kind: 'call', data: { id, call: { name: 'todowrite', args: { todos } } } })
+  const result = (id, todos) => ({ kind: 'tool', data: { id, name: 'todowrite', output: JSON.stringify(todos) } })
+  const events = [call('a', first), result('a', first), { kind: 'compaction' }, call('b', second)]
+  assert.deepEqual(latestTodos(events), first)
+  events.push(result('b', second), { kind: 'assistant', data: { content: 'Working' } })
+  assert.deepEqual(latestTodos(events), second)
+  assert.deepEqual(latestTodos(events.slice(4)), second)
+  assert.deepEqual(timeline([{ kind: 'tool', data: { name: 'todowrite', output: '[]' } }]), [])
+  assert.deepEqual(todoItems(timeline(events)[0].items[0].result), first)
+  events.push(result('c', []))
+  assert.deepEqual(latestTodos(events), [])
+})
+
+test('failed, skipped or malformed updates never replace the last confirmed task list', () => {
+  const plan = [{ content: 'Build', status: 'pending' }]
+  const tool = (fields) => ({ kind: 'tool', data: { name: 'todowrite', ...fields } })
+  const events = [
+    tool({ output: JSON.stringify(plan) }),
+    tool({ output: '[]', error: true }),
+    tool({ output: '[]', skipped: true }),
+    tool({ output: '[]', name: 'run' }),
+    tool({ output: 'invalid' }),
+    tool({ output: '[null]' }),
+    tool({ output: '[{"status":"unknown","content":"invalid"}]' }),
+  ]
+  assert.deepEqual(latestTodos(events), plan)
+  assert.deepEqual(latestTodos([...events, { kind: 'user' }]), [])
 })

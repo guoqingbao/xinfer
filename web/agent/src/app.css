@@ -524,6 +524,7 @@ kbd {
   position: relative;
 }
 .chatpane {
+  --session-gutter: clamp(25px, 3%, 64px);
   flex-direction: column;
 }
 .welcome .chatpane {
@@ -610,8 +611,8 @@ kbd {
 }
 .composewrap {
   margin: 0 auto;
-  width: min(800px, 100%);
-  padding: 8px 25px 15px;
+  width: 100%;
+  padding: 8px var(--session-gutter) 15px;
   flex: none;
 }
 .composer {
@@ -793,7 +794,7 @@ kbd {
   overflow-anchor: none;
   flex: 1;
   min-height: 0;
-  padding: 18px 26px;
+  padding: 18px var(--session-gutter);
 }
 .timeline [data-saved='true'] {
   animation: none;
@@ -807,10 +808,6 @@ kbd {
   justify-content: center;
   color: var(--muted);
   font-size: 12px;
-}
-.timeline > div {
-  margin: auto;
-  max-width: 740px;
 }
 .user {
   width: fit-content;
@@ -1864,4 +1861,88 @@ dialog.wide {
   font-weight: 400;
   color: var(--muted);
   margin-top: 3px;
+}
+
+.liveTodos {
+  flex: none;
+  border-bottom: 1px solid var(--border);
+}
+.liveTodos summary {
+  padding-inline: var(--session-gutter);
+}
+.todoList summary {
+  font-size: 12px;
+}
+.todoList summary strong {
+  color: var(--fg);
+  white-space: nowrap;
+}
+.todoList summary small {
+  padding: 2px 8px;
+  background: var(--light);
+  border-radius: 10px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.todoList summary span {
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.todoList ul {
+  position: relative;
+  list-style: none;
+  padding: 0 12px 8px;
+  margin: 0;
+  max-height: min(28dvh, 280px);
+  overflow: auto;
+}
+.liveTodos ul {
+  padding-inline: var(--session-gutter);
+  max-height: min(21dvh, 210px);
+}
+.todoList li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto 82px;
+  align-items: center;
+  gap: 9px;
+  padding-block: 4px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.todoList li svg {
+  width: 15px;
+  height: 15px;
+}
+.todoList li small {
+  text-align: right;
+}
+.todoList li small:last-child {
+  grid-column: -2;
+}
+.todoList .in_progress,
+.todoList .completed svg {
+  color: var(--accent);
+}
+.todoList .in_progress span {
+  font-weight: 600;
+}
+.todoList .todoPriority {
+  color: var(--muted);
+}
+.todoList :is(.completed, .cancelled) span {
+  text-decoration: line-through;
+}
+@media (max-width: 800px) {
+  .liveTodos :is(summary, ul) {
+    padding-inline: 15px;
+  }
+  .todoList li {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .todoList .todoPriority {
+    display: none;
+  }
 }

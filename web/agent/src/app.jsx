@@ -50,6 +50,10 @@ import {
   Box,
   MoreHorizontal,
   ClipboardList,
+  Circle,
+  CircleCheck,
+  CircleDot,
+  CircleSlash,
 } from 'lucide-react'
 import {
   api,
@@ -74,7 +78,7 @@ import {
 import { Inspector, Review, KV } from './inspector'
 import { Logs } from './activity'
 import { Settings as Preferences, Stats } from './pages'
-import { addPromptUsage, fileRevisions, timeline } from './timeline.mjs'
+import { addPromptUsage, fileRevisions, latestTodos, timeline, todoItems } from './timeline.mjs'
 import './app.css'
 
 function preference(key, initial) {
@@ -484,6 +488,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
   const compactHint = t(`Auto-compact at ${compactPercent}%`, `达到 ${compactPercent}% 时自动压缩`)
   const ready = !id || savedThrough !== null
   const rows = React.useMemo(() => timeline(events, older), [events, older])
+  const todos = React.useMemo(() => latestTodos(events), [events])
   const busy = !!job.status || waiting || !ready
   const call = (suffix, body, method) => api('sessions/' + id + suffix, body, method)
   async function poll(stale) {
@@ -805,6 +810,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
                 </IconButton>
               </div>
             </div>
+            {!!todos.length && <TodoList items={todos} live />}
             <div
               className="timeline"
               aria-busy={!ready}
@@ -1288,6 +1294,69 @@ function ApprovalButtons({ decision }) {
     </div>
   )
 }
+function TodoList({ items, live = false }) {
+  const t = useT()
+  const [open, setOpen] = useState(() => live && window.innerWidth > 800 && window.innerHeight >= 720)
+  const list = useRef(null)
+  const active = items.findIndex((item) => item.status === 'in_progress')
+  useLayoutEffect(() => {
+    if (!live || !open || active < 0) return
+    const row = list.current.children[active]
+    const top = row.offsetTop
+    const bottom = top + row.offsetHeight
+    if (top < list.current.scrollTop || bottom > list.current.scrollTop + list.current.clientHeight) {
+      list.current.scrollTop = top
+    }
+  }, [live, open, active])
+  const done = items.filter((item) => item.status === 'completed').length
+  const total = items.filter((item) => item.status !== 'cancelled').length
+  const status = {
+    pending: [Circle, t('Pending', '待处理')],
+    in_progress: [CircleDot, t('In progress', '进行中')],
+    completed: [CircleCheck, t('Completed', '已完成')],
+    cancelled: [CircleSlash, t('Cancelled', '已取消')],
+  }
+  const priority = { high: t('High', '高'), medium: t('Medium', '中'), low: t('Low', '低') }
+  return (
+    <details
+      className={'todoList ' + (live ? 'liveTodos' : 'tool')}
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary>
+        <ClipboardList />
+        <strong>{live ? t('Tasks', '任务') : t('Task update', '任务更新')}</strong>
+        <small aria-live={live ? 'polite' : undefined}>
+          {total
+            ? t(`${done}/${total} done`, `已完成 ${done}/${total}`)
+            : items.length
+              ? t('Cancelled', '已取消')
+              : t('Cleared', '已清空')}
+        </small>
+        <span>{!open && items[active]?.content}</span>
+        <ChevronDown />
+      </summary>
+      <ul ref={list}>
+        {items.map(({ content, status: state, priority: level }, i) => {
+          const [Icon, label] = status[state]
+          return (
+            <li key={i} className={state}>
+              <Icon aria-hidden="true" />
+              <span>{content}</span>
+              {Object.hasOwn(priority, level) && (
+                <small className="todoPriority" title={t('Priority', '优先级')}>
+                  {priority[level]}
+                </small>
+              )}
+              <small>{label}</small>
+            </li>
+          )
+        })}
+      </ul>
+    </details>
+  )
+}
+
 function ToolOutput({ name, args, result }) {
   const t = useT()
   const terminal = ['run', 'start_process', 'process_status', 'stop_process'].includes(name)
@@ -1342,6 +1411,8 @@ function Tool({ d, result, approval, decision, review, busy, approved, scope }) 
   const [open, setOpen] = useState(false)
   const t = useT(),
     { name, args } = d.call
+  const todos = todoItems(result)
+  if (todos) return <TodoList items={todos} />
   const shell = name === 'run' || name === 'start_process'
   const I =
     {
@@ -1358,6 +1429,7 @@ function Tool({ d, result, approval, decision, review, busy, approved, scope }) 
       stop_process: Terminal,
       git: GitBranch,
       list_files: FolderOpen,
+      todowrite: ClipboardList,
     }[name] || Box
   return (
     <div className={'tool ' + (approval ? 'pending' : '')}>
@@ -1394,14 +1466,20 @@ function Tool({ d, result, approval, decision, review, busy, approved, scope }) 
           )}
           <ChevronDown />
         </summary>
-        {(open || approval) && (
+        {(open || approval) && name !== 'todowrite' && (
           <pre>
             {Object.entries(args)
-              .map(([k, v]) => k + '  ' + v)
+              .map(([k, v]) => k + '  ' + (typeof v === 'object' ? JSON.stringify(v) : v))
               .join('\n\n')}
           </pre>
         )}
-        {open && result && <ToolOutput name={name} args={args} result={result} />}
+        {open &&
+          result &&
+          (name === 'todowrite' && !result.error && !result.skipped ? (
+            <p className="tooloutput muted">{t('Could not read this task update.', '无法读取此任务更新。')}</p>
+          ) : (
+            <ToolOutput name={name} args={args} result={result} />
+          ))}
       </details>
       {approval && (
         <div className="permission">
