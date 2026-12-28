@@ -34,9 +34,9 @@ def inventory(size, repetitive):
     )
 
 
-def check(base, model, prompt, repeat, effort):
+def check(base, model, prompt, repeat, args):
     body = dict(model=model, messages=[dict(role="user", content=prompt)],
-                temperature=0, max_tokens=2048, reasoning_effort=effort, stream=True,
+                temperature=0, max_tokens=2048, reasoning_effort=args.effort, stream=True,
                 stream_options={"include_usage": True})
     request = Request(base + "/chat/completions", json.dumps(body).encode(),
                       {"Content-Type": "application/json"})
@@ -60,6 +60,8 @@ def check(base, model, prompt, repeat, effort):
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
     tokens = usage["prompt_tokens"]
     ok = finish == "stop" and answer == ANSWER and (not repeat or cached >= tokens - 128)
+    if args.require_reasoning:
+        ok &= reasoning_chars > 0
     print(json.dumps(dict(ok=ok, repeat=repeat, prompt=tokens, cached=cached,
                           decoded=usage["completion_tokens"], finish=finish,
                           reasoning_chars=reasoning_chars, answer_chars=len(answer))), flush=True)
@@ -70,6 +72,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="Server URL including /v1")
     parser.add_argument("--effort", default="none")
+    parser.add_argument("--require-reasoning", action="store_true",
+                        help="Fail if the stream contains no reasoning text")
+    parser.add_argument("--extended", action="store_true",
+                        help="Include a 53k-token prompt and replay")
     args = parser.parse_args()
     base = args.base.rstrip("/")
     with urlopen(base + "/models", timeout=15) as response:
@@ -77,10 +83,13 @@ def main():
     if "muse" not in model.lower():
         parser.error(f"Expected Muse, got {model}")
     passed = True
-    for size, repetitive in [(880, False), (1000, True), (1900, False)]:
+    sizes = [(880, False), (1000, True), (1900, False)]
+    if args.extended:
+        sizes.append((3600, False))
+    for size, repetitive in sizes:
         prompt = inventory(size, repetitive)
         for repeat in [False, True]:
-            passed &= check(base, model, prompt, repeat, args.effort)
+            passed &= check(base, model, prompt, repeat, args)
     return 0 if passed else 1
 
 
