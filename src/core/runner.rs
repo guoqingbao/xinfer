@@ -772,6 +772,7 @@ impl ModelRunner {
                     ModelType::GLM4MoeLite | ModelType::DeepSeek | ModelType::GLM5
                 );
                 params = Some(FlashInferKvParams {
+                    sliding_window: config.sliding_window.filter(|&w| w > 0),
                     kv_dtype: k_cache.dtype(),
                     out_dtype: dtype,
                     page_size,
@@ -1622,6 +1623,15 @@ impl ModelRunner {
 
             if !self.is_mla_model() {
                 if let Some(params) = self.flashinfer_kv_params {
+                    use attention_rs::flashinfer::PrefillWindow;
+                    // Local and global layers reuse this plan. The number of
+                    // KV splits can differ once a sequence exceeds the window.
+                    let window = match params.sliding_window {
+                        Some(w) if kv_len_arr_host.iter().any(|&n| n as usize > w) => {
+                            PrefillWindow::Mixed
+                        }
+                        _ => PrefillWindow::Uniform(None),
+                    };
                     prefill_plan_info = Some(attention_rs::flashinfer::prefill_plan(
                         &self.device,
                         &cu_seqlens_q_host_u32,
@@ -1634,7 +1644,7 @@ impl ModelRunner {
                         params.head_dim,
                         params.page_size,
                         params.out_dtype,
-                        None,
+                        window,
                         Some(params.kv_dtype),
                         false,
                     )?)
