@@ -49,6 +49,9 @@ const longSession = Array.from({ length: 140 }, (_, i) => [
   .flat()
   .map((e, i) => ({ ...e, id: i + 1, ts: Date.now() - 420000 + i * 1000 }))
 const historyRequests = []
+// Hold the first automatic backfill until the reader has scrolled up.
+let releaseEarlier
+const earlierReady = new Promise((resolve) => { releaseEarlier = resolve })
 let streaming = { status: 'thinking', decode_tps: 87.25 }
 let deletes = [],
   shouldFail = false
@@ -188,6 +191,7 @@ const serve = async (r) => {
     if (id === 'session2') {
       historyRequests.push(q.toString())
       if (q.has('before')) {
+        if (+q.get('before')) await earlierReady
         const end = (+q.get('before') || longSession.length + 1) - 1
         const start = Math.max(0, end - 126)
         return done({ events: longSession.slice(start, end), older: start > 0 })
@@ -366,14 +370,9 @@ const serve = async (r) => {
     })
     const firstPrompt = p.getByText('Prompt 99', { exact: true })
     const topBefore = (await firstPrompt.boundingBox()).y
-    await click('.loadHistory')
-    await p.getByText('Prompt 57', { exact: true }).waitFor()
-    assert(Math.abs((await firstPrompt.boundingBox()).y - topBefore) < 2)
-    assert.equal(await readContext(), '42.7%')
-    await click('.loadHistory')
-    await p.getByText('Prompt 15', { exact: true }).waitFor()
-    await click('.loadHistory')
+    releaseEarlier()
     await p.getByText('Prompt 1', { exact: true }).waitFor()
+    assert(Math.abs((await firstPrompt.boundingBox()).y - topBefore) < 2)
     assert.equal(await timeline.locator('.answer').count(), 140)
     assert.equal(await p.locator('.loadHistory').count(), 0)
     assert.equal(await readContext(), '42.7%')

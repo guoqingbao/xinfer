@@ -228,12 +228,15 @@ export function ServerSettings({ db, notify }) {
     model = pending?.model,
     draft = pending?.draft,
     current = data?.models.find((m) => m.current)
+  const cache = db.fp8 ? 'FP8' : 'Q8_0'
+  const cacheAction = db.fp8 ? 'set_fp8' : 'set_q8_0'
+  const cacheEnabled = db.fp8?.enabled ?? db.q8_0
   const labels = {
     stop: t('Stop server', '停止服务'),
     restart: t('Restart server', '重启服务'),
-    set_q8_0: pending?.enabled
-      ? t('Restart with Q8_0', '重启并启用 Q8_0')
-      : t('Restart without Q8_0', '重启并关闭 Q8_0'),
+    [cacheAction]: pending?.enabled
+      ? t('Restart with ' + cache, '重启并启用 ' + cache)
+      : t('Restart without ' + cache, '重启并关闭 ' + cache),
     switch: draft
       ? model.current
         ? t('Restart with DFlash2', '重启并启用 DFlash2')
@@ -307,24 +310,33 @@ export function ServerSettings({ db, notify }) {
             </button>
           </div>
         </div>
-        {typeof db.q8_0 === 'boolean' && (
+        {typeof cacheEnabled === 'boolean' && (
           <div className="modelLine cacheOption">
             <div>
               <strong>{t('Quantized KV cache', '量化 KV 缓存')}</strong>
               <small>
-                {t('Q8_0 uses less memory per token. Changes require a restart.',
-                   'Q8_0 可减少每个 token 的内存占用。更改后需重启服务。')}
+                {db.fp8 && (
+                  <>
+                    FP8 · {[...new Set(db.fp8.ranks.map((r) => 'SM' + r.sm + ' · ' + r.backend))].join(', ')}
+                    <br />
+                  </>
+                )}
+                {db.fp8?.ranks.some((r) => r.software)
+                  ? t('Software FP8 saves memory but may slow inference. Restart required.',
+                      '软件 FP8 可节省显存，但可能降低推理速度。更改后需重启。')
+                  : t(cache + ' uses less memory per token. Changes require a restart.',
+                      cache + ' 可减少每个 token 的内存占用。更改后需重启服务。')}
               </small>
             </div>
             <button
               type="button"
               role="switch"
-              aria-checked={db.q8_0}
+              aria-checked={cacheEnabled}
               aria-label={t('Quantized KV cache', '量化 KV 缓存')}
               disabled={disabled || !!pending || busy}
-              onClick={() => ask({ action: 'set_q8_0', enabled: !db.q8_0 })}
+              onClick={() => ask({ action: cacheAction, enabled: !cacheEnabled })}
             >
-              {db.q8_0 ? t('On · Q8_0', '已开启 · Q8_0') : t('Off · Auto', '已关闭 · 自动')}
+              {cacheEnabled ? t('On · ' + cache, '已开启 · ' + cache) : t('Off · Auto', '已关闭 · 自动')}
               <span aria-hidden="true" />
             </button>
           </div>
@@ -507,7 +519,7 @@ export function ServerSettings({ db, notify }) {
                   'Stop inference, chat and the agent workspace? You’ll need to start xInfer again from the terminal.',
                   '确定停止推理、聊天和智能体工作区吗？需要在终端中重新启动 xInfer。',
                 )
-              : action === 'set_q8_0'
+              : action === cacheAction
                 ? t(
                     'Restart this model to change the KV cache? All other launch settings will stay the same.',
                     '重启当前模型以更改 KV 缓存？其他启动设置将保持不变。',
@@ -534,11 +546,11 @@ export function ServerSettings({ db, notify }) {
           </div>
           <div className="note">
             {db.model}
-            {action === 'set_q8_0' && (
+            {action === cacheAction && (
               <>
                 <br />
                 <strong>
-                  {t('KV cache', 'KV 缓存')} · {pending.enabled ? 'Auto → Q8_0' : 'Q8_0 → Auto'}
+                  {t('KV cache', 'KV 缓存')} · {pending.enabled ? 'Auto → ' + cache : cache + ' → Auto'}
                 </strong>
               </>
             )}

@@ -11,7 +11,7 @@ use super::{
     ChatChoice, ChatChoiceChunk, ChatCompletionChunk, ChatCompletionRequest,
     ChatCompletionResponse, ChatMessage, ChatResponseMessage, CompletionTokensDetails, Delta,
     EmbeddingData, EmbeddingOutput, EmbeddingUsage, ErrorMsg, PromptTokensDetails, ServerData,
-    Usage, UsageQuery, UsageResponse,
+    Usage, UsageQuery,
 };
 use crate::core::engine::{LLMEngine, StreamItem};
 use crate::server::parser::{BufferedFinalizeResult, StreamResult, StreamToolParser};
@@ -1541,30 +1541,17 @@ pub async fn create_embeddings(
     get,
     tag = "xinfer",
     path = "/v1/usage",
-    request_body = UsageQuery,
+    params(("session_id" = Option<String>, Query, description = "Chat session to inspect")),
     responses((status = 200, description = "Token Usage Request"))
 )]
 pub async fn get_usage(
     State(state): State<Arc<ServerData>>,
     Query(request): Query<UsageQuery>,
 ) -> ChatResponder {
-    let engine = state.engine.read();
-    let stats = match engine.get_usage_stats(request.session_id.clone()) {
-        Ok(s) => s,
-        Err(e) => {
-            return ChatResponder::InternalError(format!("Failed to obtain usage status {:?}", e));
-        }
-    };
-
-    ChatResponder::Usage(UsageResponse {
-        token_used: stats.token_used,
-        max_model_len: stats.max_model_len,
-        used_kvcache_tokens: stats.used_kvcache_tokens,
-        total_kv_cache_tokens: stats.total_kv_cache_tokens,
-        swap_used: stats.swap_used,
-        total_swap_memory: stats.total_swap_memory,
-        session_status: stats.session_status,
-    })
+    match state.engine.read().get_usage_stats(request.session_id) {
+        Ok(stats) => ChatResponder::Usage(stats),
+        Err(e) => ChatResponder::InternalError(format!("Failed to obtain usage status {:?}", e)),
+    }
 }
 
 #[utoipa::path(

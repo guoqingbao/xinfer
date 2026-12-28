@@ -30,14 +30,16 @@ The browser test redirects a pending write, confirms the original file is absent
 
 The parallel test creates six read-only sessions with a shared long prefix. It checks all 12 responses against distinct tags and requires at least 75% prompt reuse on each follow-up. Run with prefix caching enabled and enough free capacity for the batch. This threshold is a regression check for the fixture.
 
-## Live Metal KV-cache restart
+## Live CUDA or Metal KV-cache restart
 
-Launch a disposable local Agent with a supported Metal GGUF target using Auto or Q8_0. Redirect the server output to a private log and set `XINFER_AGENT_URL` as above. The test cancels each change first, then restarts twice, checks the live cache dtype in the log, and verifies that the original model, draft and cache mode return.
+Launch a disposable local Agent with a compatible CUDA target using Auto or FP8, or a Metal GGUF target using Auto or Q8_0. Redirect the server output to a private log and set `XINFER_AGENT_URL` as above. The test cancels each change first, then restarts twice, checks the live cache dtype in the log, requests a completion after each restart, and verifies that the original model, draft and cache mode return.
 
 ```bash
 export AGENT_SERVER_LOG=/path/to/private-server.log
 NODE_PATH="$tools/node_modules" node tests/agent/kv-cache-live.cjs
 ```
+
+For Qwen instruction models with at least 24,576 tokens of context, set `XINFER_LONG_KV_TEST=1` and launch with `--prefill-chunk-size 4096`. In both cache modes the test checks retrieval from a multi-chunk inventory and verifies all 400 numbers in a response longer than 1,000 tokens. It accepts either whitespace or comma separators. The short test also checks usage polling for saved sessions after restart.
 
 ## Live DFlash2 restart
 

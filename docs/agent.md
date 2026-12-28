@@ -26,9 +26,14 @@ The agent calls the API from the server. Chat UI calls it from the browser, so r
 
 Open **Settings → Inference server** to restart or stop the server. Confirm the action after active requests and agent turns finish. Restart reloads the current model and retains the API address, workspace, history and login. Executor sharing ends at shutdown. **Stop** closes all three listeners. Start xInfer from the terminal to bring them back.
 
-For a supported GGUF model on a local Metal server, **Quantized KV cache** shows the running mode. **On · Q8_0** uses 34 bytes per 32 cached values, compared with 64 bytes for BF16 or F16. This can increase available context. It can also change generated text, and throughput depends on the workload. Confirming a change restarts the same model with `--kvcache-dtype=q8_0` or removes the option for **Off · Auto**. All other arguments, including the draft model and proposal count, stay unchanged. The workspace reconnects and shows the mode that actually loaded. If startup fails, the launcher restores the previous arguments.
+**Quantized KV cache** switches a managed, single-node server between Auto and a compatible cache format. The switch is hidden for unsupported layouts, disaggregated serving and other explicit cache modes.
 
-The switch is available on managed single-node servers using Auto or Q8_0 and compatible local paged attention. When upgrading from an older launcher, stop it and launch the updated binary once so the supervisor supports cache changes.
+- **CUDA** offers FP8 for compatible paged attention on SM80 and newer, for both GGUF and safetensors. Model weight precision is independent of cache precision. Every selected GPU must support the cache. Settings shows the GPU architecture and the FP8 backend. Software conversion can reduce throughput.
+- **Metal** offers Q8_0 for supported GGUF models. It stores 32 values in 34 bytes, compared with 64 bytes for BF16 or F16.
+
+FlashInfer requires E4M3 support in the compiled kernels and a compatible attention shape. On SM8x, FlashInfer software FP8 is a build option (`ENABLE_FLASHINFER_SOFTWARE_FP8=1` when building attention.rs). FlashAttention uses FP8 on SM90 only. Native CUDA kernels handle supported fallback shapes and Qwen4 sparse attention.
+
+Confirming a change restarts the same model with `--kvcache-dtype=fp8` or `--kvcache-dtype=q8_0`. **Off · Auto** removes that option. The draft model and other launch settings are preserved. Quantization can change generated text. If startup fails, the launcher restores the previous arguments. When upgrading from an older launcher, stop it and launch the new binary once so the supervisor can advertise its cache controls.
 
 **Model library** scans the local Hugging Face hub cache, including cached snapshots and their linked files. The search path follows `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, then `HF_HOME/hub`, with the usual default of `~/.cache/huggingface/hub` on Linux and macOS. Choose **Add model cache folder** for a trusted absolute path on the server. The library checks the folder and its immediate subfolders. Add a deeper directory directly if needed. Removing a folder only removes its saved scan location. Use **Rescan models** after changing files or GPU workloads.
 

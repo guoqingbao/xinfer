@@ -96,6 +96,7 @@ struct Workspace {
     inventory: catalog::Inventory,
     // None when the loaded model cannot switch between native and Q8_0 KV.
     q8_0: Option<bool>,
+    fp8: Option<crate::utils::kvcache_allocator::Fp8Cache>,
     db: Arc<Store>,
     engine: Arc<RwLock<LLMEngine>>,
     model: String,
@@ -176,7 +177,7 @@ fn access_addresses(bind: SocketAddr, advertised_ip: std::net::IpAddr) -> Vec<So
 
 impl Prepared {
     pub async fn start(self, engine: Arc<RwLock<LLMEngine>>) -> Result<()> {
-        let (model, weights, q8_0) = {
+        let (model, weights, q8_0, fp8) = {
             use crate::{core::runner::RunnerType, utils::config::KvCacheDtype};
             let e = engine.read();
             let q8_0 = match &*e.runners.read() {
@@ -195,6 +196,7 @@ impl Prepared {
                     .unwrap_or_else(|| e.get_model_info().1),
                 e.weight_bytes,
                 q8_0,
+                e.fp8_cache.clone(),
             )
         };
         let rec = metrics::Recorder::start(self.db.clone(), model.clone());
@@ -209,6 +211,7 @@ impl Prepared {
             control: Default::default(),
             inventory: catalog::Inventory::new(self.before, after, &engine.read().econfig),
             q8_0,
+            fp8,
             limit: engine.read().econfig.max_model_len.unwrap_or(32768),
             tokenizer: engine.read().tokenizer.clone(),
             root: self.root,
@@ -339,6 +342,7 @@ async fn state(State(app): State<App>) -> Reply {
         json!({"sessions":sessions,"workspaces":workspaces,"executors":executors,"sharing":share,"jobs":jobs,
         "home":dirs::home_dir().unwrap_or_else(|| app.root.clone()).join(""),
         "q8_0":app.q8_0.filter(|_| app.control.cache_actions()),
+        "fp8":app.fp8.as_ref().filter(|_| app.control.fp8_actions()),
         "instance":app.instance,"restored":app.restored,"managed":app.control.available(),"presets":turn::presets(),"limit":app.limit,"chat_port":app.chat_port,"model":app.model,"root":app.root}),
     ))
 }

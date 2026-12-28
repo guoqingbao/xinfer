@@ -94,6 +94,32 @@ const state = {
     }
     await settings()
     await p.locator('.modelServer').getByText(draft.name).waitFor()
+    // FP8 weights alone must not make the cache switch appear.
+    const cache = p.getByRole('switch', { name: 'Quantized KV cache' })
+    assert.equal(await cache.count(), 0)
+    for (const enabled of [false, true]) {
+      state.fp8 = {
+        enabled,
+        ranks: [
+          { sm: 80, backend: 'Native', software: true },
+          { sm: 90, backend: 'Native', software: false },
+        ],
+      }
+      await p.reload()
+      await settings()
+      assert.equal(await cache.getAttribute('aria-checked'), String(enabled))
+      const description = await p.locator('.cacheOption small').innerText()
+      assert.match(description, /SM80 · Native, SM90 · Native/)
+      assert.match(description, /Software FP8/)
+      await cache.click()
+      await p.locator('dialog').getByText(enabled ? 'FP8 → Auto' : 'Auto → FP8').waitFor()
+      await button('Cancel').click()
+      assert.deepEqual(changes, [])
+    }
+    delete state.fp8
+    await p.reload()
+    await settings()
+    assert.equal(await cache.count(), 0)
     for (const width of [390, 1440]) {
       await p.setViewportSize({ width, height: 920 })
       const cards = p.locator('.draftOptions')

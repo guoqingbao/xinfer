@@ -20,6 +20,8 @@ use super::{
     gemma4_kv_cache_layout, gemma4_num_kv_caches, gemma4_per_layer_cache_config,
     qwen3_hybrid_layer_types, resolve_qwen3_hybrid_config,
 };
+#[cfg(feature = "cuda")]
+use crate::utils::config::KvCacheDtype;
 use crate::utils::config::{Config, EngineConfig};
 use candle_core::{DType, Device, Result, Tensor};
 use std::fmt;
@@ -225,42 +227,172 @@ pub struct KVCacheAllocator {
     prefill_chunk_size: usize,
     /// Whether FlashInfer GPU workspace is actually initialized at runtime.
     /// When false, do not reserve FlashInfer memory in the KV-cache budget.
-    use_flashinfer_workspace: bool,
+    pub(crate) use_flashinfer_workspace: bool,
 }
 
-/// Mirrors `skip_flashinfer_init` in `core/runner.rs`.
-fn uses_flashinfer_workspace(econfig: &EngineConfig, config: &Config) -> bool {
-    #[cfg(not(feature = "flashinfer"))]
-    {
-        let _ = (econfig, config);
-        false
-    }
-    #[cfg(feature = "flashinfer")]
-    {
-        if econfig.kvcache_dtype.is_turboquant() {
-            return false;
-        }
-        if econfig.kvcache_dtype.is_fp8_keys() && !attention_rs::has_flashinfer_fp8_e4m3() {
-            return false;
-        }
-        let arch = config
-            .architectures
-            .as_ref()
-            .and_then(|archs| archs.first())
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        if matches!(
+/// The runner, memory planner and Agent must agree on whether the FP8
+/// FlashInfer path is present in this binary. The build-time software FP8
+/// option cannot be inferred from the process environment or GPU name.
+#[cfg(feature = "flashinfer")]
+fn uses_flashinfer(config: &Config, world: usize, cache: KvCacheDtype, is_mla: bool) -> bool {
+    let arch = config
+        .architectures
+        .as_ref()
+        .and_then(|v| v.first())
+        .map(String::as_str)
+        .unwrap_or("");
+    if cache.is_turboquant()
+        || matches!(
             arch,
             "Gemma3ForConditionalGeneration"
+                | "Gemma3ForCausalLM"
                 | "Gemma4ForConditionalGeneration"
                 | "Gemma4ForCausalLM"
-        ) {
+                | "DeepseekV4ForCausalLM"
+                | "deepseek_v4"
+                | "deepseek4"
+                | "HYV4FlashForCausalLM"
+                | "HYV4FlashForConditionalGeneration"
+                | "hy_v4_flash"
+        )
+    {
+        return false;
+    }
+    let qo = config.num_attention_heads / world;
+    let kv = (config.num_key_value_heads / world).max(1);
+    let group = qo / kv;
+    if !matches!(group, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 16 | 32 | 64) {
+        return false;
+    }
+    if cache.is_fp8_keys() {
+        let compiled = attention_rs::has_flashinfer_fp8_e4m3();
+        if is_mla {
+            return compiled;
+        }
+        // Qwen4's dense FlashInfer shortcut requires matching activation and
+        // cache dtypes. FP8 pages always use its native sparse QSA kernel.
+        if crate::utils::is_qwen4_arch_name(arch) {
             return false;
         }
-        if matches!(arch, "DeepseekV4ForCausalLM" | "deepseek_v4" | "deepseek4") {
-            return false;
+        let width = config
+            .head_dim
+            .unwrap_or(config.hidden_size / config.num_attention_heads);
+        return flashinfer_fp8_shape(compiled, group, width);
+    }
+    true
+}
+
+#[cfg(any(feature = "flashinfer", test))]
+fn flashinfer_fp8_shape(compiled: bool, group: usize, width: usize) -> bool {
+    compiled && matches!(width, 64 | 128 | 256) && !(group == 64 && width > 128)
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct Fp8Cache {
+    pub enabled: bool,
+    ranks: Vec<Fp8Rank>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct Fp8Rank {
+    sm: usize,
+    backend: &'static str,
+    software: bool,
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn fp8_rank(
+    sm: usize,
+    shared: usize,
+    widths: &[usize],
+    flashinfer: bool,
+    flashattn: bool,
+) -> Option<Fp8Rank> {
+    if sm < 80 || widths.is_empty() {
+        return None;
+    }
+    // FlashAttention's FP8 path is SM90-only. With either optional backend
+    // unavailable, attention.rs falls back to its own paged flash kernels.
+    let standard = widths.iter().all(|d| matches!(d, 64 | 128 | 256));
+    let backend = if flashinfer && standard {
+        "FlashInfer"
+    } else if flashattn && sm == 90 && standard {
+        "FlashAttention"
+    } else {
+        // Native FP8 prefill has no 64-wide instantiation. The 512-wide
+        // kernel needs 98.75 KiB of opt-in shared memory per thread block.
+        if !widths
+            .iter()
+            .all(|&d| matches!(d, 128 | 256) || (d == 512 && shared >= 101120))
+        {
+            return None;
         }
-        true
+        "Native"
+    };
+    // CUDA's E4M3 conversion intrinsics use a software path before SM89.
+    Some(Fp8Rank {
+        sm,
+        backend,
+        software: sm < 89 || (flashinfer && sm < 90),
+    })
+}
+
+#[cfg(feature = "cuda")]
+impl Fp8Cache {
+    pub(crate) fn for_model(
+        e: &EngineConfig,
+        config: &Config,
+        dtype: DType,
+        devices: &[usize],
+    ) -> Option<Self> {
+        use candle_core::cuda_backend::cudarc::driver::{
+            result::{device, init},
+            sys::CUdevice_attribute::*,
+        };
+        if e.num_nodes != 1
+            || e.pd_config.is_some()
+            || devices.is_empty()
+            || !matches!(e.kvcache_dtype, KvCacheDtype::Auto | KvCacheDtype::Fp8)
+            || !matches!(dtype, DType::F16 | DType::BF16)
+        {
+            return None;
+        }
+        let allocator = KVCacheAllocator::new(e, config, dtype);
+        if !allocator.kv_backend.is_flash() || allocator.num_shards != devices.len() {
+            return None;
+        }
+        let widths: Vec<_> = (0..allocator.num_kv_layers)
+            .map(|idx| allocator.layer_kv_config(idx).1)
+            .collect();
+        #[cfg(feature = "flashinfer")]
+        let fi = uses_flashinfer(config, allocator.num_shards, KvCacheDtype::Fp8, false);
+        #[cfg(not(feature = "flashinfer"))]
+        let fi = false;
+        // Query CUDA ordinals in the scheduler, including subprocess mode.
+        // Do not create a CUDA context or consider idle, unselected GPUs.
+        init().ok()?;
+        let ranks = devices
+            .iter()
+            .map(|&id| {
+                let dev = device::get(id.try_into().ok()?).ok()?;
+                let attr =
+                    |key| usize::try_from(unsafe { device::get_attribute(dev, key) }.ok()?).ok();
+                let sm = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)? * 10
+                    + attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+                let shared = attr(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?;
+                fp8_rank(
+                    sm,
+                    shared,
+                    &widths,
+                    fi,
+                    cfg!(feature = "flashattn") && allocator.qsa_bytes_per_block == 0,
+                )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            enabled: e.kvcache_dtype == KvCacheDtype::Fp8,
+            ranks,
+        })
     }
 }
 
@@ -628,7 +760,10 @@ impl KVCacheAllocator {
             moe_num_experts_per_tok,
             is_moe,
             prefill_chunk_size: econfig.effective_prefill_chunk_size(),
-            use_flashinfer_workspace: uses_flashinfer_workspace(econfig, config),
+            #[cfg(feature = "flashinfer")]
+            use_flashinfer_workspace: uses_flashinfer(config, num_shards, kvcache_dtype, is_mla),
+            #[cfg(not(feature = "flashinfer"))]
+            use_flashinfer_workspace: false,
         }
     }
 
@@ -1947,6 +2082,36 @@ impl KVCacheAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fp8_flashinfer_requires_compiled_e4m3_and_supported_decode_shape() {
+        assert!(!flashinfer_fp8_shape(false, 8, 128));
+        assert!(flashinfer_fp8_shape(true, 8, 64));
+        assert!(flashinfer_fp8_shape(true, 8, 256));
+        assert!(!flashinfer_fp8_shape(true, 64, 256));
+        assert!(!flashinfer_fp8_shape(true, 8, 512));
+    }
+
+    #[test]
+    fn fp8_cache_checks_every_width_and_visible_rank() {
+        let rank = |sm, widths: &[usize], fi, fa| fp8_rank(sm, 101376, widths, fi, fa);
+        assert!(rank(75, &[128], true, false).is_none());
+        assert!(rank(90, &[], true, false).is_none());
+        assert!(rank(90, &[128, 64], false, false).is_none());
+        assert!(rank(90, &[128, 208], true, false).is_none());
+        assert!(rank(80, &[256], false, false).unwrap().software);
+        assert!(rank(86, &[64], true, false).unwrap().software);
+        assert_eq!(rank(89, &[256], false, false).unwrap().backend, "Native");
+        assert_eq!(rank(90, &[256], true, false).unwrap().backend, "FlashInfer");
+        assert_eq!(
+            rank(90, &[128], false, true).unwrap().backend,
+            "FlashAttention"
+        );
+        assert_eq!(rank(120, &[128], false, true).unwrap().backend, "Native");
+        assert!(rank(100, &[64], false, true).is_none());
+        assert!(rank(80, &[256, 512], false, false).is_some());
+        assert!(fp8_rank(80, 98304, &[512], false, false).is_none());
+    }
 
     #[test]
     fn hybrid_mamba_graph_capture_max_batch_scales_with_max_num_seqs() {

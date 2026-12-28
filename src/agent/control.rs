@@ -1,6 +1,8 @@
 //! The native and Python --agent launchers supervise a disposable worker.
 //! Embedded engines have no control socket and never exit on a UI request.
 use super::*;
+#[cfg(any(unix, test))]
+use crate::utils::config::KvCacheDtype;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Serialize, Deserialize)]
@@ -8,6 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 enum Action {
     Stop,
     Restart,
+    SetFp8 {
+        enabled: bool,
+    },
     SetQ8_0 {
         enabled: bool,
     },
@@ -44,9 +49,11 @@ mod unix {
     // advertised in the flags byte of the handoff.
     pub(super) const DRAFT_ACTIONS: u8 = 2;
     pub(super) const CACHE_ACTIONS: u8 = 4;
+    pub(super) const FP8_ACTIONS: u8 = 8;
+    const ACTIONS: u8 = DRAFT_ACTIONS | CACHE_ACTIONS | FP8_ACTIONS;
     fn send_login(mut writer: impl Write, secret: &str, restored: bool) -> Result<()> {
         let mut frame = [0; 1 + SECRET_SIZE];
-        frame[0] = u8::from(restored) | DRAFT_ACTIONS | CACHE_ACTIONS;
+        frame[0] = u8::from(restored) | ACTIONS;
         frame[1..][..secret.len()].copy_from_slice(secret.as_bytes());
         writer.write_all(&frame)?;
         Ok(())
@@ -57,11 +64,7 @@ mod unix {
         reader.read_exact(&mut frame)?;
         let secret = std::str::from_utf8(&frame[1..])?.trim_end_matches('\0');
         ensure!(!secret.is_empty(), "Missing workspace login");
-        Ok((
-            secret.to_owned(),
-            frame[0] & 1 != 0,
-            frame[0] & (DRAFT_ACTIONS | CACHE_ACTIONS),
-        ))
+        Ok((secret.to_owned(), frame[0] & 1 != 0, frame[0] & ACTIONS))
     }
 
     #[test]
@@ -69,10 +72,9 @@ mod unix {
         let key = login_token();
         let mut frame = Vec::new();
         send_login(&mut frame, &key, true)?;
-        assert_eq!(
-            read_login(frame.as_slice())?,
-            (key.clone(), true, DRAFT_ACTIONS | CACHE_ACTIONS)
-        );
+        assert_eq!(read_login(frame.as_slice())?, (key.clone(), true, ACTIONS));
+        frame[0] = DRAFT_ACTIONS | CACHE_ACTIONS;
+        assert_eq!(read_login(frame.as_slice())?.2 & FP8_ACTIONS, 0);
         frame[0] = DRAFT_ACTIONS;
         assert_eq!(read_login(frame.as_slice())?, (key, false, DRAFT_ACTIONS));
         let legacy = "a".repeat(64);
@@ -133,7 +135,11 @@ mod unix {
                 Action::Stop => return Ok(false),
                 Action::Restart => {}
                 Action::SetQ8_0 { enabled } => {
-                    let next = with_q8_0(&self.args, enabled);
+                    let next = with_cache(&self.args, KvCacheDtype::Q8_0, enabled);
+                    self.previous = Some(std::mem::replace(&mut self.args, next));
+                }
+                Action::SetFp8 { enabled } => {
+                    let next = with_cache(&self.args, KvCacheDtype::Fp8, enabled);
                     self.previous = Some(std::mem::replace(&mut self.args, next));
                 }
                 Action::EnableDraft { path } => {
@@ -170,6 +176,30 @@ mod unix {
         drop(child);
         assert!(supervisor.advance(parent)?);
         assert_eq!(supervisor.args, &original[..2]);
+        let (parent, child) = UnixStream::pair()?;
+        drop(child);
+        assert!(supervisor.advance(parent)?);
+        assert!(supervisor.restored);
+        assert_eq!(supervisor.args, original);
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_restart_preserves_draft_and_rolls_back_on_failure() -> Result<()> {
+        let original = vec![
+            "--agent".into(),
+            "--m=/model.gguf".into(),
+            "--draft-model=/draft".into(),
+            "--d=1".into(),
+        ];
+        let mut supervisor = Supervisor::new(original.clone());
+        let (parent, mut child) = UnixStream::pair()?;
+        let action = Action::SetFp8 { enabled: true };
+        writeln!(child, "ready\n{}", serde_json::to_string(&action)?)?;
+        drop(child);
+        assert!(supervisor.advance(parent)?);
+        assert_eq!(supervisor.args[0], "--kvcache-dtype=fp8");
+        assert_eq!(supervisor.args[1..], original);
         let (parent, child) = UnixStream::pair()?;
         drop(child);
         assert!(supervisor.advance(parent)?);
@@ -298,10 +328,10 @@ pub use unix::supervise;
 pub(crate) use unix::Supervisor;
 
 #[cfg(any(unix, test))]
-fn with_q8_0(args: &[String], enabled: bool) -> Vec<String> {
+fn with_cache(args: &[String], dtype: KvCacheDtype, enabled: bool) -> Vec<String> {
     let mut next = Vec::with_capacity(args.len() + 1);
     if enabled {
-        next.push("--kvcache-dtype=q8_0".into());
+        next.push(format!("--kvcache-dtype={dtype}"));
     }
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -415,6 +445,13 @@ impl Control {
         }
         false
     }
+    pub fn fp8_actions(&self) -> bool {
+        #[cfg(unix)]
+        if let Some((_, _, _, flags)) = unix::CHILD.get() {
+            return flags & unix::FP8_ACTIONS != 0 && self.available();
+        }
+        false
+    }
     pub fn available(&self) -> bool {
         self.ready.load(Ordering::Acquire) && !self.closing.load(Ordering::Acquire)
     }
@@ -473,6 +510,16 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
     let action = match req.action.as_str() {
         "stop" => Action::Stop,
         "restart" => Action::Restart,
+        "set_fp8" => {
+            ensure!(app.control.fp8_actions(), "FP8 controls unavailable");
+            let current = app
+                .fp8
+                .as_ref()
+                .context("FP8 is unavailable for this model and GPU configuration")?;
+            let enabled = req.enabled.context("Choose a KV cache mode")?;
+            ensure!(enabled != current.enabled, "KV cache mode already active");
+            Action::SetFp8 { enabled }
+        }
         "set_q8_0" => {
             ensure!(app.control.cache_actions(), "Cache controls unavailable");
             let current = app.q8_0.context("Q8_0 is unavailable for this model")?;
@@ -543,6 +590,11 @@ fn cache_restart_only_changes_the_kv_argument() {
     .into_iter()
     .map(String::from)
     .collect::<Vec<_>>();
+    let fp8 = with_cache(&base, KvCacheDtype::Fp8, true);
+    assert_eq!(fp8[0], "--kvcache-dtype=fp8");
+    assert_eq!(fp8[1..], base);
+    assert_eq!(with_cache(&fp8, KvCacheDtype::Fp8, false), base);
+    let with_q8_0 = |args: &[String], enabled| with_cache(args, KvCacheDtype::Q8_0, enabled);
     let on = with_q8_0(&base, true);
     assert_eq!(on[0], "--kvcache-dtype=q8_0");
     assert_eq!(on[1..], base);

@@ -115,6 +115,7 @@ pub struct LLMEngine {
     last_check_throughput_time: usize,
     pub(crate) telemetry: Option<crate::agent::metrics::Recorder>,
     pub(crate) weight_bytes: u64,
+    pub(crate) fp8_cache: Option<crate::utils::kvcache_allocator::Fp8Cache>,
     active_requests: HashSet<usize>,
     cancelled_sequences: Vec<usize>,
     work_ready: Arc<tokio::sync::Notify>,
@@ -604,7 +605,17 @@ impl LLMEngine {
 
         log_warn!("Model loaded.\n");
 
+        #[cfg(feature = "cuda")]
+        let fp8_cache = crate::utils::kvcache_allocator::Fp8Cache::for_model(
+            &econfig,
+            &config,
+            dtype,
+            &device_ids,
+        );
+        #[cfg(not(feature = "cuda"))]
+        let fp8_cache = None;
         let engine = Arc::new(RwLock::new(Self {
+            fp8_cache,
             runners,
             scheduler,
             tokenizer,
@@ -2014,43 +2025,30 @@ impl LLMEngine {
     }
 
     pub fn get_usage_stats(&self, session_id: Option<String>) -> Result<UsageResponse> {
-        match session_id {
-            Some(sid) => {
-                let available_kvcache_tokens = self.scheduler.get_available_kv_tokens();
-                let max_model_len = self
-                    .econfig
-                    .max_model_len
-                    .ok_or_else(|| candle_core::Error::msg("max_model_len not set!"))?;
-                let (seq_id, status) =
-                    self.scheduler.find_seq_by_session_id(&sid).ok_or_else(|| {
-                        candle_core::Error::msg(format!("Seq with session_id {} not found", sid))
-                    })?;
-                let token_used = self.scheduler.get_seq_token_usage(seq_id)?;
+        let max_model_len = self
+            .econfig
+            .max_model_len
+            .ok_or_else(|| candle_core::Error::msg("max_model_len not set!"))?;
+        let total_kv_cache_tokens = self.scheduler.get_total_kv_tokens();
+        let (swap_used, total_swap_memory) = self.scheduler.get_cpu_swap_usage();
 
-                let total_kv_cache_tokens = self.scheduler.get_total_kv_tokens();
-                let (swap_used, total_swap_memory) = self.scheduler.get_cpu_swap_usage();
+        // The chat UI polls saved sessions even after clear_finished() or a restart.
+        // Global cache counters remain valid without a resident sequence.
+        let sequence = session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .and_then(|id| self.scheduler.sequence_for_session(id));
+        let (token_used, session_status) = session_usage(sequence);
 
-                let session_status = match status {
-                    SequenceStatus::FinishSwapped | SequenceStatus::Swapped => {
-                        "Swapped".to_string()
-                    }
-                    _ => status.to_string(),
-                };
-
-                Ok(UsageResponse {
-                    token_used,
-                    max_model_len,
-                    used_kvcache_tokens: total_kv_cache_tokens - available_kvcache_tokens,
-                    total_kv_cache_tokens,
-                    swap_used,
-                    total_swap_memory,
-                    session_status,
-                })
-            }
-            _ => {
-                candle_core::bail!("No session_id provided")
-            }
-        }
+        Ok(UsageResponse {
+            token_used,
+            max_model_len,
+            used_kvcache_tokens: total_kv_cache_tokens - self.scheduler.get_available_kv_tokens(),
+            total_kv_cache_tokens,
+            swap_used,
+            total_swap_memory,
+            session_status,
+        })
     }
 
     pub fn embed(
@@ -2433,10 +2431,35 @@ impl LLMEngine {
     }
 }
 
+fn session_usage(sequence: Option<&Sequence>) -> (usize, String) {
+    let Some(seq) = sequence else {
+        return (0, "Idle".to_string());
+    };
+    let status = match seq.status {
+        SequenceStatus::FinishSwapped => SequenceStatus::Swapped,
+        status => status,
+    };
+    (seq.len(), status.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::LLMEngine;
     use crate::utils::guidance::GuidanceTokens;
+
+    #[test]
+    fn session_usage_tracks_resident_tokens_and_returns_to_idle() {
+        use super::{session_usage, SamplingParams, Sequence, SequenceStatus};
+
+        let mut seq = Sequence::new(vec![1, 2, 3], 64, SamplingParams::default(), &None, -1);
+        assert_eq!(session_usage(Some(&seq)), (3, "Waiting".into()));
+        seq.status = SequenceStatus::Running;
+        seq.append_token(4);
+        assert_eq!(session_usage(Some(&seq)), (4, "Running".into()));
+        seq.status = SequenceStatus::FinishSwapped;
+        assert_eq!(session_usage(Some(&seq)), (4, "Swapped".into()));
+        assert_eq!(session_usage(None), (0, "Idle".into()));
+    }
 
     #[test]
     fn high_output_ceiling_does_not_increase_initial_cache_eviction() {
