@@ -249,7 +249,16 @@ target/release/xinfer --m /path/to/Qwen3-4B-Q8_0.gguf --dtype f16 \
 
 Candle reads packed weights in supported GGUF projection kernels. Flash Attention reads K/V activations computed at runtime. Use `--kvcache-dtype q8_0` to store those activations in GGML blocks of 32 signed bytes and one FP16 scale. Metal decodes the values inside attention. Each block uses 34 bytes compared with 64 bytes for F16. This excludes page tables, Qwen4 index data and recurrent state.
 
-Q8_0 changed the generated text in these runs. It can also slow down long-context decode. At 4,096 tokens, a single decode step for one layer with 32 query heads, 8 KV heads and head dimension 128 took 219 µs with F16 KV and 891 µs with Q8_0 KV. Use Q8_0 when cache capacity matters. It supports local paged Metal attention with head dimensions divisible by 32 through 256, without MLA, ALiBi or prefill/decode disaggregation.
+Q8_0 can change the generated text. It supports local paged Metal attention with head dimensions divisible by 32 through 256, without MLA, ALiBi or prefill/decode disaggregation. Automatic allocation can use the saved space to increase context capacity.
+
+Build with `cargo build --release --features metal-kernels` or use `--features metal-graph` to include graph replay. For 32-token pages and 128- or 256-wide heads, single-sequence causal prefill and DFlash2 verification unpack Q8_0 tiles directly into shared memory. Ordinary decode splits the KV scan across SIMD groups starting at 1,024 tokens. Both paths keep the full cache compressed. Sparse selections, packed prompt batches and unsupported shapes retain the indexed implementation. Set `XINFER_METAL_Q8_FAST=0` to compare against indexed attention with the same Q8_0 cache.
+
+Check out the pinned attention.rs revision in `../attention.rs` and run the isolated Q8_0 comparison from the xInfer root. It checks outputs against indexed attention and times one layer at 4,096 and 32,768 tokens.
+
+```sh
+cargo test --manifest-path ../attention.rs/Cargo.toml \
+  --release --features metal-graph,metal-flash --lib bench_q8_paged -- --ignored --nocapture
+```
 
 Qwen4 uses the regular paged path when all completed groups fit the index budget. For longer contexts Metal scores compressed keys in tiles, selects causal groups and includes the current incomplete group in attention. Qwen4 sparse attention supports native and Q8_0 pages. Tests used synthetic dense and four-expert Qwen4 models with PLE and GatedDeltaNet. Full-size Qwen4 checkpoints and CUDA equivalence remain unverified.
 
@@ -266,9 +275,9 @@ cargo run --release --features metal-flash --example metal_indexed_probe -- inde
 
 A query at row `i` of a new chunk can see the cached prefix plus the first `i + 1` tokens of that chunk. The default Metal kernels keep the FP32 accumulation order and split boundaries of the previous paged implementation. With 128-wide grouped query heads, a SIMD group can reuse one cache read for multiple heads. For chunks of 128 rows or more, neighboring workgroups process the same KV head to improve cache locality.
 
-To use the matrix kernel for continuation chunks, set `XINFER_METAL_TILED_PREFILL=1` before starting xinfer. This kernel reads 16-token tiles directly from 32-token KV pages. It supports single-sequence F16 continuations of at least 32 rows with F16 KV and head dimension 128 or 256. Packed batches, sliding windows, softcapping and quantized KV retain their existing attention algorithms.
+The local matrix kernel reads 16-token tiles directly from 32-token KV pages. It runs automatically for eligible 256-wide F16/BF16 continuation chunks at 1,024 or more context tokens and for eligible Q8_0 chunks. Set `XINFER_METAL_TILED_PREFILL=1` to also enable 128-wide F16 continuations of at least 32 rows. Packed batches, sliding windows and softcapping use their existing prefill algorithms.
 
-The matrix kernel matched a full causal prefill bit for bit in tests with unaligned chunks and shuffled pages. Compared with the default vector kernel, the largest absolute difference in the F16 long-context probe was 0.0001221. Leave the setting unset to preserve the previous chunked results.
+The matrix kernel matched a full causal prefill bit for bit in tests with unaligned chunks and shuffled pages. Compared with the vector kernel, the largest absolute difference in the F16 long-context probe was 0.0001221. Set `XINFER_METAL_TILED_PREFILL=0` to disable tiled continuation and Q8_0 prefill.
 
 The following times cover one F16 attention layer with 16 query heads and four KV heads on shuffled pages. Each value is the median of three runs. Each run measures seven warm samples. The KV length includes the current chunk. Decode timings include split reduction.
 

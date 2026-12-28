@@ -28,10 +28,9 @@ pub(super) async fn instructions(app: &App, s: &Session, tools: &[Value]) -> Str
 }
 
 // Parallelize only independent local file inspections. Approval, writes,
-// shell commands and result publication stay in transcript order. Keep the
-// workspace gate across the whole group to exclude concurrent agent writes.
+// shell commands and result publication stay in transcript order. Like single
+// reads, these inspect the live workspace without waiting for other sessions.
 pub(super) async fn reads(
-    app: &App,
     s: &Session,
     calls: &[Call],
     progress: &Progress,
@@ -49,7 +48,6 @@ pub(super) async fn reads(
     }
     let mut keys = HashSet::new();
     let mut results = HashMap::new();
-    let _guard = app.gate.lock().await;
     for (batch, group) in calls.chunks(4).enumerate() {
         let mut jobs = Vec::new();
         for (i, call) in group.iter().enumerate() {

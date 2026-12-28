@@ -162,13 +162,14 @@ export NCCL_DEBUG=INFO          # Enable NCCL debug logging
 ## APIs (OpenAI-style)
 - Chat: `POST /v1/chat/completions` (supports `stream=true`, images for VL models).
 - Embeddings: `POST /v1/embeddings` (`embedding_type=mean|last`, `encoding_format=float|base64`).
-- Models: `GET /v1/models`; Usage: `GET /v1/usage?session_id=...`.
+- `GET /v1/models` lists the available models.
+- `GET /v1/usage` reports global KV cache and swap usage. Add `?session_id=...` for the current sequence's token count and status. If the ID is missing, blank, or no longer in memory, the endpoint returns HTTP 200 with `token_used: 0` and `session_status: "Idle"`. Global counters still include shared prefix cache blocks.
 - UI: add `--ui-server` to expose the built-in web UI on port 8001.
 
 ## Troubleshooting & tuning
 - Use `--log` to view loading/progress; watch for “swap” messages (KV pressure).
 - If OOM on Metal, lower `--max-model-len` and batch; on CUDA, reduce `--kv-fraction` or `--max-num-seqs`.
-- For GGUF/ISQ, keep `--max-num-seqs` moderate to avoid bandwidth bottlenecks; `--kvcache-dtype fp8` is supported on all CUDA GPUs (SM70+) and Metal.
+- For GGUF/ISQ, keep `--max-num-seqs` moderate to avoid bandwidth bottlenecks. The [Agent cache settings](agent.md) offer FP8 on compatible CUDA configurations and Q8_0 for supported GGUF models on Metal.
 - Use the chat logger to monitor detailed interactions between client and xInfer.
 
 ```shell

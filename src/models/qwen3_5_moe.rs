@@ -11,7 +11,7 @@ use crate::models::layers::moe::{
 };
 use crate::models::layers::others::{embedding, rms_norm, NormX};
 use crate::models::layers::rotary_emb::{ApplyRotaryEmbedding, ScalingRotaryEmbedding};
-use crate::models::layers::VarBuilderX;
+use crate::models::layers::{logit_rows, VarBuilderX};
 use crate::utils::config::Config;
 use crate::utils::progress::ProgressLike;
 use crate::utils::resolve_qwen3_hybrid_config;
@@ -865,30 +865,13 @@ impl Qwen3_5MoEForCausalLM {
             }
         }
 
-        if collect_layer_ids.is_some() {
-            let logits_xs = if !seqlens.is_empty() {
-                let indices: Vec<_> = seqlens.iter().map(|x| x - 1).collect();
-                let batch = indices.len();
-                xs.index_select(&Tensor::from_vec(indices, (batch,), xs.device())?, 0)?
-            } else {
-                xs
-            };
-            let logits_xs = self.norm.forward(&logits_xs)?;
-            return if self.is_qvar_builder {
-                self.lm_head.forward(&logits_xs)
-            } else {
-                self.lm_head
-                    .forward(&logits_xs.to_dtype(self.dtype)?)?
-                    .to_dtype(DType::F32)
-            };
-        }
-
-        if !seqlens.is_empty() && !return_hidden {
-            let indices: Vec<_> = seqlens.iter().map(|x| x - 1 as u32).collect();
-            let batch = indices.len();
-            xs = xs.index_select(&Tensor::from_vec(indices, (batch,), xs.device())?, 0)?;
+        if !return_hidden {
+            xs = logit_rows(&xs, &seqlens, input_metadata.is_mtp_verify)?;
         }
         let xs = self.norm.forward(&xs)?;
+        if collect_layer_ids.is_some() {
+            return self.forward_lm_head(&xs);
+        }
         if return_hidden {
             xs.to_dtype(DType::F32)
         } else {
@@ -899,13 +882,7 @@ impl Qwen3_5MoEForCausalLM {
                     }
                 }
             }
-            if self.is_qvar_builder {
-                self.lm_head.forward(&xs)
-            } else {
-                self.lm_head
-                    .forward(&xs.to_dtype(self.dtype)?)?
-                    .to_dtype(DType::F32)
-            }
+            self.forward_lm_head(&xs)
         }
     }
 

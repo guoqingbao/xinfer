@@ -639,12 +639,16 @@ impl Scheduler {
     }
 
     pub fn find_seq_by_session_id(&self, session_id: &str) -> Option<(usize, SequenceStatus)> {
+        self.sequence_for_session(session_id)
+            .map(|seq| (seq.id, seq.status))
+    }
+
+    pub(crate) fn sequence_for_session(&self, session_id: &str) -> Option<&Sequence> {
         self.running
             .iter()
             .chain(self.waiting.iter())
             .chain(self.cached.iter())
             .find(|seq| seq.sampling_params.session_id.as_deref() == Some(session_id))
-            .map(|seq| (seq.id, seq.status))
     }
 
     /// Postprocess output tokens for each sequence. Handles both single-token (normal decode)

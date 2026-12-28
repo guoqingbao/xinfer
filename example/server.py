@@ -10,7 +10,7 @@ from xinfer import Engine, EngineConfig, GenerationConfig, PdConfig, PdMethod, P
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Run Chat Server")
-    parser.add_argument("--host", help="API host (default 127.0.0.1 with --agent, otherwise 0.0.0.0)")
+    parser.add_argument("--host", help="API bind address (default 0.0.0.0 in all server modes)")
     parser.add_argument(
         "--port",
         "--p",

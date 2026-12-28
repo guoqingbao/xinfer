@@ -184,6 +184,24 @@ pub(super) fn available(s: Snapshot, inv: &Inventory) -> Vec<Gpu> {
 // Equal tensor-parallel shards must fit individually. Reserve at least 2 GiB
 // per rank, or 10% of its weights, for context, workspace and a small KV pool.
 pub(super) fn plan(m: &Model, gpus: &[Gpu], live: bool) -> Option<Vec<usize>> {
+    plan_with_draft(m, gpus, live, 0)
+}
+
+pub(super) fn can_add_draft(gpus: &[Gpu], ranks: &[usize], bytes: u64) -> bool {
+    // A restart keeps the active ranks. Even if process accounting is unavailable,
+    // the running target already fits and its KV budget will be recalculated.
+    !ranks.is_empty()
+        && ranks
+            .iter()
+            .all(|id| gpus.iter().any(|g| g.id == *id && g.free >= bytes))
+}
+
+pub(super) fn plan_with_draft(
+    m: &Model,
+    gpus: &[Gpu],
+    live: bool,
+    draft: u64,
+) -> Option<Vec<usize>> {
     if m.gpu_bytes == 0 {
         return None;
     }
@@ -193,7 +211,7 @@ pub(super) fn plan(m: &Model, gpus: &[Gpu], live: bool) -> Option<Vec<usize>> {
         {
             continue;
         }
-        let shard = m.gpu_bytes.div_ceil(n as u64);
+        let shard = m.gpu_bytes.div_ceil(n as u64).saturating_add(draft);
         let needed = shard.saturating_add((shard / 10).max(2048 * MIB));
         let mut choices: Vec<_> = gpus
             .iter()
@@ -208,6 +226,16 @@ pub(super) fn plan(m: &Model, gpus: &[Gpu], live: bool) -> Option<Vec<usize>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(super) fn test_device(id: usize, free: u64) -> Gpu {
+    Gpu {
+        id,
+        total: free,
+        free,
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +297,14 @@ mod tests {
         assert_eq!(plan(&m, &cards, false), None);
     }
     #[test]
+    fn draft_must_fit_on_each_selected_rank() {
+        let gpus = [gpu(2, 15, 0), gpu(0, 1, 0)];
+        assert!(can_add_draft(&gpus, &[2], 2 * GIB));
+        assert!(!can_add_draft(&gpus, &[2, 0], 2 * GIB));
+        assert_eq!(plan(&model(12), &gpus, true), Some(vec![2]));
+        assert_eq!(plan_with_draft(&model(12), &gpus, true, 2 * GIB), None);
+    }
+    #[test]
     fn never_reclaim_existing_or_later_processes() {
         let snapshot = |free, values: &[(&str, u64)]| Snapshot {
             gpus: vec![gpu(0, free, 0), gpu(1, 5, 0)],
@@ -281,6 +317,7 @@ mod tests {
             )]),
         };
         let inv = Inventory {
+            draft: None,
             current: None,
             repo: None,
             scan: Default::default(),

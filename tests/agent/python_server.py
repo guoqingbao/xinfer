@@ -34,11 +34,13 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(args["agent_root"], "/project")
         self.assertEqual(args["agent_data"], "/data")
 
-    def test_existing_modes(self):
-        for flags in ([], ["--ui-server"]):
+    def test_server_defaults(self):
+        for flags in ([], ["--ui-server"], ["--agent"]):
             args = self.launch(*flags)
-            self.assertFalse(args["agent"])
-            self.assertEqual(args["with_ui_server"], bool(flags))
+            self.assertEqual(args["agent"], "--agent" in flags)
+            self.assertEqual(args["with_ui_server"], "--ui-server" in flags)
+            # All modes delegate the host default to the native resolver.
+            self.assertIsNone(args["host"])
             self.assertEqual(args["port"], 8000)
 
     @unittest.skipUnless(os.name == "posix", "Unix supervisor")
@@ -65,7 +67,8 @@ class ServerTests(unittest.TestCase):
         # Replacement exits before readiness. Roll back once and preserve login.
         self.assertEqual(worker(b""), (login, original))
         restored, argv = worker(b'ready\n"restart"\n')
-        self.assertEqual(restored, b"\x01" + login[1:])
+        # The restore bit shares the flags byte with supervisor capabilities.
+        self.assertEqual(restored, bytes([login[0] | 1]) + login[1:])
         self.assertEqual(argv, original)
         self.assertEqual(worker(b'ready\n"stop"\n'), (login, None))
 

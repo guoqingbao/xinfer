@@ -67,11 +67,25 @@ pub fn verify_draft_greedy(
     })
 }
 
+/// Compare independently sampled target rows with deterministic proposals.
+pub(crate) fn verify_sampled_block(target: &[u32], draft: &[u32]) -> Result<MtpVerifyResult> {
+    if target.len() != draft.len() + 1 {
+        candle_core::bail!("DFlash2 needs one target row per proposal plus a continuation");
+    }
+    let accepted = target.iter().zip(draft).take_while(|(a, b)| a == b).count();
+    Ok(MtpVerifyResult {
+        accepted_tokens: draft[..accepted].to_vec(),
+        continuation_token: target[accepted],
+        num_accepted: accepted,
+        num_proposed: draft.len(),
+    })
+}
+
 struct WindowedAcceptanceStats {
     label: &'static str,
     window_capacity: usize,
     log_every: usize,
-    ring: Vec<(usize, usize)>,
+    ring: Vec<(usize, usize, usize)>,
     total_steps: usize,
 }
 
@@ -86,11 +100,11 @@ impl WindowedAcceptanceStats {
         }
     }
 
-    fn record(&mut self, proposed: usize, accepted: usize) -> bool {
+    fn record(&mut self, proposed: usize, accepted: usize, emitted: usize) -> bool {
         if self.ring.len() >= self.window_capacity {
             self.ring.remove(0);
         }
-        self.ring.push((proposed, accepted));
+        self.ring.push((proposed, accepted, emitted));
         self.total_steps += 1;
         self.total_steps % self.log_every == 0
     }
@@ -100,11 +114,11 @@ impl WindowedAcceptanceStats {
     }
 
     fn window_proposed(&self) -> usize {
-        self.ring.iter().map(|(proposed, _)| *proposed).sum()
+        self.ring.iter().map(|(proposed, _, _)| *proposed).sum()
     }
 
     fn window_accepted(&self) -> usize {
-        self.ring.iter().map(|(_, accepted)| *accepted).sum()
+        self.ring.iter().map(|(_, accepted, _)| *accepted).sum()
     }
 
     fn acceptance_rate(&self) -> f64 {
@@ -121,8 +135,11 @@ impl WindowedAcceptanceStats {
         if steps == 0 {
             1.0
         } else {
-            let accepted = self.window_accepted();
-            (accepted + 2 * steps) as f64 / steps as f64
+            self.ring
+                .iter()
+                .map(|(_, _, emitted)| emitted)
+                .sum::<usize>() as f64
+                / steps as f64
         }
     }
 
@@ -176,7 +193,7 @@ pub fn mtp_stats_update(proposed: usize, accepted: usize) -> bool {
     mtp_stats_state()
         .lock()
         .expect("MTP stats lock poisoned")
-        .record(proposed, accepted)
+        .record(proposed, accepted, accepted + 2)
 }
 
 pub fn mtp_stats_acceptance_rate() -> f64 {
@@ -209,10 +226,14 @@ pub fn mtp_stats_reset() {
 
 /// Record one DFlash2 verify step. Returns true when a windowed summary should be logged.
 pub fn dflash_stats_update(proposed: usize, accepted: usize) -> bool {
+    record_dflash_step(proposed, accepted, accepted + 2)
+}
+
+pub(crate) fn record_dflash_step(proposed: usize, accepted: usize, emitted: usize) -> bool {
     dflash_stats_state()
         .lock()
         .expect("DFlash2 stats lock poisoned")
-        .record(proposed, accepted)
+        .record(proposed, accepted, emitted)
 }
 
 pub fn dflash_stats_summary() -> String {
@@ -227,4 +248,37 @@ pub fn dflash_stats_reset() {
         .lock()
         .expect("DFlash2 stats lock poisoned")
         .reset();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampled_block_commits_only_the_matching_prefix_and_one_target_token() -> Result<()> {
+        let proposals = [7, 8, 9];
+        for accepted in 0..=proposals.len() {
+            let mut target = [7, 8, 9, 10];
+            target[accepted] = 42;
+            let result = verify_sampled_block(&target, &proposals)?;
+            assert_eq!(result.accepted_tokens, proposals[..accepted]);
+            assert_eq!(result.num_accepted, accepted);
+            assert_eq!(result.num_proposed, proposals.len());
+            assert_eq!(result.continuation_token, 42);
+        }
+        assert!(verify_sampled_block(&proposals, &proposals).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dflash_statistics_count_emitted_tokens_without_recounting_the_anchor() {
+        let mut stats = WindowedAcceptanceStats::new("DFlash2", 2, 2);
+        stats.record(7, 7, 8);
+        stats.record(7, 0, 1);
+        assert_eq!(stats.avg_tokens_per_step(), 4.5);
+        assert_eq!(stats.acceptance_rate(), 0.5);
+        stats.record(3, 2, 3);
+        assert_eq!(stats.avg_tokens_per_step(), 2.);
+        assert_eq!(stats.acceptance_rate(), 0.2);
+    }
 }

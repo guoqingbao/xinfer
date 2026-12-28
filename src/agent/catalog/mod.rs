@@ -3,6 +3,7 @@ use super::*;
 use crate::utils::config::EngineConfig;
 use std::{collections::HashSet, fs};
 mod discover;
+mod draft;
 mod gpu;
 use gpu::Gpu;
 pub(super) use gpu::{snapshot, Snapshot};
@@ -11,6 +12,7 @@ pub(super) struct Inventory {
     scan: AsyncMutex<()>,
     current: Option<PathBuf>,
     repo: Option<String>,
+    draft: Option<String>,
     ranks: Vec<usize>,
     single_node: bool,
     owned: gpu::Ownership,
@@ -26,6 +28,7 @@ impl Inventory {
                 .or(c.weight_path.as_ref())
                 .and_then(|p| fs::canonicalize(p).ok()),
             repo: c.model_id.clone(),
+            draft: c.draft_model.clone().filter(|name| !name.is_empty()),
             owned: gpu::ownership(before, after, &ranks),
             ranks,
             single_node: c.num_nodes == 1,
@@ -46,7 +49,15 @@ pub(super) struct Model {
     heads: usize,
     supported: bool,
     reason: Option<String>,
-    current: bool,
+    pub current: bool,
+    #[serde(skip)]
+    shape: draft::Shape,
+    #[serde(skip)]
+    draft_config: Option<crate::models::dflash::DFlashModelConfig>,
+    #[serde(skip)]
+    draft_family: Option<String>,
+    draft_kind: Option<&'static str>,
+    pub drafts: Vec<draft::Companion>,
     required: Option<usize>,
     pub devices: Vec<usize>,
 }
@@ -58,6 +69,7 @@ pub(super) struct Catalog {
     gpus: Vec<Gpu>,
     metal: bool,
     pub models: Vec<Model>,
+    active_draft: Option<String>,
     truncated: bool,
     single_node: bool,
 }
@@ -101,20 +113,37 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
     let roots = std::iter::once(hub.clone())
         .chain(folders.clone())
         .collect();
+    let current = inv.current.clone();
     let (mut models, truncated) =
-        tokio::task::spawn_blocking(move || discover::scan(roots)).await?;
+        tokio::task::spawn_blocking(move || discover::scan_current(roots, current)).await?;
     let gpus = gpu::available(snapshot().await, inv);
-    for model in &mut models {
-        model.current = inv
-            .current
-            .as_ref()
-            .is_some_and(|p| model.path.canonicalize().ok().as_ref() == Some(p))
-            || inv.repo.as_ref().is_some_and(|repo| model.name == *repo);
+    let current = inv
+        .current
+        .as_ref()
+        .and_then(|p| {
+            models
+                .iter()
+                .position(|m| m.path.canonicalize().ok().as_ref() == Some(p))
+        })
+        .or_else(|| {
+            inv.repo
+                .as_ref()
+                .and_then(|repo| models.iter().position(|m| m.name == *repo))
+        });
+    for (i, model) in models.iter_mut().enumerate() {
+        model.current = Some(i) == current;
         model.required = gpu::plan(model, &gpus, false).map(|v| v.len());
         if inv.single_node && model.supported && !model.current && app.control.available() {
             model.devices = gpu::plan(model, &gpus, true).unwrap_or_default();
         }
     }
+    draft::pair(
+        &mut models,
+        &gpus,
+        &inv.ranks,
+        inv.draft.is_some(),
+        inv.single_node && app.control.draft_actions(),
+    );
     models.sort_by_key(|m| {
         (
             !m.current,
@@ -127,6 +156,7 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
         hub,
         folders,
         models,
+        active_draft: inv.draft.clone(),
         gpus,
         metal: cfg!(feature = "metal"),
         truncated,

@@ -4,8 +4,7 @@ Start xInfer from a trusted project directory or specify one with `--agent-root`
 
 ```bash
 ./target/release/xinfer --m /data/Qwen4-35B-A3B-FP8 \
-  --agent --agent-root /path/to/project \
-  --server 127.0.0.1:8000
+  --agent --agent-root /path/to/project
 ```
 
 With the Python wheel, run `python3 -m xinfer.server --m /path/to/model --agent`. Python starts the workspace and Chat UI on the same engine as the API. Omit `--agent` for the API alone or use `--ui-server` for chat and the API. On macOS and Linux, both the native CLI and `python3 -m xinfer.server --agent` support restart, stop and model switching from Settings. Calling `Engine.start_server` directly leaves process management to the embedding application.
@@ -14,20 +13,33 @@ Open the highlighted **Agent UI** link immediately below the Chat UI link. The d
 
 | Port | Role | Access |
 | --- | --- | --- |
-| API port, default 8000 | Inference API | Existing API access rules. Agent mode defaults to loopback. |
+| API port, default 8000 | Inference API | Listens on all IPv4 interfaces by default. The agent token does not protect this port. |
 | API port + 1 | Existing chat UI, linked from Chat | rustchatui listens on all interfaces. Firewall this port on shared networks. |
 | API port + 2 | Agent, statistics, logs and settings | All IPv4 interfaces by default. Private API routes require the operator bearer token. |
 | Operator-selected address | Optional executor service | Off by default. Uses HTTPS and a separate pairing credential. |
 
-The agent uses HTTP. Limit access to trusted networks. Use `--agent-bind 127.0.0.1` to restrict the agent to loopback, or supply a specific local IPv4 address. For an SSH tunnel, bind the agent to loopback and forward the required ports. Protect the chat listener separately.
+The native and Python launchers default to `0.0.0.0` for the inference API in all server modes. Agent mode requires TCP. Limit HTTP access to trusted networks. To restrict both the API and workspace to loopback, use `--server 127.0.0.1 --agent-bind 127.0.0.1` in the native CLI or `--host 127.0.0.1 --agent-bind 127.0.0.1` in Python. Protect the separate Chat UI listener with a firewall.
 
-The agent calls the model API from the server. The Chat shortcut opens port + 1 on the browser's current host. Chat makes API requests from the browser, so remote chat also requires a reachable inference API. To enable that on a trusted network, replace `--server 127.0.0.1:8000` with `--server <LAN-IP>:8000`. The agent token covers only the agent routes. Agent mode requires TCP. Standalone `--ui-server` works as before.
+The agent calls the API from the server. Chat UI calls it from the browser, so remote chat needs a reachable API address. Choose **LAN Access** if prompted. When specifying a bind address explicitly, use the server’s LAN address for remote chat.
 
 ## Managing the server
 
 Open **Settings → Inference server** to restart or stop the server. Confirm the action after active requests and agent turns finish. Restart reloads the current model and retains the API address, workspace, history and login. Executor sharing ends at shutdown. **Stop** closes all three listeners. Start xInfer from the terminal to bring them back.
 
+**Quantized KV cache** switches a managed, single-node server between Auto and a compatible cache format. The switch is hidden for unsupported layouts, disaggregated serving and other explicit cache modes.
+
+- **CUDA** offers FP8 for compatible paged attention on SM80 and newer, for both GGUF and safetensors. Model weight precision is independent of cache precision. Every selected GPU must support the cache. Settings shows the GPU architecture and the FP8 backend. Software conversion can reduce throughput.
+- **Metal** offers Q8_0 for supported GGUF models. It stores 32 values in 34 bytes, compared with 64 bytes for BF16 or F16.
+
+FlashInfer requires E4M3 support in the compiled kernels and a compatible attention shape. On SM8x, FlashInfer software FP8 is a build option (`ENABLE_FLASHINFER_SOFTWARE_FP8=1` when building attention.rs). FlashAttention uses FP8 on SM90 only. Native CUDA kernels handle supported fallback shapes and Qwen4 sparse attention.
+
+Confirming a change restarts the same model with `--kvcache-dtype=fp8` or `--kvcache-dtype=q8_0`. **Off · Auto** removes that option. The draft model and other launch settings are preserved. Quantization can change generated text. If startup fails, the launcher restores the previous arguments. When upgrading from an older launcher, stop it and launch the new binary once so the supervisor can advertise its cache controls.
+
 **Model library** scans the local Hugging Face hub cache, including cached snapshots and their linked files. The search path follows `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, then `HF_HOME/hub`, with the usual default of `~/.cache/huggingface/hub` on Linux and macOS. Choose **Add model cache folder** for a trusted absolute path on the server. The library checks the folder and its immediate subfolders. Add a deeper directory directly if needed. Removing a folder only removes its saved scan location. Use **Rescan models** after changing files or GPU workloads.
+
+**DFlash2** drafts appear alongside matching Qwen3.5, Qwen3-VL and Qwen4 targets. Discovery checks the model family, hidden size, vocabulary and target layers. Keep the Qwen version in the draft folder name if the checkpoint does not identify its target. For a directly launched local model, xInfer also checks adjacent folders with `dflash` in their names. Older DFlash checkpoints appear with an explanation and cannot be enabled.
+
+If the active model has a compatible draft, choose **Restart with DFlash2** to keep the target and GPU placement and use the draft’s default proposal count. For another target, choose **Switch with DFlash2**. Review both paths and the GPUs before confirming. The server checks the draft and available memory again. **DFlash2 active** shows the configured draft when acceleration is already enabled.
 
 Expand **Model details** to check the architecture, disk size, path and planned GPU placement. The support check uses architecture, quantization, build features and required files. It cannot verify every tensor or tokenizer without loading the model. Model discovery never downloads weights.
 

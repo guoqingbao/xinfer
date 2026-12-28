@@ -242,7 +242,7 @@ impl Model {
                 target_layer_ids,
             ),
             _ => candle_core::bail!(
-                "forward_collecting_layers only supported for Qwen3.5 / Qwen3.5 MoE / Qwen3-VL"
+                "forward_collecting_layers only supported for Qwen3.5 / Qwen3.5 MoE / Qwen3-VL / Qwen4"
             ),
         }
     }
@@ -271,6 +271,7 @@ pub struct ModelRunner {
     cpu_kv_cache: Arc<Mutex<CpuKvCache>>,
     cpu_tq_cache: Option<Vec<CpuTqLayerCache>>,
     pub(crate) device: Device,
+    pub(crate) supports_gguf_q8_0: bool,
     config: EngineConfig,
     #[cfg(all(feature = "cuda", feature = "graph"))]
     pub decode_capturer: GraphCapturer<CudaGraphWrapper<CudaGraphFn>>,
@@ -284,6 +285,7 @@ pub struct ModelRunner {
     guided_decoding: GuidedDecoding,
     transfer: Option<Arc<Transfer>>,
     is_first_rank: bool,
+    pub(crate) warming_up: bool,
     pub(crate) model_type: ModelType,
     /// MTP head for speculative decoding (Qwen3.5 only for now)
     pub(crate) mtp_head: Option<Arc<Qwen3_5MtpHead>>,
@@ -426,6 +428,13 @@ impl ModelRunner {
         stream: Option<LocalStream>,
     ) -> Result<Self> {
         attention_rs::reset_paged_attention_layer_counter();
+        // Load before sizing GDN snapshots and budgeting the remaining memory for KV.
+        let dflash_drafter = crate::speculative::dflash::init_dflash_drafter(
+            econfig,
+            config,
+            comm.clone(),
+            &device,
+        )?;
         let requested_num_speculative = econfig.num_speculative_tokens.unwrap_or(0);
         let uses_dflash = crate::speculative::uses_dflash(econfig);
         let uses_builtin_mtp = crate::speculative::uses_builtin_mtp(econfig) && !uses_dflash;
@@ -680,7 +689,7 @@ impl ModelRunner {
             Model::Qwen4(model) => {
                 model.preallocate_mamba_cache(mamba_cache_capacity)?;
                 model.set_mamba_prefix_cache_capacity(mamba_prefix_capacity);
-                if config.mtp_enabled {
+                if builtin_mtp_enabled {
                     model.preallocate_mtp_hidden_buffer(econfig.max_num_parallel_reqs.max(8))?;
                 }
             }
@@ -746,34 +755,7 @@ impl ModelRunner {
         };
 
         #[cfg(feature = "flashinfer")]
-        let has_heterogeneous_head_dim =
-            matches!(model_type, ModelType::Gemma3) || matches!(model_type, ModelType::Gemma4);
-
-        // FlashInfer prefill/decode kernels only support specific GQA group
-        // sizes (see attention-rs flashinfer.rs); e.g. Qwen3.8-Flash-Next has
-        // 24 Q heads / 2 KV heads (group 12) which is unsupported — fall back
-        // to the native flash paged-attention path instead of failing at
-        // decode-plan time.
-        #[cfg(feature = "flashinfer")]
-        let flashinfer_gqa_supported = {
-            let world = comm.world_size();
-            let qo_heads = config.num_attention_heads / world;
-            let kv_heads = if config.num_key_value_heads >= world {
-                config.num_key_value_heads / world
-            } else {
-                1 // replicated KV mode
-            };
-            let group = qo_heads / kv_heads.max(1);
-            matches!(group, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 16 | 32 | 64)
-        };
-
-        #[cfg(feature = "flashinfer")]
-        let skip_flashinfer_init = config.kvcache_dtype.is_turboquant()
-            || (config.kvcache_dtype.is_fp8_keys() && !attention_rs::has_flashinfer_fp8_e4m3())
-            || has_heterogeneous_head_dim
-            || !flashinfer_gqa_supported
-            // These models implement their own attention and cache layouts.
-            || matches!(model_type, ModelType::DeepSeekV4 | ModelType::HyV4Flash);
+        let skip_flashinfer_init = !allocator.use_flashinfer_workspace;
         #[cfg(feature = "flashinfer")]
         let flashinfer_kv_params = if skip_flashinfer_init {
             None
@@ -902,32 +884,25 @@ impl ModelRunner {
         } else {
             (None, 0)
         };
-        let dflash_drafter =
-            crate::speculative::dflash::init_dflash_drafter(econfig, comm.clone(), &device)?;
-        // DFlash2 reuses the MTP verify CUDA-graph capturer. When only DFlash2 is
-        // enabled, borrow num_speculative for capture/replay sizing.
-        if mtp_num_speculative == 0 {
-            if let Some(drafter) = dflash_drafter.as_ref() {
-                mtp_num_speculative = drafter.num_speculative_tokens;
-                if econfig.num_speculative_tokens.is_none() {
-                    econfig.num_speculative_tokens = Some(drafter.num_speculative_tokens);
-                }
-                let max_seqs = econfig.max_num_parallel_reqs.max(1);
-                config.mtp_max_verify_tokens =
-                    max_seqs.saturating_mul(drafter.num_speculative_tokens.saturating_add(1));
-            }
-        }
         if let Some(drafter) = dflash_drafter.as_ref() {
-            let verify_len = drafter.num_speculative_tokens + 1;
-            let layer_ids = drafter.target_layer_ids();
-            match &model {
-                Model::Qwen3_5(m) => m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?,
-                Model::Qwen3_5MoE(m) => {
-                    m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?
+            mtp_num_speculative = drafter.num_speculative_tokens;
+            #[cfg(all(feature = "cuda", feature = "graph"))]
+            {
+                let verify_len = drafter.num_speculative_tokens + 1;
+                let layer_ids = drafter.target_layer_ids();
+                match &model {
+                    Model::Qwen3_5(m) => {
+                        m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?
+                    }
+                    Model::Qwen3_5MoE(m) => {
+                        m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?
+                    }
+                    Model::Qwen4(m) => m.allocate_verify_taps(layer_ids, verify_len)?,
+                    Model::Qwen3VL(m) => {
+                        m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?
+                    }
+                    _ => {}
                 }
-                Model::Qwen4(m) => m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?,
-                Model::Qwen3VL(m) => m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?,
-                _ => {}
             }
         }
 
@@ -936,6 +911,8 @@ impl ModelRunner {
             gpu_kv_cache: Arc::new(Mutex::new(gpu_kv_cache)),
             cpu_kv_cache: Arc::new(Mutex::new(cpu_kv_cache)),
             cpu_tq_cache,
+            supports_gguf_q8_0: vb.0.is_right()
+                && allocator.supports_q8_0(&device, econfig.pd_config.is_some()),
             device,
             config: econfig.clone(),
             #[cfg(all(feature = "cuda", feature = "graph"))]
@@ -976,6 +953,7 @@ impl ModelRunner {
             guided_decoding: GuidedDecoding::new(llg_factory),
             transfer,
             is_first_rank: comm.rank() == 0,
+            warming_up: false,
             model_type,
             mtp_head,
             mtp_num_speculative,
@@ -1159,22 +1137,9 @@ impl ModelRunner {
 
         #[cfg(all(feature = "cuda", feature = "graph"))]
         {
-            let input_batch = input_ids.dim(0)?;
-            let require_exact_graph = input_metadata.mamba_slot_mapping.is_some();
-            let can_replay = if require_exact_graph {
-                self.decode_capturer.is_exact_captured(input_batch)
-            } else {
-                self.decode_capturer.is_captured(input_batch)
-            };
-            if !is_prefill && can_replay {
-                // Protect recurrent state until token readback completes the queued graph.
-                let _cache_guard = match &self.model {
-                    Model::Qwen3_5(model) => Some(model.lock_mamba_cache_for_graph()),
-                    Model::Qwen3_5MoE(model) => Some(model.lock_mamba_cache_for_graph()),
-                    Model::Qwen4(model) => Some(model.lock_mamba_cache_for_graph()),
-                    Model::Qwen3VL(model) => model.lock_mamba_cache_for_graph(),
-                    _ => None,
-                };
+            if !is_prefill && self.can_replay_decode(input_ids.dim(0)?, &input_metadata) {
+                // Protect recurrent state through the token readback.
+                let _cache_guard = self.lock_graph_state();
                 let logits = self.decode_capturer.replay_for_sampling(
                     &input_ids,
                     &positions,
@@ -1251,7 +1216,32 @@ impl ModelRunner {
         let _prefill_guard = set_linear_is_prefill(is_prefill);
         let kv_guard = self.get_kv_cache();
         let kv_pairs = kv_guard.as_pairs();
-        let logits = if let Some(drafter) = self.dflash_drafter.as_ref() {
+        // Only the suffix seen by the first draft block needs target taps.
+        // Keep the packed batch path intact, including per-sequence offsets.
+        let mut skip = 0;
+        let collect = self.dflash_drafter.as_ref().filter(|drafter| {
+            if !self.device.is_metal() {
+                return true;
+            }
+            if is_prefill {
+                if let Seqs::SeqRefs([seq]) = seqs {
+                    skip = seq
+                        .len()
+                        .saturating_sub(drafter.context_window())
+                        .saturating_sub(seq.num_cached_tokens);
+                    return skip < input_metadata.max_seqlen_q;
+                }
+            } else if self.config.max_num_seqs == 1 {
+                // No batched draft can need this sequence's taps later.
+                let id = match seqs {
+                    Seqs::SeqRefs(s) => s[0].id,
+                    Seqs::DecodeVec(s) => s[0].id,
+                };
+                return !drafter.disabled(id);
+            }
+            true
+        });
+        let logits = if let Some(drafter) = collect {
             let target_layer_ids = drafter.target_layer_ids();
             let (logits, hidden_states) = self.model.forward_collecting_layers(
                 &input_ids,
@@ -1261,13 +1251,27 @@ impl ModelRunner {
                 false,
                 target_layer_ids,
             )?;
-            let projected = drafter.extract_and_concat_hidden(&hidden_states)?;
+            let projected = if skip > 0 {
+                let suffix = hidden_states
+                    .iter()
+                    .skip(1) // The first entry is the embedding, not a draft tap.
+                    .map(|t| t.narrow(0, skip, t.dim(0)?.saturating_sub(skip)))
+                    .collect::<Result<Vec<_>>>()?;
+                drafter.project_layer_hiddens(&suffix)?
+            } else {
+                drafter.extract_and_concat_hidden(&hidden_states)?
+            };
             let mut offset = 0usize;
             match &seqs {
                 Seqs::SeqRefs(sequences) => {
                     for sequence in *sequences {
-                        let count = sequence
-                            .prefill_chunk_tokens(self.config.effective_prefill_chunk_size());
+                        let count = if is_prefill {
+                            sequence
+                                .prefill_chunk_tokens(self.config.effective_prefill_chunk_size())
+                                - skip
+                        } else {
+                            1
+                        };
                         drafter.store_decode_hidden(
                             &projected.narrow(0, offset, count)?,
                             sequence.id,
@@ -1342,12 +1346,22 @@ impl ModelRunner {
                         for (i, token) in indices.into_iter().zip(sampled) {
                             output[i as usize] = token;
                         }
+                    } else if self.device.is_metal() {
+                        // Sampling usually drains the GPU. A partial chunk has
+                        // no sample, so bound in-flight work and its scratch
+                        // buffers before the scheduler submits the next chunk.
+                        self.device.synchronize()?;
                     }
                     output
                 }
             }
             _ => self.sample(&logits, seqs, is_prefill)?,
         };
+        #[cfg(feature = "metal-kernels")]
+        if is_prefill && self.device.is_metal() {
+            drop(logits);
+            self.device.as_metal_device()?.drop_unused_buffers()?;
+        }
         #[cfg(feature = "nvtx")]
         nvtx::range_pop!();
         Ok(output_ids)
@@ -1833,6 +1847,17 @@ impl ModelRunner {
         Ok((input_ids, positions, input_metadata))
     }
 
+    pub(crate) fn block_sampling(&self, seqs: &Seqs) -> Option<Sampling> {
+        let params = sampling_params_for_batch_index(seqs, 0);
+        let resolved = CachedSamplingParams::resolve(params, self.config.generation_cfg.as_ref());
+        // Grammar and penalty histories must advance one committed token at a time.
+        (params.grammar.is_none() && !resolved.has_penalty()).then_some(resolved.sampling)
+    }
+
+    pub(crate) fn sample_block(&self, logits: &Tensor, sampling: &Sampling) -> Result<Vec<u32>> {
+        self.logit_processor.sample_with_strategy(logits, sampling)
+    }
+
     pub(crate) fn sample(&self, logits: &Tensor, seqs: Seqs, is_prefill: bool) -> Result<Vec<u32>> {
         // All sampling, including guided decoding, operates on F32 logits.
         let logits = if logits.dtype() == DType::F32 {
@@ -1864,7 +1889,7 @@ impl ModelRunner {
             })
             .collect();
         let settings = |i: usize| &params[if mixed { i } else { 0 }];
-        if is_prefill && self.is_first_rank {
+        if is_prefill && self.is_first_rank && !self.warming_up {
             crate::log_info!(
                 "Sampling {batch} row(s), first strategy {:?}",
                 params[0].sampling
@@ -1991,6 +2016,164 @@ impl ModelRunner {
         }
     }
 
+    /// All runner types finish warmup before acknowledging model readiness.
+    pub fn warmup(&mut self, _model_config: &Config, prefill_only: bool) -> Result<()> {
+        #[cfg(feature = "metal")]
+        self.warmup_metal(prefill_only)?;
+
+        #[cfg(all(feature = "cuda", feature = "graph"))]
+        if !prefill_only {
+            let arch = _model_config
+                .architectures
+                .as_ref()
+                .and_then(|names| names.first())
+                .cloned()
+                .unwrap_or_default();
+            if self.config.disable_cuda_graph {
+                crate::log_info!("CUDA graph capture disabled by --disable-cuda-graph");
+            } else if crate::utils::is_no_cuda_graph_supprt(arch.clone()) {
+                crate::log_info!("Skipping generic CUDA graph capture for {arch}");
+            } else if crate::utils::env::moe_offload_profile() {
+                crate::log_info!(
+                    "CUDA graph disabled: XINFER_MOE_OFFLOAD_PROFILE syncs every MoE call"
+                );
+            } else if let Err(err) = self.warmup_capture() {
+                crate::log_error!("CUDA graph capture failed: {err}");
+            } else {
+                crate::log_info!("CUDA graph captured");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    pub(crate) fn can_replay_decode(&self, batch: usize, metadata: &InputMetadata) -> bool {
+        if metadata.mamba_slot_mapping.is_some() {
+            self.decode_capturer.is_exact_captured(batch)
+        } else {
+            self.decode_capturer.is_captured(batch)
+        }
+    }
+
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    pub(crate) fn lock_graph_state(
+        &self,
+    ) -> Option<parking_lot::RwLockWriteGuard<'_, attention_rs::mamba_cache::MambaCache>> {
+        match &self.model {
+            Model::Qwen3_5(model) => Some(model.lock_mamba_cache_for_graph()),
+            Model::Qwen3_5MoE(model) => Some(model.lock_mamba_cache_for_graph()),
+            Model::Qwen4(model) => Some(model.lock_mamba_cache_for_graph()),
+            Model::Qwen3VL(model) => model.lock_mamba_cache_for_graph(),
+            _ => None,
+        }
+    }
+
+    // MTP and DFlash2 share the target verification graph and slot ownership.
+    // Metal's graphs run inside the regular model forward, not at this boundary.
+    pub(crate) fn has_verify_graph(&self, width: usize) -> bool {
+        #[cfg(all(feature = "cuda", feature = "graph"))]
+        return self
+            .mtp_capturer
+            .as_ref()
+            .is_some_and(|g| g.is_mtp_captured(width));
+        #[cfg(not(all(feature = "cuda", feature = "graph")))]
+        {
+            let _ = width;
+            false
+        }
+    }
+
+    /// Compile Metal pipelines through the same eager forwards used by requests.
+    /// Only call during startup, before the scheduler owns any KV pages.
+    #[cfg(feature = "metal")]
+    fn warmup_metal(&mut self, prefill_only: bool) -> Result<()> {
+        if !self.device.is_metal() {
+            return Ok(());
+        }
+        let _guard = candle_core::InferenceMode::enter();
+        let start = std::time::Instant::now();
+        let block_size = self.block_size();
+        let capacity = (self.config.num_blocks * block_size)
+            .min(self.config.max_model_len.unwrap_or(usize::MAX));
+        if capacity == 0 {
+            candle_core::bail!("Metal warmup requires at least one KV slot");
+        }
+        let width = self
+            .dflash_drafter
+            .as_ref()
+            .map_or(1, |d| d.num_speculative_tokens + 1);
+        let decode = !prefill_only && capacity > width;
+        let warm_decode = decode && self.has_dflash_drafter() && capacity > width + 1;
+        let reserve = if decode {
+            width + usize::from(warm_decode)
+        } else {
+            0
+        };
+        let prompt_len = 32
+            .min(self.config.effective_prefill_chunk_size())
+            .min(capacity - reserve);
+        // Greedy sampling leaves the request RNG untouched. Override any model
+        // penalties so that DFlash2 runs block verification during warmup.
+        let params = SamplingParams {
+            temperature: Some(0.),
+            frequency_penalty: Some(0.),
+            presence_penalty: Some(0.),
+            ..Default::default()
+        };
+        let mut seq = Sequence::new(vec![0; prompt_len], block_size, params, &None, 0);
+        seq.block_table = (0..seq.num_blocks() as u32).collect();
+        #[cfg(feature = "metal-graph")]
+        use crate::models::layers::metal_graph::CaptureScope;
+        self.warming_up = true;
+        let result = (|| -> Result<()> {
+            let tokens = self.run(Seqs::SeqRefs(&[&seq]), true)?;
+            if decode {
+                seq.num_cached_tokens = prompt_len;
+                seq.append_token(tokens[0]);
+                let blocks = (prompt_len + reserve).div_ceil(block_size);
+                seq.block_table
+                    .extend(seq.block_table.len() as u32..blocks as u32);
+                if warm_decode {
+                    let anchor = self.run(Seqs::SeqRefs(&[&seq]), false)?;
+                    seq.num_cached_tokens += 1;
+                    seq.append_token(anchor[0]);
+                }
+                #[cfg(feature = "metal-graph")]
+                let _capture = CaptureScope::enter();
+                if self.has_dflash_drafter() {
+                    self.run_dflash_decode(Seqs::SeqRefs(&[&seq]))?;
+                } else {
+                    self.run(Seqs::SeqRefs(&[&seq]), false)?;
+                }
+            }
+            Ok(())
+        })();
+        self.warming_up = false;
+        self.finished(seq.id);
+        self.clear_blocks(seq.block_table)?;
+        self.device.synchronize()?;
+        result?;
+        if self.is_first_rank {
+            let path = if !decode {
+                "prefill"
+            } else if self.has_dflash_drafter() {
+                "prefill + DFlash2 verification"
+            } else {
+                "prefill + decode"
+            };
+            #[cfg(feature = "metal-graph")]
+            let path = format!(
+                "{path}, {} MLP graphs captured",
+                if decode { CaptureScope::captured() } else { 0 }
+            );
+            crate::log_info!(
+                "Metal warmup complete ({path}, {:.2}s)",
+                start.elapsed().as_secs_f32()
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(all(feature = "cuda", feature = "graph"))]
     pub fn warmup_capture(&mut self) -> Result<()> {
         if matches!(self.model_type, ModelType::DeepSeekV4) {
@@ -2002,8 +2185,11 @@ impl ModelRunner {
         }
         let kv_cache_lock = self.gpu_kv_cache.lock().unwrap();
         let kv_pairs = kv_cache_lock.as_pairs();
-        self.decode_capturer.capture(&self.device, kv_pairs)?;
+        if self.dflash_drafter.is_none() || !matches!(self.model_type, ModelType::Qwen4) {
+            self.decode_capturer.capture(&self.device, kv_pairs)?;
+        }
 
+        self.capture_qwen4_draft()?;
         if self.mtp_num_speculative > 0 {
             // self.decode_capturer.model.sync()?;
             if let Some(mtp_cap) = &mut self.mtp_capturer {
@@ -2017,7 +2203,15 @@ impl ModelRunner {
                     label,
                     self.mtp_num_speculative
                 );
+                // Allocate shared rollback buffers at maximum width first.
                 mtp_cap.capture_mtp(&self.device, kv_pairs, self.mtp_num_speculative)?;
+                if self.dflash_drafter.is_some() && matches!(self.model_type, ModelType::Qwen4) {
+                    for width in crate::speculative::dflash::SHORT_WINDOWS {
+                        if width < self.mtp_num_speculative {
+                            mtp_cap.capture_mtp(&self.device, kv_pairs, width)?;
+                        }
+                    }
+                }
             }
         }
 

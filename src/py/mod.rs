@@ -79,8 +79,7 @@ impl Engine {
                 "Agent mode conflicts with PD server mode",
             ));
         }
-        let host = host.unwrap_or(if agent { "127.0.0.1" } else { "0.0.0.0" });
-        let addr = resolve_server_addr(host, Some(port), 8000)
+        let addr = resolve_server_addr(host.unwrap_or_default(), Some(port), 8000)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let with_ui_server = with_ui_server || agent;
         GLOBAL_RT.block_on(async move {

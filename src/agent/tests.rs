@@ -187,7 +187,7 @@ async fn revisions_outside_git_include_empty_and_binary_files() -> Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn git_inspector_stays_responsive_during_a_shell_command() -> Result<()> {
+async fn workspace_reads_stay_responsive_during_a_shell_command() -> Result<()> {
     use tokio::time::{sleep, timeout};
     let p = Project::new();
     let gate = AsyncMutex::new(());
@@ -209,6 +209,16 @@ async fn git_inspector_stays_responsive_during_a_shell_command() -> Result<()> {
             sleep(Duration::from_millis(10)).await;
         }
         assert!(gate.try_lock().is_err());
+        for (name, args, expected) in [
+            ("read_file", json!({"path":"tracked"}), "edited"),
+            ("read_file", json!({"path":"."}), "new-file"),
+            ("list_files", json!({}), "new-file"),
+            ("glob", json!({"pattern":"new-*"}), "new-file"),
+            ("search", json!({"query":"created"}), "new-file"),
+        ] {
+            let read = executor::execute_local(&gate, &p.0, ".", call(name, args), false).await?;
+            assert!(read.output.contains(expected), "{name}: {}", read.output);
+        }
         let status = git(json!({"action":"status"})).await?;
         assert_eq!(status.repo["files"].as_array().unwrap().len(), 2);
         for (path, staged, expected) in [
@@ -220,8 +230,15 @@ async fn git_inspector_stays_responsive_during_a_shell_command() -> Result<()> {
             assert!(diff.diff.contains(expected), "{}", diff.diff);
         }
         assert!(git(json!({"action":"log"})).await?.output.contains("base"));
-        let stage = git(json!({"action":"stage","path":"new-file"}));
-        assert!(timeout(Duration::from_millis(50), stage).await.is_err());
+        for mutation in [
+            call("git", json!({"action":"stage","path":"new-file"})),
+            call("write_file", json!({"path":"tracked","content":"other"})),
+            call("run", json!({"command":"echo other > tracked"})),
+        ] {
+            assert!(timeout(Duration::from_millis(50), run(mutation))
+                .await
+                .is_err());
+        }
         Ok::<_, anyhow::Error>(())
     };
     tokio::select! {

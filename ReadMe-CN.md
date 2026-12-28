@@ -45,7 +45,7 @@ install.sh 和 npm 会自动检测 GPU 的 CUDA 计算能力并下载对应的�
 
 ### ▶️ 运行
 
-在可信项目目录中运行以下示例，或用 `--agent-root` 指定项目路径。[`--agent`](docs/agent.md) 同时启动推理 API、聊天界面和智能体工作区。打开终端中 Chat UI 下方高亮显示的 **Agent UI** 链接。工作区默认监听所有 IPv4 接口，持有链接中令牌的用户可使用当前系统账户执行命令。请妥善保管链接。如需仅允许本机访问工作区，请添加 `--agent-bind 127.0.0.1`。
+在可信项目目录中运行以下示例，或用 `--agent-root` 指定项目路径。[`--agent`](docs/agent.md) 同时启动推理 API、聊天界面和智能体工作区。打开终端中 Chat UI 下方高亮显示的 **Agent UI** 链接。三个服务默认都监听所有 IPv4 接口。持有链接中令牌的用户可使用当前系统账户执行命令。请妥善保管链接。如需仅允许本机访问工作区，请添加 `--agent-bind 127.0.0.1`。
 
 **使用 HuggingFace 模型 ID：**
 ```bash
@@ -230,9 +230,20 @@ xinfer --m unsloth/Qwen3.5-4B-GGUF --f Qwen3.5-4B-Q4_K_M.gguf
 
 > Docker 内构建请参考 [**在 Docker 中运行 xInfer →**](docs/docker.md)
 
+### 使用 DFlash2 加速 Qwen4
+
+在 GPU 0 上使用 Qwen4-35B-A3B-FP8 和配套的 [DFlash2 草稿模型](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 启动智能体。请将以下两个路径替换为本地模型目录。
+
+```bash
+xinfer --m /data/Qwen4-35B-A3B-FP8 --d 0 \
+  --draft-model /data/Qwen4-35B-A3B-Dflash2 --agent
+```
+
+该草稿模型默认每步最多预测 7 个 token。启用 CUDA Graph 后，处理单个请求时，Qwen4 会根据草稿的置信度选择验证 2、4 或 7 个 token。如需将每步预测上限调低至 4 个 token，可添加 `--num-speculative-tokens 4`。详见[推测解码指南](docs/speculative_decoding.md)。
+
 ### 运行模型
 
-使用 `--agent` 时，推理 API 默认位于 `http://127.0.0.1:8000/v1/`，Chat UI 使用端口 8001，Agent UI 使用端口 8002。可用 `--port` 修改 API 端口，两个界面分别使用其后的两个端口。聊天界面有独立的访问设置，工作区令牌仅保护 Agent UI。
+所有服务模式下，推理 API 默认监听 `0.0.0.0:8000`。使用 `--agent` 时，Chat UI 使用端口 8001，Agent UI 使用端口 8002。可用 `--port` 修改 API 端口，两个界面分别使用其后的两个端口。工作区令牌仅保护 Agent UI。请将推理 API 和聊天界面的访问限制在可信网络内。如需仅允许本机访问推理 API，请添加 `--server 127.0.0.1`。
 
 在智能体工作区中可以审查 Git 变更、连接远程执行器、查看推理统计和日志。在**设置**中可以重启或停止服务、浏览 Hugging Face 缓存、添加本地模型缓存目录，并根据 GPU 容量和可用显存切换模型。详见[工作区指南](docs/agent.md)。
 

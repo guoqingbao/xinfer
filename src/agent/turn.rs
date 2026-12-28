@@ -727,7 +727,7 @@ async fn turn(
         let mut reads = tokio::select! {
             biased;
             Some(text) = pending.recv() => {instruction=Some(text); HashMap::new()}
-            reads = harness::reads(app,s,&validated,&progress) => reads,
+            reads = harness::reads(s,&validated,&progress) => reads,
         };
         for (index, (raw, call)) in calls.iter().zip(validated).enumerate() {
             let id = raw["id"].as_str().context("Missing tool call ID")?;
@@ -799,7 +799,7 @@ async fn turn(
                 } else if call.name == "todowrite" {
                     Ok(Outcome::text(call.args["todos"].to_string()))
                 } else if let Some(plan) = inspection {
-                    let _guard = app.gate.lock().await;
+                    // Parsed inspections cannot execute arbitrary shell commands.
                     plan.execute(&s.workspace, &s.cwd).await
                 } else {
                     match call.name.as_str() {

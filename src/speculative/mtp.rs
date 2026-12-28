@@ -26,37 +26,11 @@ impl ModelRunner {
         // so it's updated in-place on replay).
         #[cfg(all(feature = "cuda", feature = "graph"))]
         {
-            let input_batch = input_ids.dim(0)?;
-            let require_exact_graph = input_metadata.mamba_slot_mapping.is_some();
-            let can_replay = if require_exact_graph {
-                self.decode_capturer.is_exact_captured(input_batch)
-            } else {
-                self.decode_capturer.is_captured(input_batch)
-            };
-            if can_replay {
-                let logits = match self.model() {
-                    Model::Qwen3_5(model) => {
-                        let _guard = model.lock_mamba_cache_for_graph();
-                        self.decode_capturer
-                            .replay(&input_ids, &positions, &input_metadata)?
-                    }
-                    Model::Qwen3_5MoE(model) => {
-                        let _guard = model.lock_mamba_cache_for_graph();
-                        self.decode_capturer
-                            .replay(&input_ids, &positions, &input_metadata)?
-                    }
-                    Model::Qwen3VL(model) => {
-                        if let Some(_guard) = model.lock_mamba_cache_for_graph() {
-                            self.decode_capturer
-                                .replay(&input_ids, &positions, &input_metadata)?
-                        } else {
-                            self.decode_capturer
-                                .replay(&input_ids, &positions, &input_metadata)?
-                        }
-                    }
-                    _ => self
-                        .decode_capturer
-                        .replay(&input_ids, &positions, &input_metadata)?,
+            if self.can_replay_decode(input_ids.dim(0)?, &input_metadata) {
+                let logits = {
+                    let _guard = self.lock_graph_state();
+                    self.decode_capturer
+                        .replay(&input_ids, &positions, &input_metadata)?
                 };
 
                 let hidden_states = match self.model() {
@@ -252,114 +226,40 @@ impl ModelRunner {
         }
 
         // Step 3: Verify draft tokens via prefill-style forward on [anchor, draft_0..K-1].
-        let mut verify_tokens = vec![anchor_token];
-        verify_tokens.extend_from_slice(&draft_tokens);
-        let verify_len = verify_tokens.len();
-
-        let block_size = self.block_size();
-        let slot_mappings =
-            self.compute_slot_mappings(seq_info, verify_len, block_size, "verify")?;
-
-        let verify_input_ids = Tensor::from_vec(verify_tokens, (verify_len,), self.device())?;
-        let verify_positions_tensor = Tensor::from_vec(
-            (0..verify_len)
-                .map(|i| (seq_info.len + i) as i64)
-                .collect::<Vec<_>>(),
-            (verify_len,),
-            self.device(),
-        )?;
-
-        let verify_metadata =
-            self.build_verify_metadata(seq_info, &slot_mappings[..verify_len], verify_len)?;
-
+        let block = self.prepare_verify_block(seq_info, anchor_token, &draft_tokens)?;
         let _prefill_guard = set_linear_is_prefill(true);
-
-        #[cfg(all(feature = "cuda", feature = "graph"))]
-        let use_mtp_graph = self
-            .mtp_capturer
-            .as_ref()
-            .map_or(false, |c| c.is_mtp_captured(verify_len));
-        #[cfg(not(all(feature = "cuda", feature = "graph")))]
-        let use_mtp_graph = false;
-
-        let all_logits_result = if use_mtp_graph {
-            #[cfg(all(feature = "cuda", feature = "graph"))]
-            {
-                // Hold mamba cache across verify-graph replay (same as decode graphs).
-                match self.model() {
-                    Model::Qwen3_5(model) => {
-                        let _guard = model.lock_mamba_cache_for_graph();
-                        self.mtp_capturer.as_ref().unwrap().replay_mtp(
-                            &verify_input_ids,
-                            &verify_positions_tensor,
-                            &verify_metadata,
-                        )
-                    }
-                    Model::Qwen3_5MoE(model) => {
-                        let _guard = model.lock_mamba_cache_for_graph();
-                        self.mtp_capturer.as_ref().unwrap().replay_mtp(
-                            &verify_input_ids,
-                            &verify_positions_tensor,
-                            &verify_metadata,
-                        )
-                    }
-                    Model::Qwen3VL(model) => {
-                        if let Some(_guard) = model.lock_mamba_cache_for_graph() {
-                            self.mtp_capturer.as_ref().unwrap().replay_mtp(
-                                &verify_input_ids,
-                                &verify_positions_tensor,
-                                &verify_metadata,
-                            )
-                        } else {
-                            self.mtp_capturer.as_ref().unwrap().replay_mtp(
-                                &verify_input_ids,
-                                &verify_positions_tensor,
-                                &verify_metadata,
-                            )
-                        }
-                    }
-                    _ => self.mtp_capturer.as_ref().unwrap().replay_mtp(
-                        &verify_input_ids,
-                        &verify_positions_tensor,
-                        &verify_metadata,
-                    ),
-                }
-            }
-            #[cfg(not(all(feature = "cuda", feature = "graph")))]
-            {
-                unreachable!()
-            }
+        let all_logits = if let Some(logits) = self.try_replay_verify_graph(&block)? {
+            logits
         } else {
             let kv_cache = self.get_kv_cache();
             let kv_pairs = kv_cache.as_pairs();
             let res = match self.model() {
                 Model::Qwen3_5(model) => model.forward(
-                    &verify_input_ids,
-                    &verify_positions_tensor,
+                    &block.ids,
+                    &block.positions,
                     kv_pairs,
-                    &verify_metadata,
+                    &block.metadata,
                     false,
                 ),
                 Model::Qwen3_5MoE(model) => model.forward(
-                    &verify_input_ids,
-                    &verify_positions_tensor,
+                    &block.ids,
+                    &block.positions,
                     kv_pairs,
-                    &verify_metadata,
+                    &block.metadata,
                     false,
                 ),
                 Model::Qwen3VL(model) => model.forward(
-                    &verify_input_ids,
-                    &verify_positions_tensor,
+                    &block.ids,
+                    &block.positions,
                     kv_pairs,
-                    &verify_metadata,
+                    &block.metadata,
                     None,
                 ),
                 _ => unreachable!(),
             };
             drop(kv_cache);
-            res
+            res?
         };
-        let all_logits = all_logits_result?;
 
         let verify_result = verify_draft_greedy(&all_logits, &draft_tokens)?;
 

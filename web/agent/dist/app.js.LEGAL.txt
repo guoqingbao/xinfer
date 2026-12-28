@@ -118,6 +118,7 @@ lucide-react/dist/esm/icons/terminal.js:
 lucide-react/dist/esm/icons/trash-2.js:
 lucide-react/dist/esm/icons/unplug.js:
 lucide-react/dist/esm/icons/x.js:
+lucide-react/dist/esm/icons/zap.js:
 lucide-react/dist/esm/lucide-react.js:
   /**
    * @license lucide-react v0.562.0 - ISC

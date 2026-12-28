@@ -19,6 +19,7 @@ export XINFER_AGENT_URL
 tools="$(mktemp -d)"
 npm install --prefix "$tools" playwright
 "$tools/node_modules/.bin/playwright" install chromium
+NODE_PATH="$tools/node_modules" node tests/agent/draft.cjs    # Isolated DFlash2 discovery and restart checks
 NODE_PATH="$tools/node_modules" node tests/agent/history.cjs  # Isolated browser fixtures for settings, history and logs
 NODE_PATH="$tools/node_modules" node tests/agent/browser.cjs
 AGENT_PROJECT=ledger-app python3 tests/agent/parallel.py
@@ -28,6 +29,31 @@ unset XINFER_AGENT_URL
 The browser test redirects a pending write, confirms the original file is absent, approves a named write, reviews the diff, stages and commits the change, switches branches and checks statistics and preferences. Optional `CHROMIUM_PATH` selects an installed browser. Set `SCREENSHOTS` to an existing directory to capture the permission and diff views. Run once per fresh fixture.
 
 The parallel test creates six read-only sessions with a shared long prefix. It checks all 12 responses against distinct tags and requires at least 75% prompt reuse on each follow-up. Run with prefix caching enabled and enough free capacity for the batch. This threshold is a regression check for the fixture.
+
+## Live CUDA or Metal KV-cache restart
+
+Launch a disposable local Agent with a compatible CUDA target using Auto or FP8, or a Metal GGUF target using Auto or Q8_0. Redirect the server output to a private log and set `XINFER_AGENT_URL` as above. The test cancels each change first, then restarts twice, checks the live cache dtype in the log, requests a completion after each restart, and verifies that the original model, draft and cache mode return.
+
+```bash
+export AGENT_SERVER_LOG=/path/to/private-server.log
+NODE_PATH="$tools/node_modules" node tests/agent/kv-cache-live.cjs
+```
+
+For Qwen instruction models with at least 24,576 tokens of context, set `XINFER_LONG_KV_TEST=1` and launch with `--prefill-chunk-size 4096`. In both cache modes the test checks retrieval from a multi-chunk inventory and verifies all 400 numbers in a response longer than 1,000 tokens. It accepts either whitespace or comma separators. The short test also checks usage polling for saved sessions after restart.
+
+## Live DFlash2 restart
+
+Use a dedicated local Agent server and a disposable workspace. Start the target without a draft and redirect its output to a private log. Pick a matching draft visible in Settings. Set `XINFER_AGENT_URL`, `AGENT_TEST_ROOT`, and the Playwright paths as above. The test restarts this server and leaves DFlash2 enabled.
+
+```bash
+printf 'The release marker is MANGO-742.\n' > "$AGENT_TEST_ROOT/marker.txt"
+export AGENT_DRAFT_PATH=/path/to/Qwen3.5-4B-DFlash2
+export AGENT_SERVER_LOG=/path/to/private-server.log
+NODE_PATH="$tools/node_modules" node tests/agent/dflash-live.cjs baseline
+NODE_PATH="$tools/node_modules" node tests/agent/dflash-live.cjs enable
+```
+
+Both runs send the same read-only task through the composer and check the tool output and final answer. The second run selects **Restart with DFlash2**, checks the draft path before confirming, and waits for **DFlash2 active** after reconnection. Use `active` to repeat the task without restarting. With `AGENT_SERVER_LOG` set, the test checks verification activity during each turn and reports the accepted and proposed token counts. Keep other requests off this server during the test.
 
 ## Web tools
 

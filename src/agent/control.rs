@@ -1,6 +1,8 @@
 //! The native and Python --agent launchers supervise a disposable worker.
 //! Embedded engines have no control socket and never exit on a UI request.
 use super::*;
+#[cfg(any(unix, test))]
+use crate::utils::config::KvCacheDtype;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Serialize, Deserialize)]
@@ -8,7 +10,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 enum Action {
     Stop,
     Restart,
-    Switch { path: PathBuf, devices: Vec<usize> },
+    SetFp8 {
+        enabled: bool,
+    },
+    SetQ8_0 {
+        enabled: bool,
+    },
+    EnableDraft {
+        path: PathBuf,
+    },
+    Switch {
+        path: PathBuf,
+        devices: Vec<usize>,
+        draft: Option<PathBuf>,
+    },
 }
 
 #[cfg(unix)]
@@ -25,25 +40,31 @@ mod unix {
         sync::OnceLock,
     };
     const CHANNEL: &str = "XINFER_AGENT_CONTROL_FD";
-    pub(super) static CHILD: OnceLock<(Mutex<UnixStream>, String, bool)> = OnceLock::new();
+    pub(super) static CHILD: OnceLock<(Mutex<UnixStream>, String, bool, u8)> = OnceLock::new();
 
     // Keep the fixed-size handoff so a running supervisor can reload an
     // upgraded server without invalidating its existing 64-character login.
     const SECRET_SIZE: usize = 64;
+    // An older supervisor can start an upgraded worker. Only offer actions
+    // advertised in the flags byte of the handoff.
+    pub(super) const DRAFT_ACTIONS: u8 = 2;
+    pub(super) const CACHE_ACTIONS: u8 = 4;
+    pub(super) const FP8_ACTIONS: u8 = 8;
+    const ACTIONS: u8 = DRAFT_ACTIONS | CACHE_ACTIONS | FP8_ACTIONS;
     fn send_login(mut writer: impl Write, secret: &str, restored: bool) -> Result<()> {
         let mut frame = [0; 1 + SECRET_SIZE];
-        frame[0] = u8::from(restored);
+        frame[0] = u8::from(restored) | ACTIONS;
         frame[1..][..secret.len()].copy_from_slice(secret.as_bytes());
         writer.write_all(&frame)?;
         Ok(())
     }
 
-    fn read_login(mut reader: impl Read) -> Result<(String, bool)> {
+    fn read_login(mut reader: impl Read) -> Result<(String, bool, u8)> {
         let mut frame = [0; 1 + SECRET_SIZE];
         reader.read_exact(&mut frame)?;
         let secret = std::str::from_utf8(&frame[1..])?.trim_end_matches('\0');
         ensure!(!secret.is_empty(), "Missing workspace login");
-        Ok((secret.to_owned(), frame[0] != 0))
+        Ok((secret.to_owned(), frame[0] & 1 != 0, frame[0] & ACTIONS))
     }
 
     #[test]
@@ -51,19 +72,25 @@ mod unix {
         let key = login_token();
         let mut frame = Vec::new();
         send_login(&mut frame, &key, true)?;
-        assert_eq!(read_login(frame.as_slice())?, (key, true));
+        assert_eq!(read_login(frame.as_slice())?, (key.clone(), true, ACTIONS));
+        frame[0] = DRAFT_ACTIONS | CACHE_ACTIONS;
+        assert_eq!(read_login(frame.as_slice())?.2 & FP8_ACTIONS, 0);
+        frame[0] = DRAFT_ACTIONS;
+        assert_eq!(read_login(frame.as_slice())?, (key, false, DRAFT_ACTIONS));
         let legacy = "a".repeat(64);
         let frame = format!("\0{legacy}");
-        assert_eq!(read_login(frame.as_bytes())?, (legacy, false));
+        assert_eq!(read_login(frame.as_bytes())?, (legacy, false, 0));
         assert!(read_login(&[0; 65][..]).is_err());
         Ok(())
     }
 
     fn attach(socket: UnixStream) -> Result<()> {
         socket.peer_addr()?;
-        let (secret, restored) = read_login(&socket)?;
+        let (secret, restored, actions) = read_login(&socket)?;
         ensure!(
-            CHILD.set((Mutex::new(socket), secret, restored)).is_ok(),
+            CHILD
+                .set((Mutex::new(socket), secret, restored, actions))
+                .is_ok(),
             "Duplicate controller"
         );
         Ok(())
@@ -107,13 +134,98 @@ mod unix {
             match serde_json::from_str(&line)? {
                 Action::Stop => return Ok(false),
                 Action::Restart => {}
-                Action::Switch { path, devices } => {
-                    let next = switched_args(&self.args, &path, &devices)?;
+                Action::SetQ8_0 { enabled } => {
+                    let next = with_cache(&self.args, KvCacheDtype::Q8_0, enabled);
+                    self.previous = Some(std::mem::replace(&mut self.args, next));
+                }
+                Action::SetFp8 { enabled } => {
+                    let next = with_cache(&self.args, KvCacheDtype::Fp8, enabled);
+                    self.previous = Some(std::mem::replace(&mut self.args, next));
+                }
+                Action::EnableDraft { path } => {
+                    let next = with_draft(&self.args, &path)?;
+                    self.previous = Some(std::mem::replace(&mut self.args, next));
+                }
+                Action::Switch {
+                    path,
+                    devices,
+                    draft,
+                } => {
+                    let mut next = switched_args(&self.args, &path, &devices)?;
+                    if let Some(draft) = draft {
+                        next = with_draft(&next, &draft)?;
+                    }
                     self.previous = Some(std::mem::replace(&mut self.args, next));
                 }
             }
             Ok(true)
         }
+    }
+
+    #[test]
+    fn cache_restart_can_restore_the_exact_previous_launch() -> Result<()> {
+        let original = vec![
+            "--agent".into(),
+            "--m=/models/a.gguf".into(),
+            "--kvcache-dtype=q8_0".into(),
+        ];
+        let mut supervisor = Supervisor::new(original.clone());
+        let (parent, mut child) = UnixStream::pair()?;
+        let action = Action::SetQ8_0 { enabled: false };
+        writeln!(child, "ready\n{}", serde_json::to_string(&action)?)?;
+        drop(child);
+        assert!(supervisor.advance(parent)?);
+        assert_eq!(supervisor.args, &original[..2]);
+        let (parent, child) = UnixStream::pair()?;
+        drop(child);
+        assert!(supervisor.advance(parent)?);
+        assert!(supervisor.restored);
+        assert_eq!(supervisor.args, original);
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_restart_preserves_draft_and_rolls_back_on_failure() -> Result<()> {
+        let original = vec![
+            "--agent".into(),
+            "--m=/model.gguf".into(),
+            "--draft-model=/draft".into(),
+            "--d=1".into(),
+        ];
+        let mut supervisor = Supervisor::new(original.clone());
+        let (parent, mut child) = UnixStream::pair()?;
+        let action = Action::SetFp8 { enabled: true };
+        writeln!(child, "ready\n{}", serde_json::to_string(&action)?)?;
+        drop(child);
+        assert!(supervisor.advance(parent)?);
+        assert_eq!(supervisor.args[0], "--kvcache-dtype=fp8");
+        assert_eq!(supervisor.args[1..], original);
+        let (parent, child) = UnixStream::pair()?;
+        drop(child);
+        assert!(supervisor.advance(parent)?);
+        assert!(supervisor.restored);
+        assert_eq!(supervisor.args, original);
+        Ok(())
+    }
+
+    #[test]
+    fn draft_action_can_restore_the_original_launch() -> Result<()> {
+        let args = vec!["--agent".into(), "--m=/models/target".into()];
+        let mut supervisor = Supervisor::new(args.clone());
+        let (parent, mut worker) = UnixStream::pair()?;
+        let action = Action::EnableDraft {
+            path: "/models/draft".into(),
+        };
+        writeln!(worker, "ready\n{}", serde_json::to_string(&action)?)?;
+        drop(worker);
+        assert!(supervisor.advance(parent)?);
+        assert_eq!(supervisor.args[0], "--draft-model=/models/draft");
+        let (parent, worker) = UnixStream::pair()?;
+        drop(worker);
+        assert!(supervisor.advance(parent)?);
+        assert!(supervisor.restored);
+        assert_eq!(supervisor.args, args);
+        Ok(())
     }
 
     #[cfg(feature = "python")]
@@ -216,6 +328,51 @@ pub use unix::supervise;
 pub(crate) use unix::Supervisor;
 
 #[cfg(any(unix, test))]
+fn with_cache(args: &[String], dtype: KvCacheDtype, enabled: bool) -> Vec<String> {
+    let mut next = Vec::with_capacity(args.len() + 1);
+    if enabled {
+        next.push(format!("--kvcache-dtype={dtype}"));
+    }
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            next.push(arg.clone());
+            next.extend(iter.cloned());
+            break;
+        } else if arg == "--kvcache-dtype" {
+            iter.next();
+        } else if !arg.starts_with("--kvcache-dtype=") {
+            next.push(arg.clone());
+        }
+    }
+    next
+}
+
+#[cfg(any(unix, test))]
+// Preserve all target flags on a same-model restart, including GGUF file,
+// quantization and device order. Use the draft checkpoint's own default width.
+fn with_draft(args: &[String], path: &Path) -> Result<Vec<String>> {
+    let mut next = vec![format!(
+        "--draft-model={}",
+        path.to_str().context("Invalid draft path")?
+    )];
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if matches!(
+            arg.split('=').next(),
+            Some("--draft-model" | "--num-speculative-tokens")
+        ) {
+            if !arg.contains('=') {
+                iter.next();
+            }
+        } else {
+            next.push(arg.clone());
+        }
+    }
+    Ok(next)
+}
+
+#[cfg(any(unix, test))]
 fn switched_args(args: &[String], path: &Path, devices: &[usize]) -> Result<Vec<String>> {
     let mut next = vec![
         format!("--m={}", path.to_str().context("Invalid model path")?),
@@ -262,7 +419,7 @@ pub(super) struct Control {
 }
 pub(super) fn credentials() -> (String, bool) {
     #[cfg(unix)]
-    if let Some((_, secret, restored)) = unix::CHILD.get() {
+    if let Some((_, secret, restored, _)) = unix::CHILD.get() {
         return (secret.clone(), *restored);
     }
     (login_token(), false)
@@ -274,6 +431,27 @@ impl Control {
             self.ready.store(true, Ordering::Release)
         }
     }
+    pub fn draft_actions(&self) -> bool {
+        #[cfg(unix)]
+        if let Some((_, _, _, flags)) = unix::CHILD.get() {
+            return flags & unix::DRAFT_ACTIONS != 0 && self.available();
+        }
+        false
+    }
+    pub fn cache_actions(&self) -> bool {
+        #[cfg(unix)]
+        if let Some((_, _, _, flags)) = unix::CHILD.get() {
+            return flags & unix::CACHE_ACTIONS != 0 && self.available();
+        }
+        false
+    }
+    pub fn fp8_actions(&self) -> bool {
+        #[cfg(unix)]
+        if let Some((_, _, _, flags)) = unix::CHILD.get() {
+            return flags & unix::FP8_ACTIONS != 0 && self.available();
+        }
+        false
+    }
     pub fn available(&self) -> bool {
         self.ready.load(Ordering::Acquire) && !self.closing.load(Ordering::Acquire)
     }
@@ -284,9 +462,45 @@ pub(super) struct Request {
     action: String,
     confirmed: bool,
     instance: String,
+    enabled: Option<bool>,
     model: Option<String>,
+    draft: Option<String>,
     devices: Option<Vec<usize>>,
 }
+// Resolve opaque IDs against a fresh scan. Neither the path nor the GPU
+// placement comes from the browser.
+fn switch_action(
+    model: catalog::Model,
+    draft: Option<&str>,
+    devices: Option<&[usize]>,
+) -> Result<Action> {
+    let (path, planned) = if let Some(id) = draft {
+        let d = model
+            .drafts
+            .into_iter()
+            .find(|d| d.id == id)
+            .context("Draft no longer available for this model. Refresh the library.")?;
+        (Some(d.path), d.devices)
+    } else {
+        (None, model.devices)
+    };
+    ensure!(
+        !planned.is_empty() && Some(planned.as_slice()) == devices,
+        "Model or GPU availability changed. Refresh the library."
+    );
+    if model.current {
+        Ok(Action::EnableDraft {
+            path: path.context("Choose a draft model")?,
+        })
+    } else {
+        Ok(Action::Switch {
+            path: model.path,
+            devices: planned,
+            draft: path,
+        })
+    }
+}
+
 pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> Reply {
     ensure!(
         req.confirmed && req.instance == app.instance,
@@ -296,6 +510,23 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
     let action = match req.action.as_str() {
         "stop" => Action::Stop,
         "restart" => Action::Restart,
+        "set_fp8" => {
+            ensure!(app.control.fp8_actions(), "FP8 controls unavailable");
+            let current = app
+                .fp8
+                .as_ref()
+                .context("FP8 is unavailable for this model and GPU configuration")?;
+            let enabled = req.enabled.context("Choose a KV cache mode")?;
+            ensure!(enabled != current.enabled, "KV cache mode already active");
+            Action::SetFp8 { enabled }
+        }
+        "set_q8_0" => {
+            ensure!(app.control.cache_actions(), "Cache controls unavailable");
+            let current = app.q8_0.context("Q8_0 is unavailable for this model")?;
+            let enabled = req.enabled.context("Choose a KV cache mode")?;
+            ensure!(enabled != current, "KV cache mode already active");
+            Action::SetQ8_0 { enabled }
+        }
         "switch" => {
             let id = req.model.context("Choose a model")?;
             let model = super::catalog::catalog(&app)
@@ -304,14 +535,7 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
                 .into_iter()
                 .find(|m| m.id == id)
                 .context("Model no longer available")?;
-            ensure!(
-                !model.devices.is_empty() && Some(&model.devices) == req.devices.as_ref(),
-                "Model or GPU availability changed. Refresh the library."
-            );
-            Action::Switch {
-                path: model.path,
-                devices: model.devices,
-            }
+            switch_action(model, req.draft.as_deref(), req.devices.as_deref())?
         }
         _ => return Err(anyhow::anyhow!("Unknown action").into()),
     };
@@ -348,6 +572,43 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
 }
 
 #[test]
+fn cache_restart_only_changes_the_kv_argument() {
+    let base = vec![
+        "--agent",
+        "--m",
+        "/model folder/qwen.gguf",
+        "--draft-model=/my draft",
+        "--num-speculative-tokens",
+        "7",
+        "--prefill-chunk-size=4096",
+        "--agent-bind",
+        "0.0.0.0",
+        "--server=127.0.0.1:8000",
+        "--",
+        "--kvcache-dtype=literal",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>();
+    let fp8 = with_cache(&base, KvCacheDtype::Fp8, true);
+    assert_eq!(fp8[0], "--kvcache-dtype=fp8");
+    assert_eq!(fp8[1..], base);
+    assert_eq!(with_cache(&fp8, KvCacheDtype::Fp8, false), base);
+    let with_q8_0 = |args: &[String], enabled| with_cache(args, KvCacheDtype::Q8_0, enabled);
+    let on = with_q8_0(&base, true);
+    assert_eq!(on[0], "--kvcache-dtype=q8_0");
+    assert_eq!(on[1..], base);
+    assert_eq!(with_q8_0(&on, false), base);
+    assert_eq!(with_q8_0(&on, true), on);
+    let mut split = base.clone();
+    split.splice(3..3, ["--kvcache-dtype".into(), "q8_0".into()]);
+    assert_eq!(with_q8_0(&split, false), base);
+    let mut explicit = base.clone();
+    explicit.insert(1, "--kvcache-dtype=auto".into());
+    assert_eq!(with_q8_0(&explicit, true), on);
+}
+
+#[test]
 fn switching_only_replaces_model_options() {
     let args="--agent --w old --d=3 --isq q4 --draft-model=draft --dtype bf16 --num-speculative-tokens 3 --server 127.0.0.1:8900 --agent-root /a --agent-data /b".split_whitespace().map(String::from).collect::<Vec<_>>();
     let next = switched_args(&args, Path::new("/model folder/one.gguf"), &[0, 2]).unwrap();
@@ -365,4 +626,36 @@ fn switching_only_replaces_model_options() {
             "/b"
         ]
     );
+}
+
+#[test]
+fn draft_restart_preserves_target_options_and_resets_width() -> Result<()> {
+    let args = "--agent --m old --d=2,0 --isq q4 --f model.gguf --num-speculative-tokens 3 --draft-model=old --port=9906".split_whitespace().map(String::from).collect::<Vec<_>>();
+    let next = with_draft(&args, Path::new("/models/new draft"))?;
+    assert_eq!(
+        next,
+        [
+            "--draft-model=/models/new draft",
+            "--agent",
+            "--m",
+            "old",
+            "--d=2,0",
+            "--isq",
+            "q4",
+            "--f",
+            "model.gguf",
+            "--port=9906"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn draft_switch_rejects_unknown_ids_and_stale_devices() {
+    let mut model = catalog::Model::default();
+    model.devices = vec![2];
+    assert!(switch_action(model, Some("unknown"), Some(&[2])).is_err());
+    let mut model = catalog::Model::default();
+    model.devices = vec![2];
+    assert!(switch_action(model, None, Some(&[0])).is_err());
 }

@@ -47,6 +47,10 @@ Typical values: **3–7** draft tokens. Higher values increase acceptance varian
 ### CLI
 
 ```bash
+# Qwen4 FP8 with a matching local DFlash2 checkpoint (seven proposals)
+xinfer --m /data/Qwen4-35B-A3B-FP8 --d 0 \
+  --draft-model /data/Qwen4-35B-A3B-Dflash2 --ui-server
+
 # Qwen3.8 target + DFlash2 draft (HuggingFace id or local path)
 xinfer --m Qwen/Qwen3.8-... --d 0,1 \
   --draft-model <your-dflash2-draft-repo-or-path> \
@@ -62,11 +66,81 @@ xinfer --m Qwen/Qwen3.8-... --d 0,1 \
 
 Draft weights must be **safetensors** (GGUF draft models are not supported). The checkpoint must be **DFlash2** (`architectures` contains `DFlash2` or `dflash_config.selector_top_k` is set).
 
+For a single request on Metal, or a single Qwen4 request on CUDA, the previous target token anchors the next block. The target samples each verification row using the request's sampling settings. Only matching drafts and the first target continuation are emitted. Requests with grammar constraints or active frequency or presence penalties fall back to ordinary decode.
+
+On CUDA, xInfer replays a verification graph when it has captured the requested block width. Otherwise, it runs the target directly. The causal Qwen4 draft graph proposes the configured maximum and uses cumulative draft confidence to choose a shorter verification block when possible. With the default seven proposals, the target verifies two, four, or seven proposals plus the anchor.
+
+### Apple Silicon
+
+Metal runs verification directly at the configured width. The drafter reuses per-layer key and value projections from committed target rows. It applies rotary positions after trimming the sliding context window. Use a matching DFlash2 safetensors directory and a target that fits in unified memory alongside the draft and both models' working buffers.
+
+```bash
+cargo build --release --features metal
+target/release/xinfer --m /path/to/target \
+  --draft-model /path/to/matching-dflash2 --temperature 0 \
+  --prompts "What is the capital of France?" --max-tokens 32
+```
+
+The `metal` build uses Candle projections. Enable `metal-kernels` for MM8 projections and direct convolution slot updates from the pinned attention.rs revision.
+
+```bash
+cargo build --release --features metal-kernels
+```
+
+On Metal, single-sequence prefill projects only the target rows inside the draft context window. The attention.rs kernels include tiled GGUF prompt projections and a recurrent scan for 128-wide Gated DeltaNet heads. Long causal chunks and verification blocks can use matrix attention directly on the paged F16 or BF16 cache for 256-wide heads. Set `XINFER_METAL_TILED_PREFILL=0` to compare with the vector path. The two kernels use different reduction orders, which can change greedy output near a tie.
+
+Each completed sequence that used DFlash2 logs one `DFlash2 Stats` line with its acceptance rate, accepted and proposed counts, and number of verification steps. The anchor does not count as a proposal. Leave profiling off for benchmarks. For single-request diagnostics, `XINFER_DFLASH_PROFILE=1` adds average draft and verification timings to the summary. Use `XINFER_DFLASH_PROFILE=trace` for synchronized per-step `DF_PROFILE` lines. The `graph` field tracks whole-verification CUDA graph replay and stays false on Metal.
+
+Metal checks the cost per emitted token during single-request decoding. After four verification steps averaging fewer than four emitted tokens per step, it measures two ordinary tokens at the current context length. If the second token is faster than the speculative average, the rest of that sequence uses ordinary decoding. The summary includes `fallback=ordinary` and counts only proposals actually verified. Set `XINFER_DFLASH_ADAPTIVE=0` to measure uninterrupted speculation.
+
+### Metal startup and graph replay
+
+Metal runners perform a short greedy prefill before reporting readiness. When the context has space, a decoding runner warms ordinary decode and, if enabled, one DFlash2 draft and verification step. Warmup releases the temporary sequence and synchronizes the device. It contributes no proposals to acceptance statistics. Startup takes longer while the GPU prepares the kernels.
+
+The `metal-graph` feature includes `metal-kernels` and enables graph replay in attention.rs.
+
+```bash
+cargo build --release --features metal-graph
+```
+
+The runner captures eligible MLPs during the decode part of warmup. A matching shape can replay afterward. Other shapes, attention, recurrent updates and sampling use the regular forward path. The startup log counts captured MLPs. Set `XINFER_METAL_GRAPH=0` before starting the same binary to measure the eager path with identical warmup and kernels.
+
+The Metal graph covers the packed gate and up projections, SiLU multiplication and down projection. Compatible dense residual layers use Q3_K, Q4_K or Q6_K GGUF weights and one to eight rows. The BF16 drafter uses eight rows. Qwen4 target hyper-connections and routed experts run eagerly on Metal. RMS normalization or draft convolution writes directly into the graph input. The residual addition or second convolution consumes the graph output. Candle owns the indirect command buffer and resource lifetimes, attention.rs owns the kernels and their bindings, and xInfer selects layers and manages request state. CUDA continues to replay whole decode and verification graphs where available.
+
+Replay reduces CPU encoding work. When GPU work dominates, a faster submission can have little effect on tokens per second. To measure both submission and completion time on an idle GPU, check out the pinned attention.rs revision in `../attention.rs` and run the isolated MLP benchmark from the xInfer root.
+
+```bash
+CANDLE_METAL_COMPUTE_PER_BUFFER=4096 cargo test \
+  --manifest-path ../attention.rs/Cargo.toml --release --features metal-graph,metal-flash \
+  --lib bench_graph_submission -- --ignored --nocapture
+```
+
+### Measure DFlash2 speedup
+
+Run the same prompts on two sequential, warmed servers. The benchmark disables profiling and prefix caching, reports server decode tokens/s and full request seconds, and compares the returned text. Use local target and draft paths and stop competing GPU workloads first.
+
+```bash
+python3 bench/bench_dflash.py --model "$MODEL" --draft-model "$DRAFT" \
+  --tasks python rust --repeats 2 --min-tps 40
+```
+
+For a long prompt, save the exact request text in a local file. The benchmark prints the input length, prefill time, time to first text and whether the request fell back. The server currently halves the requested chunk size on Metal, so 4096 gives 2048 rows per chunk. On a memory-constrained Mac with one active request, a KV multiplier of one limits the cache to one configured context.
+
+```bash
+XINFER_KV_BLOCK_MULTIPLIER=1 python3 bench/bench_dflash.py \
+  --model "$MODEL" --draft-model "$DRAFT" --prompt-file prompt.txt \
+  --max-model-len 36864 --prefill-chunk-size 4096 --tokens 96 --repeats 1
+```
+
+With a graph build, add `--compare-metal-graph` to measure all four combinations. The benchmark disables adaptive fallback for this comparison, checks capture counts at startup and fails if switching graph mode changes text or acceptance for a given decoding method.
+
+The optional threshold checks both speedup and minimum decode throughput for every selected task. Omit `--tasks` to include prose. Low draft acceptance can make speculation slower. Check the identical response count separately, since greedy decoding may differ between batched verification and single-token decoding.
+
 ### Requirements
 
-- Target: **Qwen3.5**, **Qwen3.5 MoE**, **Qwen3-VL**, or **Qwen3.8** (dense) today.
+- Target: **Qwen3.5**, **Qwen3.5 MoE**, **Qwen3-VL**, **Qwen3.8** (dense), or **Qwen4**.
 - Draft: matching-family **DFlash2** checkpoint.
-- Recommended build: `cuda,nccl,flashinfer,cutlass` (CUDA graphs optional; disable with `--disable-cuda-graph` for debugging).
+- Build with `metal` on Apple Silicon or `cuda,nccl,flashinfer,cutlass` on NVIDIA GPUs. Use `--disable-cuda-graph` to debug direct verification on CUDA.
 
 ---
 
@@ -108,8 +182,8 @@ engine = Engine(cfg, "bf16")
 
 - **Throughput:** Speedup depends on draft acceptance rate and model size. Monitor logs for `MTP Stats` / `DFlash2 Stats` acceptance summaries.
 - **Memory:** Verify passes append up to `N+1` tokens per step; ensure KV budget via `--kv-fraction` and `--max-num-seqs`.
-- **Hybrid models:** Qwen3.5 GDN layers require state rollback on rejected drafts; this is handled automatically.
-- **Batching:** Speculative decode is optimized for `batch_size=1` decode steps; larger batches use a batched DFlash2 path.
+- **Hybrid models** restore the saved state for the accepted prefix when the target rejects a proposal. For Qwen4 this includes GDN, PLE and sparse attention state.
+- **Batching** affects when the server uses DFlash2. The scheduler uses speculative decoding for a single active decode row and ordinary decoding when it batches multiple rows.
 - **PD disaggregation:** Do not combine speculative decode with PD client/server modes on hybrid Mamba models.
 
 ---
