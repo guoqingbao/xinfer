@@ -43,9 +43,6 @@ async fn run() -> Result<()> {
     args.normalize_model_args()?;
     if args.agent {
         args.ui_server = true;
-        if args.server.is_empty() {
-            args.server = "127.0.0.1".into();
-        }
     }
 
     if args.model_id.is_none() && args.weight_path.is_none() && args.weight_file.is_none() {

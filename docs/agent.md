@@ -4,8 +4,7 @@ Start xInfer from a trusted project directory or specify one with `--agent-root`
 
 ```bash
 ./target/release/xinfer --m /data/Qwen4-35B-A3B-FP8 \
-  --agent --agent-root /path/to/project \
-  --server 127.0.0.1:8000
+  --agent --agent-root /path/to/project
 ```
 
 With the Python wheel, run `python3 -m xinfer.server --m /path/to/model --agent`. Python starts the workspace and Chat UI on the same engine as the API. Omit `--agent` for the API alone or use `--ui-server` for chat and the API. On macOS and Linux, both the native CLI and `python3 -m xinfer.server --agent` support restart, stop and model switching from Settings. Calling `Engine.start_server` directly leaves process management to the embedding application.
@@ -14,14 +13,14 @@ Open the highlighted **Agent UI** link immediately below the Chat UI link. The d
 
 | Port | Role | Access |
 | --- | --- | --- |
-| API port, default 8000 | Inference API | Existing API access rules. Agent mode defaults to loopback. |
+| API port, default 8000 | Inference API | Listens on all IPv4 interfaces by default. The agent token does not protect this port. |
 | API port + 1 | Existing chat UI, linked from Chat | rustchatui listens on all interfaces. Firewall this port on shared networks. |
 | API port + 2 | Agent, statistics, logs and settings | All IPv4 interfaces by default. Private API routes require the operator bearer token. |
 | Operator-selected address | Optional executor service | Off by default. Uses HTTPS and a separate pairing credential. |
 
-The agent uses HTTP. Limit access to trusted networks. Use `--agent-bind 127.0.0.1` to restrict the agent to loopback, or supply a specific local IPv4 address. For an SSH tunnel, bind the agent to loopback and forward the required ports. Protect the chat listener separately.
+The native and Python launchers default to `0.0.0.0` for the inference API in all server modes. Agent mode requires TCP. Limit HTTP access to trusted networks. To restrict both the API and workspace to loopback, use `--server 127.0.0.1 --agent-bind 127.0.0.1` in the native CLI or `--host 127.0.0.1 --agent-bind 127.0.0.1` in Python. Protect the separate Chat UI listener with a firewall.
 
-The agent calls the model API from the server. The Chat shortcut opens port + 1 on the browser's current host. Chat makes API requests from the browser, so remote chat also requires a reachable inference API. To enable that on a trusted network, replace `--server 127.0.0.1:8000` with `--server <LAN-IP>:8000`. The agent token covers only the agent routes. Agent mode requires TCP. Standalone `--ui-server` works as before.
+The agent calls the API from the server. Chat UI calls it from the browser, so remote chat needs a reachable API address. Choose **LAN Access** if prompted. When specifying a bind address explicitly, use the server’s LAN address for remote chat.
 
 ## Managing the server
 

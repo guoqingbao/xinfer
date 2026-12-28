@@ -239,4 +239,4 @@ class Engine:
         agent_root: Optional[str] = None,
         agent_data: Optional[str] = None,
     ) -> None:
-        """Start the API. Agent mode also starts chat and the workspace on port + 1 and + 2."""
+        """Start the API on host (default 0.0.0.0). Agent mode adds chat and the workspace on port + 1 and + 2."""

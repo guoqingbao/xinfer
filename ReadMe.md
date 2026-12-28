@@ -45,7 +45,7 @@ npm install -g xinfer-ai --allow-scripts=xinfer-ai
 
 ### ▶️ Run
 
-Run these examples from a trusted project directory or specify one with `--agent-root`. [`--agent`](docs/agent.md) starts the inference API, chat and the coding workspace. Open the highlighted **Agent UI** link below Chat UI in the terminal. The workspace listens on all IPv4 interfaces by default. Keep the link private because its token grants permission to run commands as your OS user. Add `--agent-bind 127.0.0.1` to restrict the workspace to this machine.
+Run these examples from a trusted project directory or specify one with `--agent-root`. [`--agent`](docs/agent.md) starts the inference API, chat and the coding workspace. Open the highlighted **Agent UI** link below Chat UI in the terminal. All three services listen on all IPv4 interfaces by default. Keep the link private because its token grants permission to run commands as your OS user. Add `--agent-bind 127.0.0.1` to restrict the workspace to this machine.
 
 **Using HuggingFace Model ID:**
 ```bash
@@ -247,7 +247,7 @@ This draft model proposes up to seven tokens per step by default. For a single r
 
 ### Running Models
 
-With `--agent`, the inference API defaults to `http://127.0.0.1:8000/v1/`, Chat UI uses port 8001 and Agent UI uses port 8002. Changing `--port` moves the two UIs to the next two ports. The workspace token protects Agent UI only. Secure the chat listener separately.
+The inference API binds to `0.0.0.0:8000` by default in all server modes. With `--agent`, Chat UI uses port 8001 and Agent UI uses port 8002. Changing `--port` moves the two UIs to the next two ports. The workspace token protects Agent UI only. Restrict API and chat access to trusted networks. Use `--server 127.0.0.1` for a local-only API.
 
 Use the workspace to review Git changes, pair remote executors and inspect inference statistics and logs. In **Settings**, restart or stop the server, browse the Hugging Face cache, add local model cache folders and switch models based on GPU capacity and availability. See the [workspace guide](docs/agent.md).
 

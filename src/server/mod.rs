@@ -800,7 +800,7 @@ pub struct Args {
 
     /// Enable server mode. Optionally specify a bind address.
     ///
-    /// Without a value, binds to 0.0.0.0:8000 (TCP).
+    /// The API defaults to 0.0.0.0:8000 (TCP), including --ui-server and --agent.
     ///
     /// With a value, accepts one of:
     ///   - `host:port`         → TCP (e.g. 127.0.0.1:8080)
