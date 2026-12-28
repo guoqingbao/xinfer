@@ -77,6 +77,12 @@ impl Linear {
 
 impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "metal-kernels")]
+        if self.bias.is_none() && x.device().is_metal() && x.dtype() == DType::BF16 {
+            if let Some(out) = attention_rs::metal_mm8::try_bf16_mm8(x, &self.weight)? {
+                return Ok(out);
+            }
+        }
         let w = match *x.dims() {
             [b1, seq_len, _, _] => {
                 if seq_len > 1 {
@@ -524,6 +530,13 @@ impl Module for QLinear {
             #[cfg(feature = "cuda")]
             let rows = xs.elem_count() / xs.dim(candle_core::D::Minus1)?;
             let xs = match inner {
+                #[cfg(feature = "metal-kernels")]
+                QMatMul::QTensor(w) if xs.device().is_metal() => {
+                    match attention_rs::metal_mm8::try_gguf_projection(&xs, w)? {
+                        Some(out) => out,
+                        None => QMatMul::forward(inner, &xs)?,
+                    }
+                }
                 #[cfg(feature = "cuda")]
                 QMatMul::QTensor(w)
                     if xs.device().is_cuda()

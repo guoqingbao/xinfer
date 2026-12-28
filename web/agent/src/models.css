@@ -251,6 +251,47 @@
 .modelEntry details summary {
   display: block;
 }
+.cacheOption {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.cacheOption > div {
+  flex: 1 1 200px;
+}
+.cacheOption small {
+  display: block;
+  margin-top: 4px;
+}
+.cacheOption button {
+  margin-left: auto;
+  white-space: nowrap;
+  color: var(--muted);
+}
+.cacheOption button span {
+  display: flex;
+  align-items: center;
+  width: 34px;
+  height: 20px;
+  padding: 3px;
+  background: var(--muted);
+  border-radius: 12px;
+}
+.cacheOption button span::before {
+  content: '';
+  width: 14px;
+  height: 14px;
+  background: var(--card, white);
+  border-radius: 50%;
+}
+.cacheOption [aria-checked='true'] {
+  color: var(--accent);
+}
+.cacheOption [aria-checked='true'] span {
+  background: var(--accent);
+  justify-content: flex-end;
+}
 .draftOptions {
   display: grid;
   gap: 6px;

@@ -1508,6 +1508,18 @@ impl KVCacheAllocator {
     // Tensor Allocation Methods
     //==========================================================================
 
+    /// Keep the Agent's cache controls in sync with the allocation checks.
+    pub(crate) fn supports_q8_0(&self, device: &Device, pd: bool) -> bool {
+        device.is_metal()
+            && self.kv_backend.is_flash()
+            && !pd
+            && self.num_kv_layers > 0
+            && (0..self.num_kv_layers).all(|idx| {
+                let (_, _, d) = self.layer_flash_key_value_block_shape(idx);
+                (32..=256).contains(&d) && d % 32 == 0
+            })
+    }
+
     /// Initialize KV cache tensors on GPU and CPU.
     ///
     /// Returns first-class [`GpuKvCache`] / [`CpuKvCache`] backends
@@ -1555,15 +1567,7 @@ impl KVCacheAllocator {
         }
 
         let q8 = self.kvcache_dtype == crate::utils::config::KvCacheDtype::Q8_0;
-        if q8
-            && (!device.is_metal()
-                || !self.kv_backend.is_flash()
-                || pd_config.is_some()
-                || (0..self.num_kv_layers).any(|idx| {
-                    let (_, _, d) = self.layer_flash_key_value_block_shape(idx);
-                    !(32..=256).contains(&d) || d % 32 != 0
-                }))
-        {
+        if q8 && !self.supports_q8_0(device, pd_config.is_some()) {
             candle_core::bail!("Q8_0 KV requires local Metal flash attention with head dimensions divisible by 32 up to 256");
         }
         let cache_dtype = if self.kvcache_dtype.is_fp8_keys() || q8 {

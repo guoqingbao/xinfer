@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 enum Action {
     Stop,
     Restart,
+    SetQ8_0 {
+        enabled: bool,
+    },
     EnableDraft {
         path: PathBuf,
     },
@@ -32,23 +35,24 @@ mod unix {
         sync::OnceLock,
     };
     const CHANNEL: &str = "XINFER_AGENT_CONTROL_FD";
-    pub(super) static CHILD: OnceLock<(Mutex<UnixStream>, String, bool, bool)> = OnceLock::new();
+    pub(super) static CHILD: OnceLock<(Mutex<UnixStream>, String, bool, u8)> = OnceLock::new();
 
     // Keep the fixed-size handoff so a running supervisor can reload an
     // upgraded server without invalidating its existing 64-character login.
     const SECRET_SIZE: usize = 64;
-    // An older supervisor can start an upgraded worker, but cannot interpret
-    // draft actions. Advertise support in the flags byte of the same frame.
-    const DRAFT_ACTIONS: u8 = 2;
+    // An older supervisor can start an upgraded worker. Only offer actions
+    // advertised in the flags byte of the handoff.
+    pub(super) const DRAFT_ACTIONS: u8 = 2;
+    pub(super) const CACHE_ACTIONS: u8 = 4;
     fn send_login(mut writer: impl Write, secret: &str, restored: bool) -> Result<()> {
         let mut frame = [0; 1 + SECRET_SIZE];
-        frame[0] = u8::from(restored) | DRAFT_ACTIONS;
+        frame[0] = u8::from(restored) | DRAFT_ACTIONS | CACHE_ACTIONS;
         frame[1..][..secret.len()].copy_from_slice(secret.as_bytes());
         writer.write_all(&frame)?;
         Ok(())
     }
 
-    fn read_login(mut reader: impl Read) -> Result<(String, bool, bool)> {
+    fn read_login(mut reader: impl Read) -> Result<(String, bool, u8)> {
         let mut frame = [0; 1 + SECRET_SIZE];
         reader.read_exact(&mut frame)?;
         let secret = std::str::from_utf8(&frame[1..])?.trim_end_matches('\0');
@@ -56,7 +60,7 @@ mod unix {
         Ok((
             secret.to_owned(),
             frame[0] & 1 != 0,
-            frame[0] & DRAFT_ACTIONS != 0,
+            frame[0] & (DRAFT_ACTIONS | CACHE_ACTIONS),
         ))
     }
 
@@ -65,20 +69,25 @@ mod unix {
         let key = login_token();
         let mut frame = Vec::new();
         send_login(&mut frame, &key, true)?;
-        assert_eq!(read_login(frame.as_slice())?, (key, true, true));
+        assert_eq!(
+            read_login(frame.as_slice())?,
+            (key.clone(), true, DRAFT_ACTIONS | CACHE_ACTIONS)
+        );
+        frame[0] = DRAFT_ACTIONS;
+        assert_eq!(read_login(frame.as_slice())?, (key, false, DRAFT_ACTIONS));
         let legacy = "a".repeat(64);
         let frame = format!("\0{legacy}");
-        assert_eq!(read_login(frame.as_bytes())?, (legacy, false, false));
+        assert_eq!(read_login(frame.as_bytes())?, (legacy, false, 0));
         assert!(read_login(&[0; 65][..]).is_err());
         Ok(())
     }
 
     fn attach(socket: UnixStream) -> Result<()> {
         socket.peer_addr()?;
-        let (secret, restored, draft) = read_login(&socket)?;
+        let (secret, restored, actions) = read_login(&socket)?;
         ensure!(
             CHILD
-                .set((Mutex::new(socket), secret, restored, draft))
+                .set((Mutex::new(socket), secret, restored, actions))
                 .is_ok(),
             "Duplicate controller"
         );
@@ -123,6 +132,10 @@ mod unix {
             match serde_json::from_str(&line)? {
                 Action::Stop => return Ok(false),
                 Action::Restart => {}
+                Action::SetQ8_0 { enabled } => {
+                    let next = with_q8_0(&self.args, enabled);
+                    self.previous = Some(std::mem::replace(&mut self.args, next));
+                }
                 Action::EnableDraft { path } => {
                     let next = with_draft(&self.args, &path)?;
                     self.previous = Some(std::mem::replace(&mut self.args, next));
@@ -141,6 +154,28 @@ mod unix {
             }
             Ok(true)
         }
+    }
+
+    #[test]
+    fn cache_restart_can_restore_the_exact_previous_launch() -> Result<()> {
+        let original = vec![
+            "--agent".into(),
+            "--m=/models/a.gguf".into(),
+            "--kvcache-dtype=q8_0".into(),
+        ];
+        let mut supervisor = Supervisor::new(original.clone());
+        let (parent, mut child) = UnixStream::pair()?;
+        let action = Action::SetQ8_0 { enabled: false };
+        writeln!(child, "ready\n{}", serde_json::to_string(&action)?)?;
+        drop(child);
+        assert!(supervisor.advance(parent)?);
+        assert_eq!(supervisor.args, &original[..2]);
+        let (parent, child) = UnixStream::pair()?;
+        drop(child);
+        assert!(supervisor.advance(parent)?);
+        assert!(supervisor.restored);
+        assert_eq!(supervisor.args, original);
+        Ok(())
     }
 
     #[test]
@@ -263,6 +298,27 @@ pub use unix::supervise;
 pub(crate) use unix::Supervisor;
 
 #[cfg(any(unix, test))]
+fn with_q8_0(args: &[String], enabled: bool) -> Vec<String> {
+    let mut next = Vec::with_capacity(args.len() + 1);
+    if enabled {
+        next.push("--kvcache-dtype=q8_0".into());
+    }
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            next.push(arg.clone());
+            next.extend(iter.cloned());
+            break;
+        } else if arg == "--kvcache-dtype" {
+            iter.next();
+        } else if !arg.starts_with("--kvcache-dtype=") {
+            next.push(arg.clone());
+        }
+    }
+    next
+}
+
+#[cfg(any(unix, test))]
 // Preserve all target flags on a same-model restart, including GGUF file,
 // quantization and device order. Use the draft checkpoint's own default width.
 fn with_draft(args: &[String], path: &Path) -> Result<Vec<String>> {
@@ -347,8 +403,15 @@ impl Control {
     }
     pub fn draft_actions(&self) -> bool {
         #[cfg(unix)]
-        if let Some((_, _, _, draft)) = unix::CHILD.get() {
-            return *draft && self.available();
+        if let Some((_, _, _, flags)) = unix::CHILD.get() {
+            return flags & unix::DRAFT_ACTIONS != 0 && self.available();
+        }
+        false
+    }
+    pub fn cache_actions(&self) -> bool {
+        #[cfg(unix)]
+        if let Some((_, _, _, flags)) = unix::CHILD.get() {
+            return flags & unix::CACHE_ACTIONS != 0 && self.available();
         }
         false
     }
@@ -362,6 +425,7 @@ pub(super) struct Request {
     action: String,
     confirmed: bool,
     instance: String,
+    enabled: Option<bool>,
     model: Option<String>,
     draft: Option<String>,
     devices: Option<Vec<usize>>,
@@ -409,6 +473,13 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
     let action = match req.action.as_str() {
         "stop" => Action::Stop,
         "restart" => Action::Restart,
+        "set_q8_0" => {
+            ensure!(app.control.cache_actions(), "Cache controls unavailable");
+            let current = app.q8_0.context("Q8_0 is unavailable for this model")?;
+            let enabled = req.enabled.context("Choose a KV cache mode")?;
+            ensure!(enabled != current, "KV cache mode already active");
+            Action::SetQ8_0 { enabled }
+        }
         "switch" => {
             let id = req.model.context("Choose a model")?;
             let model = super::catalog::catalog(&app)
@@ -451,6 +522,38 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
         std::process::exit(0);
     });
     Ok(Json(json!({"accepted":true})))
+}
+
+#[test]
+fn cache_restart_only_changes_the_kv_argument() {
+    let base = vec![
+        "--agent",
+        "--m",
+        "/model folder/qwen.gguf",
+        "--draft-model=/my draft",
+        "--num-speculative-tokens",
+        "7",
+        "--prefill-chunk-size=4096",
+        "--agent-bind",
+        "0.0.0.0",
+        "--server=127.0.0.1:8000",
+        "--",
+        "--kvcache-dtype=literal",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>();
+    let on = with_q8_0(&base, true);
+    assert_eq!(on[0], "--kvcache-dtype=q8_0");
+    assert_eq!(on[1..], base);
+    assert_eq!(with_q8_0(&on, false), base);
+    assert_eq!(with_q8_0(&on, true), on);
+    let mut split = base.clone();
+    split.splice(3..3, ["--kvcache-dtype".into(), "q8_0".into()]);
+    assert_eq!(with_q8_0(&split, false), base);
+    let mut explicit = base.clone();
+    explicit.insert(1, "--kvcache-dtype=auto".into());
+    assert_eq!(with_q8_0(&explicit, true), on);
 }
 
 #[test]

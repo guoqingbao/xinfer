@@ -1147,7 +1147,9 @@ impl Qwen4Ple {
                 if fresh {
                     let c = self.hc_count * self.hidden_size;
                     let zeros = Tensor::zeros((1, self.state_len, c), self.dtype, &self.device)?;
-                    st.conv_state.copy_(&zeros, slot * self.state_len * c)?;
+                    st.conv_state
+                        .narrow(0, 0, 1)?
+                        .copy_(&zeros, slot * self.state_len * c)?;
                 }
             }
             offset += len;
@@ -1190,6 +1192,7 @@ impl Qwen4Ple {
         Ok(())
     }
 
+    #[cfg(all(feature = "cuda", feature = "graph"))]
     pub(crate) fn prepare_verify_graph(
         &self,
         tokens: &[u32],
@@ -1364,12 +1367,12 @@ impl Qwen4Ple {
             }
             // Write back the last state_len inputs as the new state.
             let new_state = xfull.narrow(0, len, state_len)?.to_dtype(self.dtype)?;
-            // NOTE: this candle fork's `copy_` takes the shape/offset from the
-            // *destination* layout, so a narrowed dst with a nonzero start
-            // offset would read the src out of bounds. Copy into the full
-            // state tensor with an explicit element offset instead.
-            st.conv_state
-                .copy_(&new_state.unsqueeze(0)?, slot * state_len * c)?;
+            // copy_ reads the destination layout from the source. Restrict
+            // the copy to one slot and materialize any offset in the input.
+            st.conv_state.narrow(0, 0, 1)?.copy_(
+                &new_state.force_contiguous()?.unsqueeze(0)?,
+                slot * state_len * c,
+            )?;
             offset += len;
         }
         Tensor::cat(&outs, 0)
@@ -1476,6 +1479,7 @@ impl Qwen4Ple {
             st.conv_state.device(),
         )?;
         st.conv_state
+            .narrow(0, 0, 1)?
             .copy_(&zero_state, slot * self.state_len * channels)?;
         st.ctx[slot].fill(self.eos_token_id);
         st.ctx_valid[slot] = false;

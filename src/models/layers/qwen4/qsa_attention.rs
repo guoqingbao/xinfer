@@ -206,6 +206,7 @@ impl Qwen4QSAAttention {
         Ok(accum.clone())
     }
 
+    #[cfg(all(feature = "cuda", feature = "graph"))]
     pub(crate) fn prepare_verify_graph(&self, start_pos: usize) -> Result<()> {
         let mut snapshot = self
             .graph_verify

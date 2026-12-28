@@ -802,19 +802,23 @@ impl GatedDeltaNet {
                 in_proj_qkvz,
                 in_proj_ba,
             } => {
-                let qkvz = in_proj_qkvz.forward(xs)?;
+                // Both packed constructors lay out Q, K, V, Z in that order.
+                // Keep the convolution input together instead of splitting three
+                // tensors and immediately concatenating them again.
+                let (qkvz, splits) = in_proj_qkvz
+                    .forward_packed(xs)?
+                    .ok_or_else(|| candle_core::Error::msg("Expected a packed QKVZ projection"))?;
                 let ba = in_proj_ba.forward(xs)?;
-                if qkvz.len() != 4 || ba.len() != 2 {
-                    candle_core::bail!(
-                        "invalid packed GGUF GDN projection splits: qkvz={}, ba={}",
-                        qkvz.len(),
-                        ba.len()
-                    )
+                let [q, k, v, z] = splits.as_slice() else {
+                    candle_core::bail!("Expected four QKVZ projection widths")
+                };
+                if ba.len() != 2 {
+                    candle_core::bail!("Expected two BA projections")
                 }
-                let packed_qkv = Tensor::cat(&[&qkvz[0], &qkvz[1], &qkvz[2]], 1)?;
+                let qkv = q + k + v;
                 Ok(ProjectedGdnInputs {
-                    qkv: packed_qkv,
-                    z: qkvz[3].clone(),
+                    qkv: qkvz.narrow(1, 0, qkv)?.contiguous()?,
+                    z: qkvz.narrow(1, qkv, *z)?.contiguous()?,
                     b: ba[0].clone(),
                     a: ba[1].clone(),
                 })
@@ -1159,12 +1163,14 @@ impl GatedDeltaNet {
         #[cfg(feature = "cuda")]
         let fast_verify =
             self.qwen4_verify && input_metadata.is_mtp_verify && is_prefill && slot_count == 1;
-        #[cfg(feature = "cuda")]
+        #[cfg(feature = "metal-kernels")]
+        let fast_verify = input_metadata.is_mtp_verify && is_prefill && slot_count == 1;
+        #[cfg(any(feature = "cuda", feature = "metal-kernels"))]
         let fast_conv = if fast_verify && self.conv_bias.is_none() {
             let snapshots = self
                 .conv_mtp_state
                 .as_ref()
-                .ok_or_else(|| candle_core::Error::msg("Missing Qwen4 convolution snapshots"))?
+                .ok_or_else(|| candle_core::Error::msg("Missing convolution snapshots"))?
                 .narrow(0, 0, token_count)?;
             gdn::verify::conv(
                 &mixed_qkv,
@@ -1176,7 +1182,7 @@ impl GatedDeltaNet {
         } else {
             None
         };
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "metal-kernels")))]
         let fast_conv = None;
         let (kv_conv, prefill_conv_state) = if let Some(out) = fast_conv {
             (out, None)

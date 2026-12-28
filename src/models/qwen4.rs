@@ -12,7 +12,7 @@ use crate::models::layers::others::embedding;
 use crate::models::layers::qwen4::ple::PlePrefixState;
 use crate::models::layers::qwen4::{Qwen4HyperConnection, Qwen4QSAAttention};
 use crate::models::layers::rotary_emb::ScalingRotaryEmbedding;
-use crate::models::layers::VarBuilderX;
+use crate::models::layers::{logit_rows, VarBuilderX};
 use crate::utils::config::Config;
 use crate::utils::progress::ProgressLike;
 use crate::utils::{
@@ -444,19 +444,6 @@ pub struct Qwen4ForCausalLM {
     hc_hidden_size: usize,
     /// Pre-allocated hidden state buffer for MTP speculative decoding (graph-safe).
     pub mtp_hidden_buffer: std::sync::Mutex<Option<Tensor>>,
-}
-
-// Ordinary prefill samples one row per sequence. Verification needs every
-// packed row, including the last one for the continuation after full acceptance.
-fn logit_rows(xs: &Tensor, seqlens: &[u32], verify: bool) -> Result<Tensor> {
-    if verify || seqlens.is_empty() {
-        return Ok(xs.clone());
-    }
-    let indices: Vec<_> = seqlens.iter().map(|x| x - 1).collect();
-    xs.index_select(
-        &Tensor::from_vec(indices, (seqlens.len(),), xs.device())?,
-        0,
-    )
 }
 
 impl Qwen4ForCausalLM {
@@ -1007,6 +994,7 @@ impl Qwen4ForCausalLM {
         )
     }
 
+    #[cfg(all(feature = "cuda", feature = "graph"))]
     pub(crate) fn allocate_verify_taps(&self, ids: &[usize], width: usize) -> Result<()> {
         let mut taps = self.verify_taps.write();
         for &id in ids {
@@ -1018,6 +1006,7 @@ impl Qwen4ForCausalLM {
         Ok(())
     }
 
+    #[cfg(all(feature = "cuda", feature = "graph"))]
     pub(crate) fn verify_hiddens(&self, width: usize) -> Result<Vec<Tensor>> {
         self.verify_taps
             .read()
@@ -1026,6 +1015,7 @@ impl Qwen4ForCausalLM {
             .collect()
     }
 
+    #[cfg(all(feature = "cuda", feature = "graph"))]
     pub(crate) fn prepare_verify_graph(
         &self,
         seq: usize,
@@ -1044,6 +1034,7 @@ impl Qwen4ForCausalLM {
         Ok(())
     }
 
+    #[cfg(all(feature = "cuda", feature = "graph"))]
     pub(crate) fn commit_graph_ple(&self, seq: usize, keep: usize) -> Result<()> {
         let slot = self.get_mamba_slots_for_sequences(&[seq])?[0];
         for ple in self.layers.iter().filter_map(|l| l.ple.as_ref()) {

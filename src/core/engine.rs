@@ -318,25 +318,7 @@ impl LLMEngine {
                 runner
             };
 
-            if !is_pd_server {
-                #[cfg(all(feature = "cuda", feature = "graph"))]
-                if econfig.disable_cuda_graph {
-                    log_info!("CUDA graph capture disabled by --disable-cuda-graph");
-                } else if crate::utils::is_no_cuda_graph_supprt(arch.clone()) {
-                    log_info!("Skipping generic CUDA graph capture for {arch}");
-                } else if crate::utils::env::moe_offload_profile() {
-                    crate::log_info!(
-                        "CUDA graph disabled: XINFER_MOE_OFFLOAD_PROFILE syncs every MoE call"
-                    );
-                } else {
-                    match model_runner.warmup_capture() {
-                        Ok(_) => {
-                            log_info!("Cuda graph captured for performance enhancement!")
-                        }
-                        Err(e) => crate::log_error!("Unable to capture cuda graph {:?}!", e),
-                    }
-                }
-            }
+            model_runner.warmup(&config, is_pd_server)?;
 
             model_loaded.store(true, Ordering::SeqCst);
             let _ = handle.join();
@@ -2370,16 +2352,24 @@ impl LLMEngine {
                         }
                         _ => None,
                     };
-                    let forward_result: Result<Vec<Vec<u32>>> = match inputs {
-                        ForwardInputs::Decode(rows) if dflash_enabled && rows.len() == 1 => {
-                            Self::run_forward_dflash(&runners, rows)
+                    let forward = || -> Result<Vec<Vec<u32>>> {
+                        match inputs {
+                            ForwardInputs::Decode(rows) if dflash_enabled && rows.len() == 1 => {
+                                Self::run_forward_dflash(&runners, rows)
+                            }
+                            ForwardInputs::Decode(rows) if mtp_enabled && rows.len() == 1 => {
+                                Self::run_forward_mtp(&runners, rows)
+                            }
+                            inputs => Self::run_inputs(&runners, inputs)
+                                .map(|ids| ids.into_iter().map(|t| vec![t]).collect()),
                         }
-                        ForwardInputs::Decode(rows) if mtp_enabled && rows.len() == 1 => {
-                            Self::run_forward_mtp(&runners, rows)
-                        }
-                        inputs => Self::run_inputs(&runners, inputs)
-                            .map(|ids| ids.into_iter().map(|t| vec![t]).collect()),
                     };
+                    // Tokio workers can outlive the server. Release temporary
+                    // Metal encoders and command buffers after each step.
+                    #[cfg(feature = "metal")]
+                    let forward_result = metal::objc::rc::autoreleasepool(forward);
+                    #[cfg(not(feature = "metal"))]
+                    let forward_result = forward();
                     if let Some((seq_ids, started)) = &prefill_trace {
                         crate::log_info!(
                             "Prefill runner returned for {:?} after {:.3}s (ok={})",

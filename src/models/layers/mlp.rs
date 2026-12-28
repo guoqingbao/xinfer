@@ -32,6 +32,8 @@ enum GateUpProjection {
 }
 
 pub struct MLP {
+    #[cfg(feature = "metal-graph")]
+    graph: super::metal_graph::MlpGraph,
     gate_up_proj: GateUpProjection,
     down_proj: TensorParallelRowLinear,
     activation: Activation,
@@ -68,6 +70,8 @@ impl MLP {
             dtype,
         )?;
         Ok(Self {
+            #[cfg(feature = "metal-graph")]
+            graph: Default::default(),
             gate_up_proj,
             down_proj: TensorParallelRowLinear::new(down, comm, dtype),
             activation: Activation::Silu,
@@ -621,6 +625,8 @@ impl MLP {
         )?;
 
         Ok(Self {
+            #[cfg(feature = "metal-graph")]
+            graph: Default::default(),
             gate_up_proj,
             down_proj,
             activation: activation.clone(),
@@ -651,6 +657,38 @@ impl MLP {
             }
         }
         candle_nn::ops::sigmoid(&router.forward(xs)?)?.broadcast_mul(&self.forward(xs)?)
+    }
+
+    #[cfg(feature = "metal-graph")]
+    pub(crate) fn captured_mlp(
+        &self,
+        x: &Tensor,
+    ) -> Option<parking_lot::MutexGuard<'_, attention_rs::metal_mlp::SwiGluGraph>> {
+        if self.swiglu_limit > 0. || !matches!(self.activation, Activation::Silu) {
+            return None;
+        }
+        let GateUpProjection::Packed(gate) = &self.gate_up_proj else {
+            return None;
+        };
+        self.graph.get(x, gate, &self.down_proj)
+    }
+
+    /// The normalized input and down projection are private to this block.
+    /// A captured implementation can bind them directly to persistent slots.
+    pub(crate) fn forward_residual(
+        &self,
+        x: &Tensor,
+        residual: &Tensor,
+        norm: &super::others::NormX,
+    ) -> Result<Tensor> {
+        #[cfg(feature = "metal-graph")]
+        if let Some((weight, eps)) = norm.rms_parameters() {
+            if let Some(mut graph) = self.captured_mlp(x) {
+                return graph.replay_residual(x, residual, weight, eps);
+            }
+        }
+        let (xs, sum) = norm.forward_add(x, residual)?;
+        sum + self.forward(&xs)?
     }
 
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {

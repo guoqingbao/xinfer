@@ -231,6 +231,9 @@ export function ServerSettings({ db, notify }) {
   const labels = {
     stop: t('Stop server', '停止服务'),
     restart: t('Restart server', '重启服务'),
+    set_q8_0: pending?.enabled
+      ? t('Restart with Q8_0', '重启并启用 Q8_0')
+      : t('Restart without Q8_0', '重启并关闭 Q8_0'),
     switch: draft
       ? model.current
         ? t('Restart with DFlash2', '重启并启用 DFlash2')
@@ -244,6 +247,7 @@ export function ServerSettings({ db, notify }) {
         confirmed: true,
         action,
         instance: db.instance,
+        enabled: pending.enabled,
         model: model?.id,
         draft: draft?.id,
         devices: draft?.devices ?? model?.devices,
@@ -303,6 +307,28 @@ export function ServerSettings({ db, notify }) {
             </button>
           </div>
         </div>
+        {typeof db.q8_0 === 'boolean' && (
+          <div className="modelLine cacheOption">
+            <div>
+              <strong>{t('Quantized KV cache', '量化 KV 缓存')}</strong>
+              <small>
+                {t('Q8_0 uses less memory per token. Changes require a restart.',
+                   'Q8_0 可减少每个 token 的内存占用。更改后需重启服务。')}
+              </small>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={db.q8_0}
+              aria-label={t('Quantized KV cache', '量化 KV 缓存')}
+              disabled={disabled || !!pending || busy}
+              onClick={() => ask({ action: 'set_q8_0', enabled: !db.q8_0 })}
+            >
+              {db.q8_0 ? t('On · Q8_0', '已开启 · Q8_0') : t('Off · Auto', '已关闭 · 自动')}
+              <span aria-hidden="true" />
+            </button>
+          </div>
+        )}
         {data?.active_draft ? (
           <div className="draftOptions">
             <strong>
@@ -334,8 +360,8 @@ export function ServerSettings({ db, notify }) {
         ) : db.restored ? (
           <div className="note">
             {t(
-              'The selected model failed to start. The previous model was restored. Check the server log for details.',
-              '所选模型启动失败，已恢复之前的模型。请检查服务日志。',
+              'Startup failed. The previous model and settings were restored. Check the server log for details.',
+              '启动失败，已恢复之前的模型和设置。请检查服务日志。',
             )}
           </div>
         ) : null}
@@ -481,6 +507,11 @@ export function ServerSettings({ db, notify }) {
                   'Stop inference, chat and the agent workspace? You’ll need to start xInfer again from the terminal.',
                   '确定停止推理、聊天和智能体工作区吗？需要在终端中重新启动 xInfer。',
                 )
+              : action === 'set_q8_0'
+                ? t(
+                    'Restart this model to change the KV cache? All other launch settings will stay the same.',
+                    '重启当前模型以更改 KV 缓存？其他启动设置将保持不变。',
+                  )
               : draft
                 ? model.current
                   ? t(
@@ -503,6 +534,14 @@ export function ServerSettings({ db, notify }) {
           </div>
           <div className="note">
             {db.model}
+            {action === 'set_q8_0' && (
+              <>
+                <br />
+                <strong>
+                  {t('KV cache', 'KV 缓存')} · {pending.enabled ? 'Auto → Q8_0' : 'Q8_0 → Auto'}
+                </strong>
+              </>
+            )}
             {model && (
               <>
                 <br />

@@ -30,6 +30,29 @@ The browser test redirects a pending write, confirms the original file is absent
 
 The parallel test creates six read-only sessions with a shared long prefix. It checks all 12 responses against distinct tags and requires at least 75% prompt reuse on each follow-up. Run with prefix caching enabled and enough free capacity for the batch. This threshold is a regression check for the fixture.
 
+## Live Metal KV-cache restart
+
+Launch a disposable local Agent with a supported Metal GGUF target using Auto or Q8_0. Redirect the server output to a private log and set `XINFER_AGENT_URL` as above. The test cancels each change first, then restarts twice, checks the live cache dtype in the log, and verifies that the original model, draft and cache mode return.
+
+```bash
+export AGENT_SERVER_LOG=/path/to/private-server.log
+NODE_PATH="$tools/node_modules" node tests/agent/kv-cache-live.cjs
+```
+
+## Live DFlash2 restart
+
+Use a dedicated local Agent server and a disposable workspace. Start the target without a draft and redirect its output to a private log. Pick a matching draft visible in Settings. Set `XINFER_AGENT_URL`, `AGENT_TEST_ROOT`, and the Playwright paths as above. The test restarts this server and leaves DFlash2 enabled.
+
+```bash
+printf 'The release marker is MANGO-742.\n' > "$AGENT_TEST_ROOT/marker.txt"
+export AGENT_DRAFT_PATH=/path/to/Qwen3.5-4B-DFlash2
+export AGENT_SERVER_LOG=/path/to/private-server.log
+NODE_PATH="$tools/node_modules" node tests/agent/dflash-live.cjs baseline
+NODE_PATH="$tools/node_modules" node tests/agent/dflash-live.cjs enable
+```
+
+Both runs send the same read-only task through the composer and check the tool output and final answer. The second run selects **Restart with DFlash2**, checks the draft path before confirming, and waits for **DFlash2 active** after reconnection. Use `active` to repeat the task without restarting. With `AGENT_SERVER_LOG` set, the test checks verification activity during each turn and reports the accepted and proposed token counts. Keep other requests off this server during the test.
+
 ## Web tools
 
 The offline browser fixtures cover one-click toggling, persistence across reopens, session isolation and source links. Rust tests use recorded response shapes for JSON and SSE. To exercise the live provider with a model, create a fresh **Read only** session in a disposable workspace. Enable **Web** and send the following request.

@@ -192,7 +192,7 @@ mod tests {
         if target {
             fs::write(path.join("tokenizer.json"), "{}")?;
         }
-        Ok(path)
+        Ok(path.canonicalize()?)
     }
     fn target(arch: &str) -> Value {
         json!({"architectures":[arch],"text_config":{"num_attention_heads":16,"hidden_size":2048,"num_hidden_layers":40,"vocab_size":248320}})
@@ -222,6 +222,13 @@ mod tests {
             target("Qwen3_5MoeForConditionalGeneration"),
             true,
         )?;
+        checkpoint(
+            &root,
+            "Qwen3.8-27B",
+            target("Qwen3_5ForConditionalGeneration"),
+            true,
+        )?;
+        checkpoint(&root, "Qwen3.8-27B-DFlash2", config(), false)?;
         checkpoint(&root, "Qwen4-35B-A3B-Dflash2", config(), false)?;
         checkpoint(
             &root,
@@ -240,7 +247,10 @@ mod tests {
             false,
             true,
         );
-        assert_eq!(models.len(), 3);
+        assert_eq!(models.len(), 4);
+        let q38 = models.iter().find(|m| m.name == "Qwen3.8-27B").unwrap();
+        assert_eq!(q38.drafts.len(), 1);
+        assert_eq!(q38.drafts[0].name, "Qwen3.8-27B-DFlash2");
         let q4 = models.iter().find(|m| m.current).unwrap();
         assert_eq!(q4.drafts.len(), 1);
         assert_eq!(q4.drafts[0].devices, [2]);

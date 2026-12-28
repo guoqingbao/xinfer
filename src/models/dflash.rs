@@ -317,7 +317,7 @@ impl DFlashGroupedConv {
         )
     }
 
-    pub fn prepare(&self, hidden_states: &Tensor) -> Result<(Tensor, Tensor)> {
+    fn coefficients(&self, hidden_states: &Tensor) -> Result<(Tensor, Tensor)> {
         let coefficients = self.kernel_projection.forward(hidden_states)?.reshape((
             hidden_states.dim(0)?,
             2,
@@ -325,9 +325,14 @@ impl DFlashGroupedConv {
             self.num_groups,
         ))?;
         Ok((
-            self.convolve(hidden_states, &coefficients.narrow(1, 0, 1)?.squeeze(1)?, 0)?,
+            coefficients.narrow(1, 0, 1)?.squeeze(1)?,
             coefficients.narrow(1, 1, 1)?.squeeze(1)?,
         ))
+    }
+
+    pub fn prepare(&self, hidden_states: &Tensor) -> Result<(Tensor, Tensor)> {
+        let (first, second) = self.coefficients(hidden_states)?;
+        Ok((self.convolve(hidden_states, &first, 0)?, second))
     }
 
     pub fn finish(&self, hidden_states: &Tensor, coefficients: &Tensor) -> Result<Tensor> {
@@ -466,6 +471,52 @@ impl DFlashCandidateSelector {
     }
 }
 
+// Only committed target rows enter this cache. Store keys before RoPE
+// because positions restart at zero when the sliding window advances.
+#[derive(Default)]
+pub(crate) struct DraftKvCache {
+    layers: Vec<(Tensor, Tensor)>,
+    pub(crate) pending: usize,
+}
+
+impl DraftKvCache {
+    // The current window ends with pending newly committed target rows.
+    // Keep the overlapping suffix of the previous window, even when full.
+    fn retain_prefix(&mut self, len: usize) -> Result<()> {
+        let keep = len.saturating_sub(std::mem::take(&mut self.pending));
+        if keep == 0 {
+            self.layers.clear();
+        } else {
+            for (k, v) in &mut self.layers {
+                let start = k.dim(0)?.checked_sub(keep).ok_or_else(|| {
+                    candle_core::Error::msg("inconsistent DFlash2 context length")
+                })?;
+                *k = k.narrow(0, start, keep)?;
+                *v = v.narrow(0, start, keep)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn draft_cache_keeps_only_overlapping_committed_rows() -> Result<()> {
+    let x = Tensor::arange(0u32, 8, &Device::Cpu)?;
+    let mut cache = DraftKvCache {
+        layers: vec![(x.clone(), x)],
+        pending: 3,
+    };
+    cache.retain_prefix(8)?;
+    for t in [&cache.layers[0].0, &cache.layers[0].1] {
+        assert_eq!(t.to_vec1::<u32>()?, vec![3, 4, 5, 6, 7]);
+    }
+    assert_eq!(cache.pending, 0);
+    cache.pending = 10;
+    cache.retain_prefix(8)?;
+    assert!(cache.layers.is_empty());
+    Ok(())
+}
+
 pub struct DFlashAttention {
     q_proj: ReplicatedLinear,
     k_proj: ReplicatedLinear,
@@ -555,6 +606,18 @@ impl DFlashAttention {
         sin: &Tensor,
         bias: Option<&Tensor>,
     ) -> Result<Tensor> {
+        self.forward_cached(hidden_states, target_hidden, cos, sin, bias, None)
+    }
+
+    fn forward_cached(
+        &self,
+        hidden_states: &Tensor,
+        target_hidden: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        bias: Option<&Tensor>,
+        cache: Option<&mut (Tensor, Tensor)>,
+    ) -> Result<Tensor> {
         let q_len = hidden_states.dim(0)?;
         let ctx_len = target_hidden.dim(0)?;
         let num_kv_groups = self.num_heads / self.num_kv_heads;
@@ -564,13 +627,30 @@ impl DFlashAttention {
         let q = self.q_norm.forward(&q)?;
         let q = q.transpose(1, 2)?;
 
-        let k_ctx = self.k_proj.forward(target_hidden)?;
-        let k_noise = self.k_proj.forward(hidden_states)?;
-        let v_ctx = self.v_proj.forward(target_hidden)?;
-        let v_noise = self.v_proj.forward(hidden_states)?;
-
-        let k = Tensor::cat(&[&k_ctx, &k_noise], 0)?;
-        let v = Tensor::cat(&[&v_ctx, &v_noise], 0)?;
+        let (k, v) = if let Some((prev_k, prev_v)) = cache {
+            let prefix = prev_k.dim(0)?;
+            // Project the uncached tail with the noise rows in one small GEMM.
+            let x = if prefix == ctx_len {
+                hidden_states.clone()
+            } else {
+                let new_rows = target_hidden.narrow(0, prefix, ctx_len - prefix)?;
+                Tensor::cat(&[&new_rows, hidden_states], 0)?
+            };
+            let k = Tensor::cat(&[&*prev_k, &self.k_proj.forward(&x)?], 0)?;
+            let v = Tensor::cat(&[&*prev_v, &self.v_proj.forward(&x)?], 0)?;
+            *prev_k = k.narrow(0, 0, ctx_len)?;
+            *prev_v = v.narrow(0, 0, ctx_len)?;
+            (k, v)
+        } else {
+            let k_ctx = self.k_proj.forward(target_hidden)?;
+            let k_noise = self.k_proj.forward(hidden_states)?;
+            let v_ctx = self.v_proj.forward(target_hidden)?;
+            let v_noise = self.v_proj.forward(hidden_states)?;
+            (
+                Tensor::cat(&[&k_ctx, &k_noise], 0)?,
+                Tensor::cat(&[&v_ctx, &v_noise], 0)?,
+            )
+        };
         let kv_len = ctx_len + q_len;
         let k = k.reshape((1, kv_len, self.num_kv_heads, self.head_dim))?;
         let k = self.k_norm.forward(&k)?;
@@ -696,19 +776,46 @@ impl DFlashDecoderLayer {
         sin: &Tensor,
         bias: Option<&Tensor>,
     ) -> Result<Tensor> {
+        self.forward_cached(hidden_states, target_hidden, cos, sin, bias, None)
+    }
+
+    fn forward_cached(
+        &self,
+        hidden_states: &Tensor,
+        target_hidden: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        bias: Option<&Tensor>,
+        cache: Option<&mut (Tensor, Tensor)>,
+    ) -> Result<Tensor> {
         let residual = hidden_states;
         let hidden_states = self.input_layernorm.forward(hidden_states)?;
         let (hidden_states, attention_coefficients) =
             self.attention_conv.prepare(&hidden_states)?;
-        let attn_output = self
-            .self_attn
-            .forward(&hidden_states, target_hidden, cos, sin, bias)?;
+        let attn_output =
+            self.self_attn
+                .forward_cached(&hidden_states, target_hidden, cos, sin, bias, cache)?;
         let attn_output = self
             .attention_conv
             .finish(&attn_output, &attention_coefficients)?;
         let hidden_states = (attn_output + residual)?;
         let residual = &hidden_states;
         let hidden_states = self.post_attention_layernorm.forward(&hidden_states)?;
+        #[cfg(feature = "metal-graph")]
+        if hidden_states.dtype() == DType::BF16 {
+            if let Some(mut graph) = self.mlp.captured_mlp(&hidden_states) {
+                let conv = &self.mlp_conv;
+                let (first, second) = conv.coefficients(&hidden_states)?;
+                return residual
+                    + graph.replay_convolution(
+                        &hidden_states,
+                        &first,
+                        &second,
+                        &conv.base_kernel,
+                        conv.block_size,
+                    )?;
+            }
+        }
         let (hidden_states, mlp_coefficients) = self.mlp_conv.prepare(&hidden_states)?;
         let mlp_output = self.mlp.forward(&hidden_states)?;
         let mlp_output = self.mlp_conv.finish(&mlp_output, &mlp_coefficients)?;
@@ -889,15 +996,44 @@ impl DFlashDraftModel {
         noise_embedding: &Tensor,
         positions: &Tensor,
     ) -> Result<Tensor> {
+        self.forward_cached(target_hidden, noise_embedding, positions, None)
+    }
+
+    pub(crate) fn forward_cached(
+        &self,
+        target_hidden: &Tensor,
+        noise_embedding: &Tensor,
+        positions: &Tensor,
+        mut cache: Option<&mut DraftKvCache>,
+    ) -> Result<Tensor> {
+        let len = target_hidden.dim(0)?;
+        if let Some(kv) = cache.as_deref_mut() {
+            kv.retain_prefix(len)?;
+            if kv.layers.is_empty() {
+                for layer in &self.layers {
+                    let attn = &layer.self_attn;
+                    kv.layers.push((
+                        attn.k_proj.forward(target_hidden)?,
+                        attn.v_proj.forward(target_hidden)?,
+                    ));
+                }
+            }
+        }
         let bias = build_dflash_attn_bias(
-            target_hidden.dim(0)?,
+            len,
             noise_embedding.dim(0)?,
             self.config.sliding_window,
             self.config.is_causal.unwrap_or(false),
             self.dtype,
             &self.device,
         )?;
-        self.forward_masked(target_hidden, noise_embedding, positions, bias.as_ref())
+        self.forward_masked(
+            target_hidden,
+            noise_embedding,
+            positions,
+            bias.as_ref(),
+            cache,
+        )
     }
 
     pub(crate) fn forward_masked(
@@ -906,14 +1042,23 @@ impl DFlashDraftModel {
         noise_embedding: &Tensor,
         positions: &Tensor,
         bias: Option<&Tensor>,
+        mut cache: Option<&mut DraftKvCache>,
     ) -> Result<Tensor> {
         let positions_flat = positions.flatten_all()?;
         let (cos, sin) = self.rotary_emb.get_cos_sin(&positions_flat)?;
 
         let mut hidden_states = noise_embedding.clone();
 
-        for layer in &self.layers {
-            hidden_states = layer.forward(&hidden_states, target_hidden, &cos, &sin, bias)?;
+        for (idx, layer) in self.layers.iter().enumerate() {
+            let layer_cache = cache.as_deref_mut().map(|kv| &mut kv.layers[idx]);
+            hidden_states = layer.forward_cached(
+                &hidden_states,
+                target_hidden,
+                &cos,
+                &sin,
+                bias,
+                layer_cache,
+            )?;
         }
 
         self.norm.forward(&hidden_states)

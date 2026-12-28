@@ -10,7 +10,68 @@ pub struct SpecSeqInfo {
     pub block_table: Vec<u32>,
 }
 
+/// A single-sequence verification step. Planning and replay must agree on
+/// the exact width, since a replay skips the eager FlashInfer plan.
+pub(crate) struct VerifyBlock {
+    pub ids: Tensor,
+    pub positions: Tensor,
+    pub metadata: InputMetadata,
+    pub use_graph: bool,
+}
+
 impl ModelRunner {
+    pub(crate) fn prepare_verify_block(
+        &self,
+        seq: &SpecSeqInfo,
+        anchor: u32,
+        proposals: &[u32],
+    ) -> Result<VerifyBlock> {
+        let width = proposals.len() + 1;
+        let mut tokens = Vec::with_capacity(width);
+        tokens.push(anchor);
+        tokens.extend_from_slice(proposals);
+        let slots = self.compute_slot_mappings(seq, width, self.block_size(), "verify")?;
+        let use_graph = self.has_verify_graph(width);
+        #[cfg(all(feature = "cuda", feature = "graph"))]
+        if use_graph {
+            if let crate::core::runner::Model::Qwen4(model) = self.model() {
+                model.prepare_verify_graph(seq.id, &tokens, seq.len)?;
+            }
+        }
+        let ids = Tensor::from_vec(tokens, width, self.device())?;
+        let positions = Tensor::from_vec(
+            (seq.len..seq.len + width)
+                .map(|pos| pos as i64)
+                .collect::<Vec<_>>(),
+            width,
+            self.device(),
+        )?;
+        let metadata = self.build_verify_metadata(seq, &slots, width, use_graph)?;
+        Ok(VerifyBlock {
+            ids,
+            positions,
+            metadata,
+            use_graph,
+        })
+    }
+
+    pub(crate) fn try_replay_verify_graph(&self, block: &VerifyBlock) -> Result<Option<Tensor>> {
+        #[cfg(all(feature = "cuda", feature = "graph"))]
+        if block.use_graph {
+            let _guard = self.lock_graph_state();
+            let capturer = self
+                .mtp_capturer
+                .as_ref()
+                .ok_or_else(|| candle_core::Error::msg("No verification graph captured"))?;
+            return capturer
+                .replay_mtp(&block.ids, &block.positions, &block.metadata)
+                .map(Some);
+        }
+        #[cfg(not(all(feature = "cuda", feature = "graph")))]
+        debug_assert!(!block.use_graph);
+        Ok(None)
+    }
+
     pub(crate) fn compute_slot_mappings(
         &self,
         seq_info: &SpecSeqInfo,
@@ -39,11 +100,12 @@ impl ModelRunner {
         Ok(slots)
     }
 
-    pub(crate) fn build_verify_metadata(
+    fn build_verify_metadata(
         &self,
         seq_info: &SpecSeqInfo,
         slot_mappings: &[i64],
         q_len: usize,
+        _use_graph: bool,
     ) -> Result<InputMetadata> {
         let total_kv_len = (seq_info.len + q_len) as u32;
         let mamba_slot_mapping = self.prepare_mamba_slot_mapping(&[seq_info.id], false)?;
@@ -76,15 +138,7 @@ impl ModelRunner {
                 self.device(),
             )?;
 
-            #[cfg(all(feature = "cuda", feature = "graph"))]
-            let use_graph = self
-                .mtp_capturer
-                .as_ref()
-                .map_or(false, |c| c.is_mtp_captured(q_len));
-            #[cfg(not(all(feature = "cuda", feature = "graph")))]
-            let use_graph = false;
-
-            let prefill_plan_info = if use_graph {
+            let prefill_plan_info = if _use_graph {
                 None
             } else {
                 Some(attention_rs::flashinfer::prefill_plan(
@@ -115,7 +169,7 @@ impl ModelRunner {
                 total_num_rows: Some(q_len as u32),
                 batch_indices: Some(batch_indices),
                 positions: Some(append_positions),
-                use_cuda_graph: use_graph,
+                use_cuda_graph: _use_graph,
                 decode_plan_info: None,
                 prefill_plan_info,
                 mla_decode_plan_info: None,

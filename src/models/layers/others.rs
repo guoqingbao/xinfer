@@ -19,6 +19,11 @@ pub struct NormX {
     eps: f32,
 }
 impl NormX {
+    #[cfg(feature = "metal-graph")]
+    pub(super) fn rms_parameters(&self) -> Option<(&Tensor, f32)> {
+        self.fused_weight.as_ref().map(|weight| (weight, self.eps))
+    }
+
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         if let Some(weight) = &self.v4_weight {
             return self.forward_v4(xs, weight);

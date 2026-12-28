@@ -215,32 +215,7 @@ pub fn run_runner() -> anyhow::Result<()> {
                 init_req.econfig.pd_config
             );
 
-            if !is_pd_server {
-                #[cfg(all(feature = "cuda", feature = "graph"))]
-                let arch = init_req.config.architectures.as_ref().unwrap()[0].clone();
-                #[cfg(all(feature = "cuda", feature = "graph"))]
-                if init_req.econfig.disable_cuda_graph {
-                    xinfer::log_info!("CUDA graph capture disabled by --disable-cuda-graph");
-                } else if xinfer::utils::is_no_cuda_graph_supprt(arch.clone()) {
-                    xinfer::log_info!("Skipping generic CUDA graph capture for {arch}");
-                } else if xinfer::utils::env::moe_offload_profile() {
-                    xinfer::log_info!(
-                        "CUDA graph disabled: XINFER_MOE_OFFLOAD_PROFILE syncs every MoE call"
-                    );
-                } else {
-                    match runner.warmup_capture() {
-                        Ok(_) => {
-                            use colored::Colorize;
-                            eprintln!("{}", String::from("Cuda graph captured").yellow());
-                        }
-                        Err(e) => {
-                            use colored::Colorize;
-                            let s = format!("Graph capture failed: {:?}", e);
-                            eprintln!("{}", s.red());
-                        }
-                    }
-                }
-            }
+            runner.warmup(&init_req.config, is_pd_server)?;
 
             send_local(
                 &mut vec![stream.try_clone()?],

@@ -1,4 +1,4 @@
-use crate::models::dflash::{DFlashDraftModel, DFlashModelConfig};
+use crate::models::dflash::{DFlashDraftModel, DFlashModelConfig, DraftKvCache};
 use crate::models::layers::distributed::Comm;
 use crate::models::layers::VarBuilderX;
 use candle_core::{DType, Device, Result, Tensor};
@@ -10,7 +10,82 @@ use std::sync::Mutex;
 /// DFlash2 drafts attend to a bounded projected-context window (matches reference training).
 const DEFAULT_CONTEXT_WINDOW: usize = 512;
 
+#[derive(Default)]
+struct SequenceStats {
+    steps: usize,
+    proposed: usize,
+    accepted: usize,
+    draft_us: u128,
+    verify_us: u128,
+    speed: DraftSpeed,
+}
+
+/// Compare completed tokens at the same context length. A probe is an actual
+/// decode step, so it must advance the target and update draft taps normally.
+#[derive(Default)]
+struct DraftSpeed {
+    steps: usize,
+    tokens: usize,
+    elapsed_us: u128,
+    probe_left: usize,
+    disabled: bool,
+}
+
+impl DraftSpeed {
+    fn verified(&mut self, emitted: usize, elapsed_us: u128) {
+        self.steps += 1;
+        self.tokens += emitted;
+        self.elapsed_us += elapsed_us;
+        if self.steps == 4 {
+            // Avoid probes on a high-acceptance run. At lower acceptance the
+            // cost of verification relative to ordinary decode varies by model.
+            if self.tokens < 4 * self.steps {
+                self.probe_left = 2;
+            } else {
+                *self = Self::default();
+            }
+        }
+    }
+
+    fn decoded(&mut self, elapsed_us: u128) {
+        self.probe_left -= 1;
+        if self.probe_left == 0 {
+            // Discard the first probe, which can include pipeline compilation.
+            let slower = self.elapsed_us > elapsed_us * self.tokens as u128;
+            *self = Self {
+                disabled: slower,
+                ..Default::default()
+            };
+        }
+    }
+}
+
+#[test]
+fn metal_speed_uses_emitted_tokens_and_warmed_decode() {
+    for (emitted, verify_us, disable) in [(2, 110, true), (3, 85, false), (1, 90, true)] {
+        let mut speed = DraftSpeed::default();
+        for _ in 0..4 {
+            speed.verified(emitted, verify_us);
+        }
+        assert_eq!(speed.probe_left, 2);
+        speed.decoded(10000);
+        speed.decoded(35);
+        assert_eq!(speed.disabled, disable);
+        assert_eq!(speed.probe_left, 0);
+    }
+    let mut speed = DraftSpeed::default();
+    for _ in 0..12 {
+        speed.verified(5, 100);
+    }
+    assert_eq!(speed.probe_left, 0);
+}
+
 pub struct DFlashDrafter {
+    stats: Mutex<HashMap<usize, SequenceStats>>,
+    draft_kv: Mutex<HashMap<usize, DraftKvCache>>,
+    profile: bool,
+    trace: bool,
+    adaptive: bool,
     pub draft_model: DFlashDraftModel,
     pub target_layer_ids: Vec<usize>,
     pub num_speculative_tokens: usize,
@@ -85,7 +160,14 @@ impl DFlashDrafter {
             context_window,
         );
 
+        let profiling = std::env::var("XINFER_DFLASH_PROFILE").unwrap_or_default();
         Ok(Self {
+            stats: Mutex::new(HashMap::new()),
+            draft_kv: Mutex::new(HashMap::new()),
+            profile: matches!(profiling.as_str(), "1" | "trace"),
+            trace: profiling == "trace",
+            adaptive: device.is_metal()
+                && std::env::var("XINFER_DFLASH_ADAPTIVE").as_deref() != Ok("0"),
             draft_model,
             target_layer_ids,
             num_speculative_tokens: block_size,
@@ -111,6 +193,17 @@ impl DFlashDrafter {
     /// Run the DFlash2 draft block and select tokens via the top-k candidate lattice.
     pub fn draft_tokens(
         &self,
+        target_hidden: &Tensor,
+        embed_fn: &dyn Fn(&Tensor) -> Result<Tensor>,
+        lm_head_fn: &dyn Fn(&Tensor) -> Result<Tensor>,
+        anchor_token: u32,
+    ) -> Result<Vec<u32>> {
+        self.draft_tokens_for_seq(None, target_hidden, embed_fn, lm_head_fn, anchor_token)
+    }
+
+    fn draft_tokens_for_seq(
+        &self,
+        seq_id: Option<usize>,
         target_hidden: &Tensor,
         embed_fn: &dyn Fn(&Tensor) -> Result<Tensor>,
         lm_head_fn: &dyn Fn(&Tensor) -> Result<Tensor>,
@@ -148,9 +241,19 @@ impl DFlashDrafter {
         let positions: Vec<i64> = (0..total_len as i64).collect();
         let positions_tensor = Tensor::from_vec(positions, (total_len,), &self.device)?;
 
-        let draft_hidden =
+        let draft_hidden = if let Some(seq_id) = seq_id.filter(|_| self.device.is_metal()) {
+            let mut cached = self.draft_kv.lock().unwrap();
+            let kv = cached.entry(seq_id).or_default();
+            self.draft_model.forward_cached(
+                &target_hidden_typed,
+                &noise_2d,
+                &positions_tensor,
+                Some(kv),
+            )?
+        } else {
             self.draft_model
-                .forward(&target_hidden_typed, &noise_2d, &positions_tensor)?;
+                .forward(&target_hidden_typed, &noise_2d, &positions_tensor)?
+        };
         let total_out = draft_hidden.dim(0)?;
         let draft_hidden = draft_hidden
             .narrow(0, total_out - n, n)?
@@ -166,10 +269,80 @@ impl DFlashDrafter {
 
     pub fn clear_cached_hidden(&self) {
         self.cached_target_hidden.lock().unwrap().clear();
+        self.stats.lock().unwrap().clear();
+        self.draft_kv.lock().unwrap().clear();
     }
 
     pub fn clear_seq_hidden(&self, seq_id: usize) {
         self.cached_target_hidden.lock().unwrap().remove(&seq_id);
+        self.draft_kv.lock().unwrap().remove(&seq_id);
+        if let Some(s) = self.stats.lock().unwrap().remove(&seq_id) {
+            let timing = if self.profile && s.verify_us > 0 {
+                format!(
+                    " draft={:.2}ms/step verify={:.2}ms/step",
+                    s.draft_us as f64 / s.steps as f64 / 1000.,
+                    s.verify_us as f64 / s.steps as f64 / 1000.
+                )
+            } else {
+                String::new()
+            };
+            crate::log_info!(
+                "[Seq {}] DFlash2 Stats: acceptance_rate={:.1}% accepted={}/{} steps={}{}{}",
+                seq_id,
+                100. * s.accepted as f64 / s.proposed.max(1) as f64,
+                s.accepted,
+                s.proposed,
+                s.steps,
+                timing,
+                if s.speed.disabled {
+                    " fallback=ordinary"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+
+    fn record_step(
+        &self,
+        seq_id: usize,
+        result: &crate::speculative::MtpVerifyResult,
+        emitted: usize,
+        draft_us: u128,
+        verify_us: u128,
+        step_us: Option<u128>,
+    ) {
+        crate::speculative::verify::record_dflash_step(
+            result.num_proposed,
+            result.num_accepted,
+            emitted,
+        );
+        let mut stats = self.stats.lock().unwrap();
+        let s = stats.entry(seq_id).or_default();
+        s.steps += 1;
+        s.accepted += result.num_accepted;
+        s.proposed += result.num_proposed;
+        s.draft_us += draft_us;
+        s.verify_us += verify_us;
+        if self.adaptive {
+            if let Some(elapsed) = step_us {
+                s.speed.verified(emitted, elapsed);
+            }
+        }
+    }
+
+    pub(crate) fn context_window(&self) -> usize {
+        self.context_window
+    }
+
+    pub(crate) fn disabled(&self, seq: usize) -> bool {
+        self.adaptive
+            && self
+                .stats
+                .lock()
+                .unwrap()
+                .get(&seq)
+                .is_some_and(|s| s.speed.disabled)
     }
 
     pub fn build_draft_context(&self, seq_id: usize) -> Result<Option<Tensor>> {
@@ -190,6 +363,9 @@ impl DFlashDrafter {
         let total = updated.dim(0)?;
         let keep = std::cmp::min(total, self.context_window);
         cached.insert(seq_id, updated.narrow(0, total - keep, keep)?);
+        if let Some(kv) = self.draft_kv.lock().unwrap().get_mut(&seq_id) {
+            kv.pending += rows;
+        }
         Ok(())
     }
 
@@ -216,7 +392,7 @@ impl DFlashDrafter {
 use crate::core::runner::{Model, ModelRunner, Seqs};
 use crate::models::layers::linear::set_linear_is_prefill;
 use crate::speculative::metadata::SpecSeqInfo;
-use crate::speculative::verify::{dflash_stats_summary, dflash_stats_update, verify_draft_greedy};
+use crate::speculative::verify::verify_draft_greedy;
 use crate::utils::config::EngineConfig;
 use attention_rs::InputMetadata;
 
@@ -321,7 +497,7 @@ impl DraftGraph {
             let mask = bias.broadcast_add(&padding.to_dtype(drafter.dtype)?)?;
             let noise = target.embed_forward(&tokens)?.to_dtype(drafter.dtype)?;
             let hidden = draft
-                .forward_masked(&context, &noise, &positions, Some(&mask))?
+                .forward_masked(&context, &noise, &positions, Some(&mask), None)?
                 .narrow(0, 1, width - 1)?
                 .force_contiguous()?;
             let logits = target.forward_lm_head(&hidden)?;
@@ -399,6 +575,7 @@ impl ModelRunner {
     fn draft_from_target(
         &self,
         drafter: &DFlashDrafter,
+        seq_id: usize,
         target_hidden: &Tensor,
         anchor_token: u32,
     ) -> Result<Vec<u32>> {
@@ -420,7 +597,13 @@ impl ModelRunner {
                 _ => candle_core::bail!("DFlash2 supports Qwen3.5, Qwen3-VL and Qwen4 targets"),
             }
         };
-        drafter.draft_tokens(target_hidden, &embed_fn, &lm_head_fn, anchor_token)
+        drafter.draft_tokens_for_seq(
+            Some(seq_id),
+            target_hidden,
+            &embed_fn,
+            &lm_head_fn,
+            anchor_token,
+        )
     }
 
     /// One DFlash2 speculative decode step (anchor + draft + verify).
@@ -454,12 +637,36 @@ impl ModelRunner {
             }
         };
 
-        let profile = std::env::var_os("XINFER_DFLASH_PROFILE").is_some();
+        if drafter.adaptive && !self.warming_up {
+            let (disabled, probe) = drafter
+                .stats
+                .lock()
+                .unwrap()
+                .get(&seq_info.id)
+                .map_or((false, false), |s| {
+                    (s.speed.disabled, s.speed.probe_left > 0)
+                });
+            if disabled || probe {
+                let start = std::time::Instant::now();
+                let tokens = self.run(seqs, false)?;
+                if probe {
+                    let elapsed = start.elapsed().as_micros();
+                    if let Some(s) = drafter.stats.lock().unwrap().get_mut(&seq_info.id) {
+                        s.speed.decoded(elapsed);
+                    }
+                }
+                return Ok(tokens.into_iter().map(|id| vec![id]).collect());
+            }
+        }
+        let profile = drafter.profile && !self.warming_up;
         let t = std::time::Instant::now();
         // Prefill or the preceding verify already sampled the next anchor. Its
         // KV and hidden states are not committed until this verification.
         let mut block_sampling = None;
-        let anchor_token = if matches!(self.model(), Model::Qwen4(_)) {
+        // Metal can verify the existing anchor in the same pass as the
+        // proposals, including for hybrid Qwen3 targets. Sample every row
+        // with the request strategy and emit only newly committed tokens.
+        let anchor_token = if self.device().is_metal() || matches!(self.model(), Model::Qwen4(_)) {
             block_sampling = self.block_sampling(&seqs);
             if block_sampling.is_none() || drafter.build_draft_context(seq_info.id)?.is_none() {
                 return self
@@ -548,7 +755,7 @@ impl ModelRunner {
         let from_graph = None;
         let draft_tokens = match from_graph {
             Some(tokens) => tokens,
-            None => self.draft_from_target(drafter, &target_hidden, anchor_token)?,
+            None => self.draft_from_target(drafter, seq_info.id, &target_hidden, anchor_token)?,
         };
         let draft_time = t.elapsed();
         if draft_tokens.is_empty() {
@@ -558,117 +765,41 @@ impl ModelRunner {
             return Ok(vec![vec![anchor_token]]);
         }
 
-        let mut verify_tokens = vec![anchor_token];
-        verify_tokens.extend_from_slice(&draft_tokens);
-        let verify_len = verify_tokens.len();
-        let slot_mappings =
-            self.compute_slot_mappings(&seq_info, verify_len, self.block_size(), "DFlash2 verify")?;
-        #[cfg(all(feature = "cuda", feature = "graph"))]
-        if let Model::Qwen4(model) = self.model() {
-            if self
-                .mtp_capturer
-                .as_ref()
-                .is_some_and(|c| c.is_mtp_captured(verify_len))
-            {
-                model.prepare_verify_graph(seq_info.id, &verify_tokens, seq_info.len)?;
-            }
-        }
-        let verify_input_ids = Tensor::from_vec(verify_tokens, (verify_len,), self.device())?;
-        let verify_positions = Tensor::from_vec(
-            (seq_info.len..seq_info.len + verify_len)
-                .map(|position| position as i64)
-                .collect::<Vec<_>>(),
-            (verify_len,),
-            self.device(),
-        )?;
-        let verify_metadata = self.build_verify_metadata(&seq_info, &slot_mappings, verify_len)?;
+        let block = self.prepare_verify_block(&seq_info, anchor_token, &draft_tokens)?;
+        let verify_len = draft_tokens.len() + 1;
         let _verify_guard = set_linear_is_prefill(true);
-
-        #[cfg(all(feature = "cuda", feature = "graph"))]
-        let use_verify_graph = self
-            .mtp_capturer
-            .as_ref()
-            .map_or(false, |c| c.is_mtp_captured(verify_len));
-        #[cfg(not(all(feature = "cuda", feature = "graph")))]
-        let use_verify_graph = false;
-
         let prep_time = t.elapsed();
-        let (verify_logits, projected_verify_hidden) = if use_verify_graph {
-            #[cfg(all(feature = "cuda", feature = "graph"))]
-            {
-                let logits = match self.model() {
-                    Model::Qwen4(model) => {
-                        let _guard = model.lock_mamba_cache_for_graph();
-                        self.mtp_capturer.as_ref().unwrap().replay_mtp(
-                            &verify_input_ids,
-                            &verify_positions,
-                            &verify_metadata,
-                        )?
-                    }
-                    Model::Qwen3_5(model) => {
-                        let _guard = model.lock_mamba_cache_for_graph();
-                        self.mtp_capturer.as_ref().unwrap().replay_mtp(
-                            &verify_input_ids,
-                            &verify_positions,
-                            &verify_metadata,
-                        )?
-                    }
-                    Model::Qwen3_5MoE(model) => {
-                        let _guard = model.lock_mamba_cache_for_graph();
-                        self.mtp_capturer.as_ref().unwrap().replay_mtp(
-                            &verify_input_ids,
-                            &verify_positions,
-                            &verify_metadata,
-                        )?
-                    }
-                    Model::Qwen3VL(model) => {
-                        if let Some(_guard) = model.lock_mamba_cache_for_graph() {
-                            self.mtp_capturer.as_ref().unwrap().replay_mtp(
-                                &verify_input_ids,
-                                &verify_positions,
-                                &verify_metadata,
-                            )?
-                        } else {
-                            self.mtp_capturer.as_ref().unwrap().replay_mtp(
-                                &verify_input_ids,
-                                &verify_positions,
-                                &verify_metadata,
-                            )?
-                        }
-                    }
-                    _ => self.mtp_capturer.as_ref().unwrap().replay_mtp(
-                        &verify_input_ids,
-                        &verify_positions,
-                        &verify_metadata,
-                    )?,
-                };
-                let layer_hiddens = match self.model() {
-                    Model::Qwen4(model) => Some(model.verify_hiddens(verify_len)?),
-                    Model::Qwen3_5(model) => model.take_dflash_verify_hiddens(verify_len),
-                    Model::Qwen3_5MoE(model) => model.take_dflash_verify_hiddens(verify_len),
-                    Model::Qwen3VL(model) => model.take_dflash_verify_hiddens(verify_len),
-                    _ => None,
-                }
-                .ok_or_else(|| {
-                    candle_core::Error::Msg(
-                        "DFlash2 verify missing layer-hidden buffers after graph replay".into(),
-                    )
-                })?;
-                (logits, drafter.project_layer_hiddens(&layer_hiddens)?)
+        #[cfg(all(feature = "cuda", feature = "graph"))]
+        let replayed = if let Some(logits) = self.try_replay_verify_graph(&block)? {
+            let layer_hiddens = match self.model() {
+                Model::Qwen4(model) => Some(model.verify_hiddens(verify_len)?),
+                Model::Qwen3_5(model) => model.take_dflash_verify_hiddens(verify_len),
+                Model::Qwen3_5MoE(model) => model.take_dflash_verify_hiddens(verify_len),
+                Model::Qwen3VL(model) => model.take_dflash_verify_hiddens(verify_len),
+                _ => None,
             }
-            #[cfg(not(all(feature = "cuda", feature = "graph")))]
-            {
-                unreachable!()
-            }
+            .ok_or_else(|| {
+                candle_core::Error::Msg(
+                    "DFlash2 verify missing layer-hidden buffers after graph replay".into(),
+                )
+            })?;
+            Some((logits, drafter.project_layer_hiddens(&layer_hiddens)?))
+        } else {
+            None
+        };
+        #[cfg(not(all(feature = "cuda", feature = "graph")))]
+        let replayed = None;
+        let (verify_logits, projected_verify_hidden) = if let Some(output) = replayed {
+            output
         } else {
             let kv_cache = self.get_kv_cache();
             let kv_pairs = kv_cache.as_pairs();
             let (verify_logits, hidden_states) = forward_collecting_target(
                 self.model(),
-                &verify_input_ids,
-                &verify_positions,
+                &block.ids,
+                &block.positions,
                 kv_pairs,
-                &verify_metadata,
+                &block.metadata,
                 drafter.target_layer_ids(),
             )?;
             drop(kv_cache);
@@ -699,7 +830,8 @@ impl ModelRunner {
             );
         }
 
-        if use_verify_graph && commit_len == verify_len {
+        #[cfg(all(feature = "cuda", feature = "graph"))]
+        if block.use_graph && commit_len == verify_len {
             if let Model::Qwen4(model) = self.model() {
                 model.commit_graph_ple(seq_info.id, commit_len)?;
             }
@@ -716,17 +848,21 @@ impl ModelRunner {
         }
         result_tokens.extend_from_slice(&verify_result.accepted_tokens);
         result_tokens.push(verify_result.continuation_token);
-        if profile {
+        if self.warming_up {
+            return Ok(vec![result_tokens]);
+        }
+        if drafter.trace {
             self.device().synchronize()?;
-            crate::log_info!("DF_PROFILE len={} accept={} graph={} draft={} prep={} verify={} sample={} commit={} width={}", seq_info.len, verify_result.num_accepted, use_verify_graph, draft_time.as_micros(), (prep_time-draft_time).as_micros(), (verify_time-prep_time).as_micros(), (sample_time-verify_time).as_micros(), (t.elapsed()-sample_time).as_micros(), verify_len);
+            crate::log_info!("DF_PROFILE len={} accept={} graph={} draft={} prep={} verify={} sample={} commit={} width={}", seq_info.len, verify_result.num_accepted, block.use_graph, draft_time.as_micros(), (prep_time-draft_time).as_micros(), (verify_time-prep_time).as_micros(), (sample_time-verify_time).as_micros(), (t.elapsed()-sample_time).as_micros(), verify_len);
         }
-        if crate::speculative::verify::record_dflash_step(
-            verify_result.num_proposed,
-            verify_result.num_accepted,
+        drafter.record_step(
+            seq_info.id,
+            &verify_result,
             result_tokens.len(),
-        ) {
-            crate::log_info!("{}", dflash_stats_summary());
-        }
+            draft_time.as_micros(),
+            (verify_time - prep_time).as_micros(),
+            Some(t.elapsed().as_micros()),
+        );
         Ok(vec![result_tokens])
     }
 
@@ -807,7 +943,12 @@ impl ModelRunner {
             let target_hidden = drafter
                 .build_draft_context(seq_info.id)?
                 .ok_or_else(|| candle_core::Error::Msg("DFlash2 context cache is empty".into()))?;
-            draft_tokens.push(self.draft_from_target(drafter, &target_hidden, anchor_token)?);
+            draft_tokens.push(self.draft_from_target(
+                drafter,
+                seq_info.id,
+                &target_hidden,
+                anchor_token,
+            )?);
         }
         let verify_len = 1 + drafter.num_speculative_tokens;
         if draft_tokens
@@ -894,9 +1035,7 @@ impl ModelRunner {
             output.push(anchor_token);
             output.extend_from_slice(&verify_result.accepted_tokens);
             output.push(verify_result.continuation_token);
-            if dflash_stats_update(verify_result.num_proposed, verify_result.num_accepted) {
-                crate::log_info!("{}", dflash_stats_summary());
-            }
+            drafter.record_step(seq_info.id, &verify_result, output.len(), 0, 0, None);
             result.push(output);
         }
         Ok(result)
@@ -914,7 +1053,6 @@ pub(crate) fn prepare_dflash(
         return Ok(None);
     }
 
-    crate::log_info!("Loading external DFlash2 draft model...");
     let (model_id, weight_path) = crate::speculative::resolve_draft_model(draft_model);
     let loader = crate::utils::downloader::Downloader::new(model_id, weight_path, None);
     let (draft_paths, is_gguf) = loader
@@ -955,6 +1093,5 @@ pub(crate) fn init_dflash_drafter(
         device,
         econfig.num_speculative_tokens,
     )?;
-    crate::log_info!("External DFlash2 draft model loaded successfully");
     Ok(Some(drafter))
 }
