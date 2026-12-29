@@ -40,10 +40,16 @@ def _runner_lib_paths(directory):
     # process and wheel. TemporaryDirectory cleans them up at interpreter exit.
     if directory not in _runner_aliases:
         aliases = tempfile.TemporaryDirectory(prefix="xinfer-libs-")
-        for library in directory.glob("lib*.so*"):
+        for library in sorted(directory.glob("lib*.so*")):
+            if not library.is_file():
+                continue
             name = re.sub(r"-[a-fA-F0-9]{8,}(?=\.so(?:\.|$))", "", library.name)
-            if name != library.name and library.is_file():
-                (Path(aliases.name) / name).symlink_to(library)
+            # The ELF loader asks for libcublas.so.12 while cudarc tries
+            # libcublas.so first. Both must resolve to the same bundled file.
+            for alias in (name, name.partition(".so")[0] + ".so"):
+                target = Path(aliases.name) / alias
+                if not (directory / alias).exists() and not target.is_symlink():
+                    target.symlink_to(library)
         _runner_aliases[directory] = aliases
     return [_runner_aliases[directory].name, str(directory)]
 

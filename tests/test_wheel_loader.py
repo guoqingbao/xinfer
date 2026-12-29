@@ -34,6 +34,7 @@ class WheelLoaderTest(unittest.TestCase):
                 self.assertEqual(search[-2:], [str(directory), "/custom/lib"])
                 alias = Path(search[-3]) / "libcublasLt.so.12"
                 self.assertEqual(alias.resolve(), real)
+                self.assertEqual((alias.parent / "libcublasLt.so").resolve(), real)
                 self.assertEqual(alias.parent.stat().st_mode & 0o077, 0)
                 module._runner_aliases[directory].cleanup()
                 shutil.rmtree(directory)
