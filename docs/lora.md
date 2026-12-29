@@ -68,7 +68,9 @@ The loader reads `adapter_config.json` and `adapter_model.safetensors` or its sh
 
 The runtime adds `(X Aᵀ) Bᵀ` scaled by `lora_alpha / r`, or `lora_alpha / sqrt(r)` for rsLoRA. It supports per-module `rank_pattern` and `alpha_pattern` entries. Ambiguous matches fail. Packed base projections still accept individual PEFT targets. Tensor parallelism splits the adapter along the base projection's shard boundaries.
 
-Adapters support single-node text generation with safetensors base weights. On Metal, dense Qwen3.5 also accepts a GGUF base checkpoint with standard PEFT safetensors adapters. Other GGUF architectures, embedding requests, image inputs, expert weights, absorbed MLA, embedding tables, LM heads, DoRA, saved full modules, PD disaggregation and multi-node serving are unsupported. An unsupported weight rejects the whole adapter.
+Adapters support single-node text generation with safetensors or GGUF base weights. Compatibility depends on the projections the model exposes. For example, a Qwen4 MoE adapter can target the attention and DeltaNet projections listed above. The same checks apply to non-Qwen models. For a GGUF base, supply a standard PEFT safetensors adapter trained on the corresponding checkpoint. xInfer maps GGUF blocks to PEFT layer paths and interleaves query and key rows when required by the base model's rotary layout.
+
+Embedding requests, image inputs, expert weights, absorbed MLA, embedding tables, LM heads, DoRA, saved full modules, PD disaggregation and multi-node serving are unsupported. An unsupported weight rejects the whole adapter.
 
 Adapted sequences bypass both reads and writes of prefix KV and recurrent snapshots. Batches containing an adapted row run eager prefill and decode with ordinary sampling. Base-only batches remain eligible for CUDA graph replay, Metal MLP graphs and MTP or DFlash speculative decode. Eager decode may be slower and can produce different rounding near a token tie. A mixed batch pays this cost even for its base rows. Grouping similar requests reduces the number of matrix multiplications.
 

@@ -41,10 +41,17 @@ impl Capture {
         Self
     }
 
-    pub fn finish(self, cfg: &EngineConfig, device: &Device, dtype: DType) -> Result<Catalog> {
+    pub fn finish(
+        self,
+        cfg: &EngineConfig,
+        device: &Device,
+        dtype: DType,
+        interleaved_head_dim: Option<usize>,
+    ) -> Result<Catalog> {
         let sites = BUILD.with(|s| s.take()).unwrap_or_default();
         let mut catalog = Catalog {
             sites,
+            interleaved_head_dim,
             device: device.clone(),
             dtype,
             adapters: HashMap::new(),
@@ -80,7 +87,7 @@ fn canonical(path: &str) -> &str {
     path
 }
 
-/// Qwen3.5 GGUF stores every projection directly under blk.N. Restore the
+/// GGUF stores standard projections directly under blk.N. Restore the
 /// logical module only for runtime sites, keeping PEFT target validation strict.
 fn site_key(path: &str, leaf: &str) -> Option<String> {
     if let Some(block) = path.strip_prefix("blk.") {
@@ -177,6 +184,7 @@ struct Adapter {
 
 pub(crate) struct Catalog {
     sites: Sites,
+    interleaved_head_dim: Option<usize>,
     device: Device,
     dtype: DType,
     adapters: HashMap<String, Arc<Adapter>>,

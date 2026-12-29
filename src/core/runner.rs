@@ -502,7 +502,14 @@ impl ModelRunner {
         )?;
 
         let lora = capture
-            .map(|c| c.finish(econfig, &device, dtype))
+            .map(|c| {
+                let interleaved_head_dim = (vb.is_qvar_builder() && is_rope_i).then(|| {
+                    config
+                        .head_dim
+                        .unwrap_or_else(|| config.hidden_size / config.num_attention_heads)
+                });
+                c.finish(econfig, &device, dtype, interleaved_head_dim)
+            })
             .transpose()?;
 
         #[cfg(all(feature = "cuda", feature = "graph"))]

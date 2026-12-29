@@ -114,9 +114,26 @@ impl Projection {
         scale: f64,
         device: &Device,
         dtype: DType,
+        interleaved_head_dim: Option<usize>,
     ) -> Result<Weights> {
         let (start, len) = self.input_range;
         let a = a.narrow(1, start, len)?.t()?.contiguous()?;
+        // PEFT stores the two rotary halves separately. Match the GGUF
+        // projection's paired rows once at load time, before sharding B.
+        let b = if let Some(dim) = interleaved_head_dim {
+            if dim == 0 || dim % 2 != 0 || self.output % dim != 0 {
+                bail!(
+                    "Invalid interleaved LoRA head width {dim} for {} rows",
+                    self.output
+                )
+            }
+            b.reshape((self.output / dim, 2, dim / 2, b.dim(1)?))?
+                .transpose(1, 2)?
+                .contiguous()?
+                .reshape(b.shape())?
+        } else {
+            b.clone()
+        };
         let pieces = self
             .output_ranges
             .iter()
@@ -171,7 +188,8 @@ pub(super) fn load(catalog: &Catalog, source: &str, cfg: &EngineConfig) -> Resul
         let Some(b) = tensors.get(&format!("{path}.lora_B.weight")) else {
             bail!("Missing LoRA B for {path}")
         };
-        let Some((site, spec)) = catalog.sites.get(canonical(path)) else {
+        let target = canonical(path);
+        let Some((site, spec)) = catalog.sites.get(target) else {
             bail!("Unsupported LoRA target {path}")
         };
         let (rank, input) = a.dims2()?;
@@ -187,7 +205,13 @@ pub(super) fn load(catalog: &Catalog, source: &str, cfg: &EngineConfig) -> Resul
         let scale = peft.scale(path.strip_prefix("base_model.model.").unwrap_or(path), rank)?;
         let output: usize = spec.output_ranges.iter().map(|&(_, len)| len).sum();
         bytes += ((spec.input_range.1 + output) * rank * catalog.dtype.size_in_bytes()) as u64;
-        if pending.insert(site.0, (spec, a, b, scale)).is_some() {
+        let interleaved = catalog.interleaved_head_dim.filter(|_| {
+            target.ends_with(".self_attn.q_proj") || target.ends_with(".self_attn.k_proj")
+        });
+        if pending
+            .insert(site.0, (spec, a, b, scale, interleaved))
+            .is_some()
+        {
             bail!("Duplicate LoRA target {path}")
         }
     }
@@ -198,8 +222,9 @@ pub(super) fn load(catalog: &Catalog, source: &str, cfg: &EngineConfig) -> Resul
         bail!("LoRA adapter needs {bytes} additional bytes, exceeding --lora-max-bytes")
     }
     let mut weights: Vec<_> = (0..catalog.sites.len()).map(|_| None).collect();
-    for (i, (spec, a, b, scale)) in pending {
-        weights[i] = Some(spec.prepare(a, b, scale, &catalog.device, catalog.dtype)?);
+    for (i, (spec, a, b, scale, interleaved)) in pending {
+        weights[i] =
+            Some(spec.prepare(a, b, scale, &catalog.device, catalog.dtype, interleaved)?);
     }
     Ok(Adapter { weights, bytes })
 }
