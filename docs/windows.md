@@ -1,6 +1,17 @@
 # Native Windows x64 with one NVIDIA GPU
 
-Use the MSVC Rust toolchain and the `cuda` feature. This builds xInfer, Candle and attention.rs together, including CUDA graphs and the native attention kernels. Leave out `nccl` on Windows. It adds a dependency on NCCL for multi-GPU communication. The commands below use one device and do not need that library.
+Use the x64 MSVC Rust toolchain with a single GeForce GPU. xInfer builds Candle and attention.rs together, including CUDA graphs and native attention kernels. Native Windows tensor parallelism is unavailable because xInfer requires NCCL for multi-rank communication. [FlashInfer officially supports Linux only](https://docs.flashinfer.ai/installation.html). For Linux packages on Windows, see the [WSL2 guide](wsl.md).
+
+## Choose a GeForce target
+
+These are the native Windows x64 build targets for CUDA 13. Check your model in [NVIDIA’s compute capability table](https://developer.nvidia.com/cuda/gpus). The feature selection controls what gets compiled. Individual kernels still depend on the GPU and model format.
+
+| GeForce family | Architecture | `CUDA_COMPUTE_CAP` | Cargo features |
+| --- | --- | --- | --- |
+| GTX 16 and RTX 20 | Turing | `75` | `cuda` |
+| RTX 30 | Ampere | `86` | `cuda,cutlass` |
+| RTX 40 | Ada Lovelace | `89` | `cuda,cutlass` |
+| RTX 50 | Blackwell | `120` | `cuda,cutlass` |
 
 ## Build
 
@@ -20,7 +31,14 @@ Set `CUDA_COMPUTE_CAP` to the target GPU's compute capability without the decima
 
 ```powershell
 $env:CUDA_COMPUTE_CAP = '89'
-cargo +stable-x86_64-pc-windows-msvc build --locked --release --bin xinfer --features cuda
+$features = switch ($env:CUDA_COMPUTE_CAP) {
+    '75'  { 'cuda' }
+    '86'  { 'cuda,cutlass' }
+    '89'  { 'cuda,cutlass' }
+    '120' { 'cuda,cutlass' }
+    default { throw 'Choose a GeForce target from the table.' }
+}
+cargo +stable-x86_64-pc-windows-msvc build --locked --release --bin xinfer --features $features
 .\target\release\xinfer.exe --version
 .\target\release\xinfer.exe --help
 ```

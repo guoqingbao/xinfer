@@ -30,6 +30,8 @@
 
 ### 📦 安装
 
+**WSL2** — 请在 WSL 中使用 Linux 版本。若遇到 `CUDA_ERROR_NO_DEVICE`，请先在 WSL 中运行 `nvidia-smi`。NCCL 运行库使用 `libnccl.so.2`，无需创建 `libnccl.so.12` 软链接。可用 `export HF_ENDPOINT=https://hf-mirror.com` 设置镜像。详见 [WSL2 配置与排错](docs/wsl.md)。
+
 **方式 1 — 安装 DEB 或 Python包**
 ```bash
 curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash
@@ -398,7 +400,7 @@ xinfer --m mistralai/Ministral-3-3B --agent
 ---
 ## 📘 从源码编译安装
 
-在原生 Windows x64 上，请参阅 [CUDA 单卡编译指南](docs/windows.md)，使用 MSVC 工具链和 `--features cuda`。
+在原生 Windows x64 上，请参阅 [CUDA 单卡编译指南](docs/windows.md)，使用 MSVC 工具链并按 GeForce 显卡型号选择编译选项。
 
 **方式 1 — Cargo**
 ```bash

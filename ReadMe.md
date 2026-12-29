@@ -31,6 +31,8 @@
 
 ### 📦 Install
 
+**WSL2** — Use the Linux build inside WSL. See [WSL2 setup and troubleshooting](docs/wsl.md) for CUDA driver discovery, `libnccl.so.2` and `HF_ENDPOINT`.
+
 **Option 1 — Install DEB or Python package**
 ```bash
 curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash
@@ -403,7 +405,7 @@ xinfer --m mistralai/Ministral-3-3B --agent
 
 ## 📘 Build from source code
 
-For native Windows x64, follow the [single-GPU CUDA build guide](docs/windows.md). Use the MSVC toolchain and `--features cuda`.
+For native Windows x64, follow the [single-GPU CUDA build guide](docs/windows.md). Use MSVC and select the features for your GeForce GPU.
 
 **Option 1 — Cargo**
 ```bash
