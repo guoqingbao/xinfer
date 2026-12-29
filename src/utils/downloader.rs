@@ -479,7 +479,7 @@ fn hub_builder(endpoint: Option<&str>) -> ApiBuilder {
     builder
 }
 
-fn hub_api(
+pub(crate) fn hub_api(
     progress: bool,
     token_var: Option<String>,
     token_path: Option<String>,

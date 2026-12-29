@@ -300,6 +300,7 @@ fn history_never_replays_incomplete_calls() -> Result<()> {
         system: String::new(),
         mode: Mode::Ask,
         thinking: false,
+        lora: None,
         compact_percent: default_compact_percent(),
         max_continuous_tool_calls: default_max_continuous_tool_calls(),
         web: false,
@@ -386,6 +387,7 @@ fn compacted_history_replays_only_the_latest_checkpoint() -> Result<()> {
         "system":"","mode":"read","thinking":false,"updated":0
     }))?;
     assert_eq!(session.compact_percent, 80);
+    assert!(session.lora.is_none());
     assert!(compact_percent(49).is_err() && compact_percent(96).is_err());
     assert_eq!((compact_percent(50)?, compact_percent(95)?), (50, 95));
     db.save(&session)?;
@@ -476,6 +478,7 @@ fn replay_compacts_identical_pages_without_changing_transcript() -> Result<()> {
         system: String::new(),
         mode: Mode::Smart,
         thinking: false,
+        lora: None,
         compact_percent: default_compact_percent(),
         max_continuous_tool_calls: default_max_continuous_tool_calls(),
         web: false,
@@ -525,6 +528,7 @@ fn session_permission_applies_to_pending_and_later_calls_only_in_that_session() 
         system: "".into(),
         mode: Mode::Smart,
         thinking: false,
+        lora: None,
         compact_percent: default_compact_percent(),
         max_continuous_tool_calls: default_max_continuous_tool_calls(),
         web: false,
@@ -900,6 +904,7 @@ fn open_latest_page_then_recover_every_earlier_event_once() -> Result<()> {
             system: String::new(),
             mode: Mode::Smart,
             thinking: false,
+            lora: None,
             compact_percent: default_compact_percent(),
             max_continuous_tool_calls: default_max_continuous_tool_calls(),
             web: false,

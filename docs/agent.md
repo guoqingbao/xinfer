@@ -26,6 +26,8 @@ The agent calls the API from the server. Chat UI calls it from the browser, so r
 
 Open **Settings → Inference server** to restart or stop the server. Confirm the action after active requests and agent turns finish. Restart reloads the current model and retains the API address, workspace, history and login. Executor sharing ends at shutdown. **Stop** closes all three listeners. Start xInfer from the terminal to bring them back.
 
+**LoRA** appears beside the message box when [adapters are loaded](lora.md). Choose an adapter by name or select **Base model**. Each session remembers its own choice. New sessions start on the base model. The choice is locked during a turn, including tool calls and summaries. If a saved adapter is unavailable, select another adapter or the base before sending. Switching base models clears the previous model’s LoRA launch options.
+
 **Quantized KV cache** switches a managed, single-node server between Auto and a compatible cache format. The switch is hidden for unsupported layouts, disaggregated serving and other explicit cache modes.
 
 - **CUDA** offers FP8 for compatible paged attention on SM80 and newer, for both GGUF and safetensors. Model weight precision is independent of cache precision. Every selected GPU must support the cache. Settings shows the GPU architecture and the FP8 backend. Software conversion can reduce throughput.

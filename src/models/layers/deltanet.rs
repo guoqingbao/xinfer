@@ -56,6 +56,7 @@ struct ProjectedGdnInputs {
 }
 
 pub struct GatedDeltaNet {
+    lora: Option<[crate::core::lora::Site; 5]>,
     #[cfg(feature = "cuda")]
     qwen4_verify: bool,
     projection: GdnProjection,
@@ -624,9 +625,10 @@ impl GatedDeltaNet {
                 self.head_v_dim,
             )?
         };
-        let out = self
-            .out_proj
-            .forward(&gated_output.to_dtype(self.model_dtype)?)?;
+        let out = self.out_proj.forward_with_lora(
+            &gated_output.to_dtype(self.model_dtype)?,
+            self.lora.map(|sites| sites[4]),
+        )?;
         if out.dtype() != original_dtype {
             out.to_dtype(original_dtype)
         } else {
@@ -1079,7 +1081,32 @@ impl GatedDeltaNet {
         } else {
             (None, None)
         };
+        use crate::core::lora::Site;
+        let path = vb.module_path();
+        let hidden = config.hidden_size;
+        let lora = (|| {
+            Some([
+                Site::packed(
+                    path,
+                    "in_proj_qkv",
+                    hidden,
+                    &[key_dim_global, key_dim_global, value_dim_global],
+                    sd,
+                )?,
+                Site::new(path, "in_proj_z", hidden, value_dim_global, sd)?,
+                Site::new(path, "in_proj_b", hidden, num_v_heads_global, sd)?,
+                Site::new(path, "in_proj_a", hidden, num_v_heads_global, sd)?,
+                Site::new(
+                    path,
+                    "out_proj",
+                    value_dim_global,
+                    hidden,
+                    shard(1, rank, world_size),
+                )?,
+            ])
+        })();
         Ok(Self {
+            lora,
             #[cfg(feature = "cuda")]
             qwen4_verify: config.mtp_enabled
                 && config
@@ -1137,6 +1164,16 @@ impl GatedDeltaNet {
         // Every projection layout returns QKV packed in the same order, so
         // both prefill and decode can share the packed convolution input.
         let ProjectedGdnInputs { qkv, z, b, a } = self.project_inputs(xs)?;
+        let (qkv, z, b, a) = if let Some([qkv_site, z_site, b_site, a_site, _]) = self.lora {
+            (
+                qkv_site.apply(xs, qkv)?,
+                z_site.apply(xs, z)?,
+                b_site.apply(xs, b)?,
+                a_site.apply(xs, a)?,
+            )
+        } else {
+            (qkv, z, b, a)
+        };
         let (qkv, z, b, a) = if qkv.dtype() != self.gdn_dtype {
             (
                 qkv.to_dtype(self.gdn_dtype)?,

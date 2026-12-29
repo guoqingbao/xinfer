@@ -218,7 +218,7 @@ async fn run() -> Result<()> {
         }
     }
 
-    let econfig = EngineConfig::new(
+    let mut econfig = EngineConfig::new(
         args.model_id,
         args.weight_path,
         args.weight_file,
@@ -260,6 +260,19 @@ async fn run() -> Result<()> {
         args.num_speculative_tokens,
         args.draft_model.clone(),
     );
+    for spec in &args.lora {
+        let Some((name, source)) = spec.split_once('=') else {
+            candle_core::bail!("Expected --lora NAME=SOURCE");
+        };
+        econfig
+            .lora
+            .adapters
+            .push((name.to_owned(), source.to_owned()));
+    }
+    econfig.lora.max_tenants = args.lora_max_tenants;
+    econfig.lora.max_bytes = args.lora_max_bytes;
+    econfig.lora.admin_dir = args.lora_admin_dir.clone();
+    econfig.lora.allow_base_fallback = args.lora_allow_base_fallback;
 
     // Multi-node worker nodes run a daemon loop instead of the full engine
     if econfig.num_nodes > 1 && econfig.node_rank > 0 {

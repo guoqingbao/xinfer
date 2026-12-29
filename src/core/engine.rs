@@ -135,9 +135,39 @@ enum ForwardInputs {
 }
 
 impl ForwardInputs {
-    fn into_request(self) -> MessageType {
+    fn into_request(self, lora_enabled: bool) -> MessageType {
         match self {
+            Self::Prefill(rows)
+                if lora_enabled
+                    && rows
+                        .iter()
+                        .any(|r| !r.sampling_params.lora_adapters.is_empty()) =>
+            {
+                MessageType::RunLoraPrefill(
+                    rows.into_iter()
+                        .map(|mut row| {
+                            let adapters = std::mem::take(&mut row.sampling_params.lora_adapters);
+                            (row, adapters)
+                        })
+                        .collect(),
+                )
+            }
             Self::Prefill(rows) => MessageType::RunPrefill((rows, true)),
+            Self::Decode(rows)
+                if lora_enabled
+                    && rows
+                        .iter()
+                        .any(|r| !r.sampling_params.lora_adapters.is_empty()) =>
+            {
+                MessageType::RunLoraDecode(
+                    rows.into_iter()
+                        .map(|mut row| {
+                            let adapters = std::mem::take(&mut row.sampling_params.lora_adapters);
+                            (row, adapters)
+                        })
+                        .collect(),
+                )
+            }
             Self::Decode(rows) => MessageType::RunDecode((rows, false)),
         }
     }
@@ -258,6 +288,27 @@ impl LLMEngine {
 
         #[cfg(feature = "nvtx")]
         let use_runner = false;
+
+        if econfig.lora.enabled() {
+            if cfg!(feature = "metal-graph")
+                || is_gguf
+                || econfig.pd_config.is_some()
+                || econfig.num_nodes > 1
+            {
+                candle_core::bail!("LoRA requires single-node, non-PD serving with safetensors weights and no Metal graphs");
+            }
+            if let Some(dir) = &econfig.lora.admin_dir {
+                if use_runner
+                    || !dir.is_dir()
+                    || std::env::var("XINFER_LORA_ADMIN_TOKEN")
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+                {
+                    candle_core::bail!("LoRA management requires an existing directory, XINFER_LORA_ADMIN_TOKEN and a single in-process runner");
+                }
+            }
+        }
 
         // The parent schedules verification pages and sends its config to each rank.
         // Resolve the checkpoint's default width before spawning the runners.
@@ -681,6 +732,12 @@ impl LLMEngine {
         images: &Option<ImageData>,
         image_idx: i32,
     ) -> Result<(usize, usize)> {
+        self.econfig
+            .lora
+            .validate_selection(&params.lora_adapters)?;
+        if !params.lora_adapters.is_empty() && images.is_some() {
+            candle_core::bail!("LoRA supports text inputs only");
+        }
         let length = token_ids.len();
         if length == 0 {
             candle_core::bail!("Cannot generate from an empty token sequence");
@@ -1140,6 +1197,12 @@ impl LLMEngine {
         // Pre-allocate blocks for speculative verify positions before cloning sequences
         if !is_prefill && scheduled_ids.len() == 1 {
             if self.econfig.num_speculative_tokens.unwrap_or(0) > 0
+                && (!self.econfig.lora.enabled()
+                    || self
+                        .scheduler
+                        .get_sequences(&scheduled_ids)
+                        .iter()
+                        .all(|s| s.sampling_params.lora_adapters.is_empty()))
                 && (crate::speculative::uses_builtin_mtp(&self.econfig)
                     || crate::speculative::uses_dflash(&self.econfig))
             {
@@ -1191,10 +1254,14 @@ impl LLMEngine {
         } else {
             ForwardInputs::Decode(owned_seqs.iter().map(DecodeSequence::new).collect())
         };
-        Self::run_inputs(runners, inputs)
+        Self::run_inputs(runners, inputs, true)
     }
 
-    fn run_inputs(runners: &Arc<RwLock<RunnerType>>, inputs: ForwardInputs) -> Result<Vec<u32>> {
+    fn run_inputs(
+        runners: &Arc<RwLock<RunnerType>>,
+        inputs: ForwardInputs,
+        lora_enabled: bool,
+    ) -> Result<Vec<u32>> {
         match &mut *runners.write() {
             RunnerType::Thread(model_runner) => match inputs {
                 ForwardInputs::Prefill(rows) => {
@@ -1203,14 +1270,15 @@ impl LLMEngine {
                 }
                 ForwardInputs::Decode(rows) => model_runner.run(Seqs::DecodeVec(&rows), false),
             },
-            RunnerType::Process(runner_streams) => {
-                Self::run_forward_on_local_streams(runner_streams, &inputs.into_request())
-            }
+            RunnerType::Process(runner_streams) => Self::run_forward_on_local_streams(
+                runner_streams,
+                &inputs.into_request(lora_enabled),
+            ),
             RunnerType::MultiNodeMaster {
                 local_streams,
                 remote_streams,
             } => {
-                let request = inputs.into_request();
+                let request = inputs.into_request(lora_enabled);
                 let serialized =
                     bincode::serialize(&request).expect("Bincode serialization failed");
 
@@ -2326,7 +2394,7 @@ impl LLMEngine {
         let worker = GLOBAL_RT.spawn(async move {
             let weak_engine = Arc::downgrade(&engine);
             let mut engine = engine;
-            let (is_pd_server, runners, mtp_enabled, dflash_enabled, work_ready) = {
+            let (is_pd_server, runners, mtp_enabled, dflash_enabled, lora_enabled, work_ready) = {
                 let guard = engine.read();
                 let has_mtp = crate::speculative::uses_builtin_mtp(&guard.econfig);
                 let has_dflash = crate::speculative::uses_dflash(&guard.econfig);
@@ -2335,6 +2403,7 @@ impl LLMEngine {
                     guard.runners.clone(),
                     has_mtp,
                     has_dflash,
+                    guard.econfig.lora.enabled(),
                     guard.work_ready.clone(),
                 )
             };
@@ -2391,13 +2460,21 @@ impl LLMEngine {
                     };
                     let forward = || -> Result<Vec<Vec<u32>>> {
                         match inputs {
-                            ForwardInputs::Decode(rows) if dflash_enabled && rows.len() == 1 => {
+                            ForwardInputs::Decode(rows)
+                                if dflash_enabled
+                                    && rows.len() == 1
+                                    && rows[0].sampling_params.lora_adapters.is_empty() =>
+                            {
                                 Self::run_forward_dflash(&runners, rows)
                             }
-                            ForwardInputs::Decode(rows) if mtp_enabled && rows.len() == 1 => {
+                            ForwardInputs::Decode(rows)
+                                if mtp_enabled
+                                    && rows.len() == 1
+                                    && rows[0].sampling_params.lora_adapters.is_empty() =>
+                            {
                                 Self::run_forward_mtp(&runners, rows)
                             }
-                            inputs => Self::run_inputs(&runners, inputs)
+                            inputs => Self::run_inputs(&runners, inputs, lora_enabled)
                                 .map(|ids| ids.into_iter().map(|t| vec![t]).collect()),
                         }
                     };

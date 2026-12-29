@@ -1053,15 +1053,28 @@ impl KVCacheAllocator {
     }
 
     pub fn plan(&self, device_ids: &[usize], econfig: &mut EngineConfig) -> Result<()> {
+        self.plan_with_reserve(device_ids, econfig, 0)
+    }
+
+    /// Exclude memory reserved for later adapter loads from both KV and workspace planning.
+    pub(crate) fn plan_with_reserve(
+        &self,
+        device_ids: &[usize],
+        econfig: &mut EngineConfig,
+        reserve: u64,
+    ) -> Result<()> {
         match self.get_available_memory(device_ids) {
-            Ok(available_before_reserve) => {
+            Ok(available) => {
+                let available_before_reserve = available.checked_sub(reserve).ok_or_else(|| {
+                    candle_core::Error::msg("LoRA reserve exceeds available memory")
+                })?;
                 let workspace_budget = self.compute_workspace_budget();
                 workspace_budget.report(available_before_reserve);
                 // `kv_fraction` limits the physical KV pool. The memory outside
                 // that fraction is runtime headroom for prefill activations,
                 // attention workspaces, and CUDA graph buffers; do not spend it
                 // on KV just to make a one-request estimate fit.
-                let runtime_available = self.get_free_memory(device_ids)?;
+                let runtime_available = self.get_free_memory(device_ids)?.saturating_sub(reserve);
                 // The workspace reserve is part of the kv_fraction budget too:
                 // the report above explicitly promises that only the remainder
                 // is available for physical KV blocks. Keep the allocation and

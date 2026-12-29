@@ -662,7 +662,20 @@ impl TensorParallelRowLinear {
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.forward_with_lora(x, None)
+    }
+
+    pub(crate) fn forward_with_lora(
+        &self,
+        x: &Tensor,
+        site: Option<crate::core::lora::Site>,
+    ) -> Result<Tensor> {
         let mut xs = self.linear.forward_dense_dtype_compatible(x)?;
+        // The local adapter consumes the same input shard as the base. Sum
+        // their partial products in the existing collective, before bias.
+        if let Some(site) = site {
+            xs = site.apply(x, xs)?;
+        }
         #[cfg(feature = "nccl")]
         if let Some(all_reduce) = &self.all_reduce {
             // AllReduce supports F32/BF16/F16. Perform in native dtype to avoid

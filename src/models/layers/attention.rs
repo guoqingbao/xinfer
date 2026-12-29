@@ -27,6 +27,7 @@ enum QkvProjection {
 }
 
 pub struct Attention {
+    lora: Option<[crate::core::lora::Site; 4]>,
     qkv_proj: QkvProjection,
     o_proj: TensorParallelRowLinear,
     q_norm: Option<NormX>,
@@ -696,7 +697,35 @@ impl Attention {
             None
         };
 
+        let lora = if kv_shared {
+            None
+        } else {
+            let path = vb.module_path();
+            let kv = num_kv_heads * head_dim;
+            use crate::core::lora::Site;
+            (|| {
+                Some([
+                    Site::new(
+                        path,
+                        "q_proj",
+                        hidden_size,
+                        q_out_dim,
+                        shard(0, comm.rank(), world_size),
+                    )?,
+                    Site::new(path, "k_proj", hidden_size, kv, kv_shard)?,
+                    Site::new(path, "v_proj", hidden_size, kv, kv_shard)?,
+                    Site::new(
+                        path,
+                        "o_proj",
+                        num_heads * head_dim,
+                        hidden_size,
+                        shard(1, comm.rank(), world_size),
+                    )?,
+                ])
+            })()
+        };
         Ok(Self {
+            lora,
             qkv_proj,
             o_proj,
             q_norm,
@@ -744,6 +773,26 @@ impl Attention {
         self.k_norm = Some(k);
         self.full_dim_qk_norm = false;
         self
+    }
+
+    fn apply_qkv_lora(
+        &self,
+        xs: &Tensor,
+        q_raw: Tensor,
+        k: Tensor,
+        v: Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        // Apply the three independently scaled PEFT projections after the
+        // base projection has been split, before gating, QK norm and RoPE.
+        Ok(if let Some([q_site, k_site, v_site, _]) = self.lora {
+            (
+                q_site.apply(xs, q_raw)?,
+                k_site.apply(xs, k)?,
+                v_site.apply(xs, v)?,
+            )
+        } else {
+            (q_raw, k, v)
+        })
     }
 
     fn query_and_gate(
@@ -968,6 +1017,7 @@ impl Attention {
             }
         };
 
+        let (q_raw, k, v) = self.apply_qkv_lora(xs, q_raw, k, v)?;
         let (q_linear, gate) = self.query_and_gate(xs, q_raw, seq_len)?;
         let q = q_linear.reshape((seq_len, self.num_heads, self.head_dim))?;
         let k = k.reshape((seq_len, self.num_kv_heads, self.head_dim))?;
@@ -1099,7 +1149,11 @@ impl Attention {
         } else {
             y.to_dtype(xs.dtype())?
         };
-        Ok((self.o_proj.forward(&y)?, (k, v)))
+        Ok((
+            self.o_proj
+                .forward_with_lora(&y, self.lora.map(|sites| sites[3]))?,
+            (k, v),
+        ))
     }
 
     /// Optimized single-token attention without KV cache or paged attention.
@@ -1136,6 +1190,7 @@ impl Attention {
         };
 
         // Handle attn_output_gate (Qwen3.5 uses gated attention: Q proj outputs Q + gate)
+        let (q_raw, k, v) = self.apply_qkv_lora(xs, q_raw, k, v)?;
         let (q_linear, gate) = self.query_and_gate(xs, q_raw, seq_len)?;
         let q = q_linear.reshape((seq_len, self.num_heads, self.head_dim))?;
         let k = k.reshape((seq_len, self.num_kv_heads, self.head_dim))?;
@@ -1177,7 +1232,8 @@ impl Attention {
         } else {
             y.to_dtype(xs.dtype())?
         };
-        self.o_proj.forward(&y)
+        self.o_proj
+            .forward_with_lora(&y, self.lora.map(|sites| sites[3]))
     }
 }
 

@@ -15,6 +15,44 @@ pub(super) struct Prompt {
     prompt: String,
 }
 
+// Pin one API model ID for every generation in the turn, including compaction.
+fn turn_model(
+    cfg: &crate::utils::config::EngineConfig,
+    display: &str,
+    adapter: Option<&str>,
+) -> Result<String> {
+    if !cfg.lora.enabled() && adapter.is_none() {
+        return Ok(display.to_owned());
+    }
+    let base = resolve_engine_model_id(cfg).unwrap_or_else(|| "default".to_owned());
+    match adapter {
+        None => Ok(base),
+        Some(name) => {
+            ensure!(
+                cfg.lora.adapters.iter().any(|(id, _)| id == name),
+                "LoRA adapter is no longer available"
+            );
+            Ok(format!("{base}:{name}"))
+        }
+    }
+}
+
+#[test]
+fn agent_lora_uses_api_id_and_rejects_stale_selections() -> Result<()> {
+    let mut cfg = crate::utils::config::EngineConfig::default();
+    cfg.model_id = Some("org/base:tag".into());
+    assert_eq!(turn_model(&cfg, "Display", None)?, "Display");
+    assert!(turn_model(&cfg, "Display", Some("code")).is_err());
+    cfg.lora.adapters.push(("code".into(), "/local".into()));
+    assert_eq!(turn_model(&cfg, "Display", None)?, "org/base:tag");
+    assert_eq!(
+        turn_model(&cfg, "Display", Some("code"))?,
+        "org/base:tag:code"
+    );
+    assert!(turn_model(&cfg, "Display", Some("code+code")).is_err());
+    Ok(())
+}
+
 pub(super) async fn steer(
     State(app): State<App>,
     Param(id): Param<String>,
@@ -45,7 +83,7 @@ pub(super) async fn run(
     let stop = CancellationToken::new();
     let (steer, mut pending) = tokio::sync::mpsc::channel(8);
     let lease = workspaces::reserve(&app.data, &id)?;
-    let mut session = {
+    let (mut session, model) = {
         let mut jobs = app.jobs.lock();
         ensure!(
             !app.control
@@ -56,6 +94,7 @@ pub(super) async fn run(
         ensure!(!jobs.contains_key(&id), "Session already running");
         ensure!(jobs.len() < 16, "Too many active sessions");
         let mut s = app.db.get(&id)?;
+        let model = turn_model(&app.engine.read().econfig, &app.model, s.lora.as_deref())?;
         if s.executor != "local" {
             app.remote(&s.executor)?;
         } else {
@@ -81,14 +120,14 @@ pub(super) async fn run(
                 approval: None,
             },
         );
-        s
+        (s, model)
     };
     tokio::spawn(async move {
         let _lease = lease;
         let result = tokio::select! {
             biased;
             _=stop.cancelled()=>app.db.event(&id,"stopped",json!({})),
-            result=turn(&app,&mut session,&mut pending)=>result,
+            result=turn(&app,&mut session,&mut pending,&model)=>result,
         };
         if let Err(e) = result {
             app.rec.log("error", format!("Agent turn failed · {id}"));
@@ -562,6 +601,7 @@ async fn turn(
     app: &App,
     s: &mut Session,
     pending: &mut tokio::sync::mpsc::Receiver<String>,
+    model: &str,
 ) -> Result<()> {
     let write = s.mode != Mode::Read && (s.executor == "local" || app.remote(&s.executor)?.write);
     let tools = toolbox::definitions(write, s.executor == "local", s.web);
@@ -619,7 +659,7 @@ async fn turn(
                     other => other,
                 });
         let (body, compacted) =
-            compact::prepare(app, s, &mut messages, &tools, next, retrying).await?;
+            compact::prepare(app, model, s, &mut messages, &tools, next, retrying).await?;
         if compacted {
             counts.clear();
             // Previously visible results may only exist as excerpts now.
