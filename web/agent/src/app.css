@@ -683,6 +683,17 @@ kbd {
   right: 8px;
   pointer-events: none;
 }
+.controls:has(.loraPicker) {
+  flex-wrap: wrap;
+}
+.loraPicker select {
+  max-width: 140px;
+  text-overflow: ellipsis;
+}
+.loraPicker option {
+  background: var(--bg);
+  color: var(--fg);
+}
 .chip.active {
   background: var(--light);
   color: var(--accent);

@@ -490,6 +490,9 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
   const rows = React.useMemo(() => timeline(events, older), [events, older])
   const todos = React.useMemo(() => latestTodos(events), [events])
   const busy = !!job.status || waiting || !ready
+  const adapters = db.lora ?? []
+  const unavailable = !!opts.lora && !adapters.includes(opts.lora)
+  const canSend = !waiting && ready && (job.status || !unavailable)
   const call = (suffix, body, method) => api('sessions/' + id + suffix, body, method)
   async function poll(stale) {
     if (!id) return
@@ -567,7 +570,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
   }
   async function send() {
     const message = draft.trim()
-    if (!message || waiting || !ready) return
+    if (!message || !canSend) return
     wait(true)
     let active = id
     try {
@@ -709,6 +712,27 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
             <Globe />
             <span>{t('Web', '联网')}</span>
           </button>
+          {(adapters.length > 0 || unavailable) && (
+            <label className={'chip loraPicker' + (opts.lora ? ' active' : '')}>
+              LoRA
+              <select
+                aria-label={t('LoRA adapter', 'LoRA 适配器')}
+                title={opts.lora || db.model}
+                value={opts.lora || ''}
+                disabled={busy}
+                onChange={async (e) => {
+                  wait(true)
+                  await change({ lora: e.target.value })
+                  wait(false)
+                }}
+              >
+                <option value="">{t('Base model', '基础模型')}</option>
+                {unavailable && <option disabled value={opts.lora}>{t('Unavailable', '不可用')} · {opts.lora}</option>}
+                {adapters.map((name) => <option key={name} value={name}>{name}</option>)}
+              </select>
+              <ChevronDown />
+            </label>
+          )}
           {settingsButton}
           <div className="spacer" />
           {job.status && (
@@ -723,7 +747,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
           <button
             aria-label={job.status ? t('Steer', '引导') : t('Send', '发送')}
             className="send"
-            disabled={!draft.trim() || waiting || !ready}
+            disabled={!draft.trim() || !canSend}
             onClick={send}
           >
             {job.status ? (

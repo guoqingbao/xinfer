@@ -17,6 +17,8 @@ pub(super) struct Session {
     pub system: String,
     pub mode: Mode,
     pub thinking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora: Option<String>,
     #[serde(default = "default_compact_percent")]
     pub compact_percent: u8,
     #[serde(default = "default_max_continuous_tool_calls")]
