@@ -69,7 +69,28 @@ def parse_args(argv=None):
         help="external DFlash/DFlash2 draft model (HuggingFace id or local path)",
     )
 
+    parser.add_argument(
+        "--lora", action="append", metavar="NAME=SOURCE",
+        help="Register a PEFT adapter directory or Hugging Face ID. Repeat for multiple adapters.",
+    )
+    parser.add_argument("--lora-max-tenants", type=int, help="Maximum resident adapters (default 16)")
+    parser.add_argument("--lora-max-bytes", type=int, help="Adapter weight budget per rank (default 256 MiB)")
+    parser.add_argument("--lora-admin-dir", help="Enable idle-time management with XINFER_LORA_ADMIN_TOKEN and an in-process runner")
+    parser.add_argument("--lora-allow-base-fallback", action="store_true",
+                        help="Use the base model if any selected adapter is unknown")
+
     args = parser.parse_args(argv)
+    adapters = {}
+    for spec in args.lora or ():
+        name, _, source = spec.partition("=")
+        if not name or name.strip() != name or ":" in name or "+" in name or not source.strip():
+            parser.error("--lora expects NAME=SOURCE with a nonempty name without ':' or '+'")
+        if name in adapters:
+            parser.error(f"duplicate LoRA adapter name: {name}")
+        adapters[name] = source
+    args.lora = adapters
+    if any(limit is not None and limit < 0 for limit in (args.lora_max_tenants, args.lora_max_bytes)):
+        parser.error("LoRA limits must be nonnegative")
     if args.pd_server and (args.ui_server or args.agent):
         parser.error("--pd-server cannot be combined with --ui-server or --agent")
     if not args.agent and any(v is not None for v in (args.agent_bind, args.agent_root, args.agent_data)):
@@ -161,6 +182,11 @@ def run_server(args, control=None):
         prefill_chunk_size=args.prefill_chunk_size,
         num_speculative_tokens=args.num_speculative_tokens,
         draft_model=args.draft_model,
+        lora=args.lora,
+        lora_max_tenants=args.lora_max_tenants,
+        lora_max_bytes=args.lora_max_bytes,
+        lora_admin_dir=args.lora_admin_dir,
+        lora_allow_base_fallback=args.lora_allow_base_fallback,
     )
 
     engine = Engine(cfg, args.dtype)

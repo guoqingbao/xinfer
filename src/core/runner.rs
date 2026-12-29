@@ -266,6 +266,7 @@ pub struct CpuTqLayerCache {
 }
 
 pub struct ModelRunner {
+    pub(crate) lora: Option<crate::core::lora::Catalog>,
     pub(crate) model: Model,
     gpu_kv_cache: Arc<Mutex<GpuKvCache>>,
     cpu_kv_cache: Arc<Mutex<CpuKvCache>>,
@@ -459,6 +460,10 @@ impl ModelRunner {
             config.mtp_max_verify_tokens = max_seqs.saturating_mul(spec_tokens.saturating_add(1));
         }
 
+        let capture = econfig
+            .lora
+            .enabled()
+            .then(crate::core::lora::Capture::start);
         let model = crate::build_model!(
             model_type,
             vb,
@@ -492,6 +497,10 @@ impl ModelRunner {
                 MiniMax => MiniMaxForCausalLM,
             }
         )?;
+
+        let lora = capture
+            .map(|c| c.finish(econfig, &device, dtype))
+            .transpose()?;
 
         #[cfg(all(feature = "cuda", feature = "graph"))]
         let wrapper = crate::graph_wrapper!(
@@ -580,7 +589,10 @@ impl ModelRunner {
             econfig.kvcache_dtype = allocator.resolved_kvcache_dtype();
             config.kvcache_dtype = econfig.kvcache_dtype;
             let device_ids = econfig.device_ids.clone().unwrap_or(vec![0]);
-            match allocator.plan(&device_ids, econfig) {
+            let reserve = lora
+                .as_ref()
+                .map_or(0, |catalog| catalog.remaining_reserve(econfig));
+            match allocator.plan_with_reserve(&device_ids, econfig, reserve) {
                 Ok(_) => {
                     crate::log_info!("KVCache allocation successfully planned!");
                 }
@@ -908,6 +920,7 @@ impl ModelRunner {
         }
 
         Ok(Self {
+            lora,
             model,
             gpu_kv_cache: Arc::new(Mutex::new(gpu_kv_cache)),
             cpu_kv_cache: Arc::new(Mutex::new(cpu_kv_cache)),
@@ -1103,10 +1116,30 @@ impl ModelRunner {
 
     #[allow(unused)]
     pub fn run(&self, seqs: Seqs, is_prefill: bool) -> Result<Vec<u32>> {
+        let lora = match &self.lora {
+            Some(catalog) => match seqs {
+                Seqs::SeqRefs(rows) => catalog.enter(rows.iter().map(|s| {
+                    let tokens = if is_prefill {
+                        s.prefill_chunk_tokens(self.config.effective_prefill_chunk_size())
+                    } else {
+                        1
+                    };
+                    (&s.sampling_params, tokens)
+                }))?,
+                Seqs::DecodeVec(rows) => {
+                    catalog.enter(rows.iter().map(|s| (&s.sampling_params, 1)))?
+                }
+            },
+            None => None,
+        };
         #[cfg(feature = "nvtx")]
         nvtx::range_push!("{}", if is_prefill { "prefill" } else { "decoding" });
         #[cfg(feature = "cuda")]
-        if !is_prefill && !self.config.disable_cuda_graph && self.dflash_drafter.is_none() {
+        if lora.is_none()
+            && !is_prefill
+            && !self.config.disable_cuda_graph
+            && self.dflash_drafter.is_none()
+        {
             if let Some(logits) = self.try_single_decode(seqs)? {
                 let out = self.sample(&logits, seqs, false)?;
                 #[cfg(feature = "nvtx")]
@@ -1125,8 +1158,10 @@ impl ModelRunner {
             }
         } else {
             match &seqs {
-                Seqs::SeqRefs(seqs) => self.decode_inputs(*seqs, true)?,
-                Seqs::DecodeVec(decode_seqs) => self.decode_inputs(decode_seqs.iter(), true)?,
+                Seqs::SeqRefs(seqs) => self.decode_inputs(*seqs, lora.is_none())?,
+                Seqs::DecodeVec(decode_seqs) => {
+                    self.decode_inputs(decode_seqs.iter(), lora.is_none())?
+                }
             }
         };
 
@@ -1138,7 +1173,10 @@ impl ModelRunner {
 
         #[cfg(all(feature = "cuda", feature = "graph"))]
         {
-            if !is_prefill && self.can_replay_decode(input_ids.dim(0)?, &input_metadata) {
+            if lora.is_none()
+                && !is_prefill
+                && self.can_replay_decode(input_ids.dim(0)?, &input_metadata)
+            {
                 // Protect recurrent state through the token readback.
                 let _cache_guard = self.lock_graph_state();
                 let logits = self.decode_capturer.replay_for_sampling(
@@ -1221,6 +1259,20 @@ impl ModelRunner {
         // Keep the packed batch path intact, including per-sequence offsets.
         let mut skip = 0;
         let collect = self.dflash_drafter.as_ref().filter(|drafter| {
+            // A base row in a mixed batch may later decode alone with DFlash.
+            // Preserve its draft context across the eager steps.
+            if lora.is_some()
+                && match seqs {
+                    Seqs::SeqRefs(rows) => rows
+                        .iter()
+                        .all(|r| !r.sampling_params.lora_adapters.is_empty()),
+                    Seqs::DecodeVec(rows) => rows
+                        .iter()
+                        .all(|r| !r.sampling_params.lora_adapters.is_empty()),
+                }
+            {
+                return false;
+            }
             if !self.device.is_metal() {
                 return true;
             }
@@ -1740,11 +1792,12 @@ impl ModelRunner {
         let max_context_len = lengths.iter().copied().max().unwrap() as usize;
         let mamba_slots = self.mamba_slots(&ids, false)?;
         #[cfg(feature = "cuda")]
-        let use_cuda_graph = if mamba_slots.is_some() {
-            self.decode_capturer.is_exact_captured(length)
-        } else {
-            self.decode_capturer.is_captured(length)
-        };
+        let use_cuda_graph = (self.lora.is_none() || !crate::core::lora::active())
+            && if mamba_slots.is_some() {
+                self.decode_capturer.is_exact_captured(length)
+            } else {
+                self.decode_capturer.is_captured(length)
+            };
         #[cfg(not(feature = "cuda"))]
         let use_cuda_graph = false;
         let packed = regular_decode && use_cuda_graph;

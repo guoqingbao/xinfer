@@ -14,6 +14,7 @@ use super::{
     Usage, UsageQuery,
 };
 use crate::core::engine::{LLMEngine, StreamItem};
+
 use crate::server::parser::{BufferedFinalizeResult, StreamResult, StreamToolParser};
 use crate::tools::helpers::{
     build_invalid_tool_call_feedback, build_tool_schema_map, filter_tool_calls, log_tool_calls,
@@ -26,6 +27,7 @@ use crate::utils::guidance_grammar::{
     GrammarRequestDispatcher,
 };
 use axum::extract::{Json, Query, State};
+use axum::http::StatusCode;
 use axum::response::{sse::KeepAlive, Sse};
 use base64::Engine;
 use std::collections::HashSet;
@@ -400,6 +402,18 @@ pub async fn chat_completion(
     params.session_id = request.session_id.clone();
     params.thinking = request.thinking.clone();
     params.stop_sequences = request.stop.clone();
+    if let Some(model) = request
+        .model
+        .as_deref()
+        .filter(|_| data.econfig.lora.enabled())
+    {
+        let exposed_id =
+            super::resolve_engine_model_id(&data.econfig).unwrap_or_else(|| "default".to_string());
+        match super::resolve_lora_selection(model, &exposed_id, &data.engine.read().econfig.lora) {
+            Ok(names) => params.lora_adapters = names,
+            Err(msg) => return ChatResponder::ValidationError(msg),
+        }
+    }
     // `reasoning_effort` is the control sent by the built-in UI and by
     // OpenAI-compatible clients.  Preserve an explicit `none`: dropping it
     // would make the engine fall back to its reasoning-enabled default.
@@ -1497,6 +1511,12 @@ pub async fn create_embeddings(
     let model_name = model.unwrap_or_else(|| "default".to_string());
 
     let mut engine = data.engine.write();
+    if engine.econfig.lora.enabled()
+        && model_name.contains(':')
+        && super::resolve_engine_model_id(&engine.econfig).as_deref() != Some(&model_name)
+    {
+        return ChatResponder::ValidationError("LoRA cannot be used with embeddings".into());
+    }
     let (vectors, prompt_tokens) = match engine.embed(&inputs, embedding_type.clone()) {
         Ok(res) => res,
         Err(e) => return ChatResponder::ModelError(format!("Embedding generation failed: {e:?}")),
@@ -1552,6 +1572,113 @@ pub async fn get_usage(
         Ok(stats) => ChatResponder::Usage(stats),
         Err(e) => ChatResponder::InternalError(format!("Failed to obtain usage status {:?}", e)),
     }
+}
+
+#[derive(serde::Deserialize)]
+pub struct LoraLoadRequest {
+    name: String,
+    source: String,
+}
+#[derive(serde::Deserialize)]
+pub struct LoraUnloadRequest {
+    name: String,
+}
+
+pub async fn list_lora_adapters(State(state): State<Arc<ServerData>>) -> Json<serde_json::Value> {
+    let engine = state.engine.read();
+    let names: Vec<_> = engine
+        .econfig
+        .lora
+        .adapters
+        .iter()
+        .map(|(name, _)| name)
+        .collect();
+    Json(serde_json::json!({"adapters":names}))
+}
+
+type LoraResponse = Result<Json<serde_json::Value>, (StatusCode, String)>;
+
+fn manage_adapter(
+    state: &ServerData,
+    headers: axum::http::HeaderMap,
+    name: String,
+    source: Option<String>,
+) -> LoraResponse {
+    use crate::core::runner::RunnerType;
+    use subtle::ConstantTimeEq;
+    let token = std::env::var("XINFER_LORA_ADMIN_TOKEN").unwrap_or_default();
+    let supplied = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    if token.is_empty() || !bool::from(token.as_bytes().ct_eq(supplied.as_bytes())) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Missing or invalid bearer token".into(),
+        ));
+    }
+    // Hold admission and the runner together so no request sees a half-published catalog.
+    let mut engine = state.engine.write();
+    if !engine.is_idle() || !engine.scheduler.is_finished() {
+        return Err((StatusCode::CONFLICT, "Retry when the engine is idle".into()));
+    }
+    let runners = engine.runners.clone();
+    let mut runners = runners.write();
+    let RunnerType::Thread(runner) = &mut *runners else {
+        return Err((StatusCode::CONFLICT, "Requires an in-process runner".into()));
+    };
+    let catalog = runner
+        .lora
+        .as_mut()
+        .ok_or((StatusCode::CONFLICT, "LoRA disabled".into()))?;
+    if let Some(source) = source {
+        let invalid = || {
+            (
+                StatusCode::BAD_REQUEST,
+                "Expected a directory name under --lora-admin-dir".to_string(),
+            )
+        };
+        let root = engine
+            .econfig
+            .lora
+            .admin_dir
+            .as_ref()
+            .ok_or_else(invalid)?
+            .canonicalize()
+            .map_err(|_| invalid())?;
+        let dir = crate::core::lora::admin_source(&root, &source).ok_or_else(invalid)?;
+        let path = dir.to_str().ok_or_else(invalid)?;
+        catalog
+            .load(&name, path, &engine.econfig)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        engine
+            .econfig
+            .lora
+            .adapters
+            .push((name.clone(), path.to_owned()));
+    } else {
+        if !catalog.unload(&name) {
+            return Err((StatusCode::NOT_FOUND, "Unknown adapter".into()));
+        }
+        engine.econfig.lora.adapters.retain(|(id, _)| id != &name);
+    }
+    Ok(Json(serde_json::json!({"name":name})))
+}
+
+pub async fn load_lora_adapter(
+    State(state): State<Arc<ServerData>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<LoraLoadRequest>,
+) -> LoraResponse {
+    manage_adapter(&state, headers, req.name, Some(req.source))
+}
+pub async fn unload_lora_adapter(
+    State(state): State<Arc<ServerData>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<LoraUnloadRequest>,
+) -> LoraResponse {
+    manage_adapter(&state, headers, req.name, None)
 }
 
 #[utoipa::path(

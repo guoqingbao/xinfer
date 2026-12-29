@@ -111,18 +111,18 @@ fn summary_request(model: &str, source: &[Value], budget: usize) -> Value {
         "tool_choice":"none", "max_tokens":budget, "messages":messages})
 }
 
-async fn summarize(app: &App, source: &[Value], budget: usize) -> Result<String> {
-    let mut body = summary_request(&app.model, source, budget);
+async fn summarize(app: &App, model: &str, source: &[Value], budget: usize) -> Result<String> {
+    let mut body = summary_request(model, source, budget);
     let limit = app.limit.saturating_sub(budget + 64);
     if tokens(app, &body)? >= limit {
         // An oversized batch can exceed even the summary request's context.
         // Measure the actual framing and reduce by the measured excess.
-        body = summary_request(&app.model, &[], budget);
+        body = summary_request(model, &[], budget);
         let mut room = limit.saturating_sub(tokens(app, &body)? + 32);
         loop {
             ensure!(room >= 64, "Insufficient summary space");
             let text = evidence(&app.tokenizer, source, room)?;
-            body = summary_request(&app.model, &[json!({"role":"user","content":text})], budget);
+            body = summary_request(model, &[json!({"role":"user","content":text})], budget);
             let used = tokens(app, &body)?;
             if used < limit {
                 break;
@@ -400,6 +400,7 @@ fn continue_request(body: &mut Value) {
 
 pub(super) async fn prepare(
     app: &App,
+    model: &str,
     s: &Session,
     messages: &mut Vec<Value>,
     tools: &[Value],
@@ -407,7 +408,7 @@ pub(super) async fn prepare(
     retrying: bool,
 ) -> Result<(Value, bool)> {
     let request = |history: &[Value]| {
-        let mut body = request(&app.model, s.thinking, history, tools, next);
+        let mut body = request(model, s.thinking, history, tools, next);
         if retrying {
             continue_request(&mut body);
         }
@@ -438,7 +439,7 @@ pub(super) async fn prepare(
             job.status = "compacting".into();
             job.compacting_tokens = Some(before);
         }
-        let summary = summarize(app, plan.source, plan.budget).await;
+        let summary = summarize(app, model, plan.source, plan.budget).await;
         if let Some(job) = app.jobs.lock().get_mut(&s.id) {
             job.status = "thinking".into();
             job.compacting_tokens = None;

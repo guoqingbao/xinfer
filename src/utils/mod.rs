@@ -2325,7 +2325,9 @@ pub fn spawn_runner(
             let env = PyModule::import(py, "xinfer")
                 .and_then(|module| module.call_method0("_runner_env"))
                 .map_err(candle_core::Error::wrap)?;
-            kwargs.set_item("env", env).map_err(candle_core::Error::wrap)?;
+            kwargs
+                .set_item("env", env)
+                .map_err(candle_core::Error::wrap)?;
         }
 
         let result = subprocess

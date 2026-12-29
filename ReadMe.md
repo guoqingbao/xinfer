@@ -31,14 +31,6 @@
 
 ### 📦 Install
 
-**Windows x64 (PowerShell)**
-
-```powershell
-irm https://guoqingbao.github.io/xinfer/install.ps1 | iex
-```
-
-The [Windows installer](docs/windows.md) selects the GeForce build for GPU 0, verifies the ZIP and installs the CLI with its CUDA runtime libraries. It requires an NVIDIA driver compatible with CUDA 13 and the x64 Visual C++ Redistributable.
-
 **Linux and macOS**
 
 **Option 1 — Install DEB or Python package**
@@ -50,6 +42,14 @@ curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash
 ```bash
 npm install -g xinfer-ai --allow-scripts=xinfer-ai
 ```
+
+**Windows x64 (PowerShell)**
+
+```powershell
+irm https://guoqingbao.github.io/xinfer/install.ps1 | iex
+```
+
+The [Windows installer](docs/windows.md) selects the GeForce build for GPU 0, verifies the ZIP and installs the CLI with its CUDA runtime libraries. It requires an NVIDIA driver compatible with CUDA 13 and the x64 Visual C++ Redistributable.
 
 ---
 
@@ -409,6 +409,15 @@ xinfer --m mistralai/Ministral-3-3B --agent
 
 </details>
 
+### Select a LoRA adapter per request
+
+```bash
+xinfer --m /data/Qwen4-35B-A3B-FP8 --server \
+  --lora terse=Shockem/Qwen4-35b-A3B-Terse-Coder-LoRA
+```
+
+Set `model` to `Qwen4-35B-A3B-FP8:terse` to use the adapter, or omit `:terse` to use the base model. Repeat `--lora NAME=SOURCE` to load more adapters. Each request in a batch can select a different adapter. See [LoRA and Python examples](docs/lora.md).
+
 ---
 
 ## 📘 Build from source code
@@ -611,6 +620,7 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 | `--mcp-config` | MCP servers JSON config |
 | `--mcp-command` / `--mcp-args` | Single MCP server command + args |
 | `--num-speculative-tokens` | Speculative draft tokens per decode step. Enables **built-in MTP** on models with MTP heads (e.g. Qwen3.5). Example: `--num-speculative-tokens 3` |
+| [`--lora NAME=SOURCE`](docs/lora.md) | Register a named PEFT adapter. Repeat for multiple adapters and select each request with `BASE:NAME`. |
 | `--draft-model` | External **DFlash2** draft model (HuggingFace id or local directory). When set, uses DFlash2 instead of built-in MTP. |
 
 ### Environment Variables

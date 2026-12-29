@@ -126,6 +126,83 @@ fn chunked_prefill_compacts_rows_and_leaves_decodes_in_order() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(feature = "cuda", not(feature = "nccl")))]
+#[test]
+#[ignore = "requires a local base model and two distinct compatible PEFT adapters"]
+fn mixed_lora_batch_matches_same_shape_controls() -> Result<()> {
+    use std::time::Duration;
+    use xinfer::core::engine::{LLMEngine, GLOBAL_RT};
+    use xinfer::utils::chat_template::Message;
+
+    let mut cfg = common::build_econfig();
+    assert!(cfg.weight_path.is_some(), "set XINFER_TEST_MODEL_DIR");
+    cfg.max_num_seqs = 4;
+    cfg.max_num_parallel_reqs = 4;
+    cfg.max_tokens = Some(64);
+    cfg.cpu_mem_fold = Some(0.);
+    cfg.prefix_cache = Some(false);
+    cfg.disable_cuda_graph = true;
+    for name in ["A", "B"] {
+        let source = std::env::var(format!("XINFER_LORA_{name}"))
+            .expect("set XINFER_LORA_A and XINFER_LORA_B");
+        cfg.lora.adapters.push((name.to_owned(), source));
+    }
+    let engine = LLMEngine::new(&cfg, candle_core::DType::BF16)?;
+    assert!(engine.read().econfig.max_num_parallel_reqs >= 4);
+    let tokenizer = Arc::new(engine.read().tokenizer.clone());
+    let messages = [
+        "Write a Python function for binary search, with no explanation.",
+        "Implement an LRU cache in Python.",
+        "A function in Rust implementing a ring buffer.",
+        "Explain how to find the median of two sorted arrays, and give sample code.",
+    ]
+    .map(|prompt| vec![Message::new("user".into(), prompt.into(), 0)]);
+
+    // Enqueue all rows under one engine lock. Use identical batch shapes for
+    // controls and mixed requests because FP8 kernels can vary by batch size.
+    let run = |selection: [&str; 4]| -> Result<Vec<String>> {
+        let params = selection.map(|name| {
+            let mut p = SamplingParams::new_with_max_tokens(64);
+            p.temperature = Some(0.);
+            p.top_k = Some(1);
+            p.thinking = Some(false);
+            p.ignore_eos = true;
+            if !name.is_empty() {
+                p.lora_adapters.push(name.to_owned());
+            }
+            p
+        });
+        let rows = engine.read().preprocess(&params, &messages, &[], false)?;
+        let receivers = engine.write().generate_sync(rows, None, &None)?;
+        let results = GLOBAL_RT.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(90),
+                LLMEngine::collect_sync_results(receivers, tokenizer.clone(), None),
+            )
+            .await
+            .expect("LoRA batch stalled")
+        })?;
+        assert_eq!(results.len(), 4);
+        Ok(results.into_iter().map(|r| r.decode_output).collect())
+    };
+    let names = ["", "A", "B"];
+    let controls = [run([""; 4])?, run(["A"; 4])?, run(["B"; 4])?];
+    assert_ne!(controls[0], controls[1]);
+    assert_ne!(controls[0], controls[2]);
+    assert_ne!(controls[1], controls[2]);
+    for indices in [[1, 2, 0, 1], [2, 0, 1, 2], [0, 1, 2, 0]] {
+        let results = run(indices.map(|i| names[i]))?;
+        for (row, i) in indices.into_iter().enumerate() {
+            assert_eq!(
+                results[row], controls[i][row],
+                "row {row}, adapter {}",
+                names[i]
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "metal")]
 #[tokio::test]
 async fn mixed_requests_complete_once_across_chunks_and_idle_wakeups() -> Result<()> {

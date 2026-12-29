@@ -420,8 +420,48 @@ pub fn normalize_prefill_chunk_size(size: usize) -> usize {
     rounded.clamp(MIN_PREFILL_CHUNK_SIZE, MAX_PREFILL_CHUNK_SIZE)
 }
 
+/// Adapters are resident for the lifetime of the engine unless an operator
+/// explicitly changes the catalog while the engine is idle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoraConfig {
+    pub adapters: Vec<(String, String)>,
+    pub max_tenants: usize,
+    pub max_bytes: u64,
+    pub allow_base_fallback: bool,
+    pub admin_dir: Option<std::path::PathBuf>,
+}
+
+impl Default for LoraConfig {
+    fn default() -> Self {
+        Self {
+            adapters: Vec::new(),
+            max_tenants: 16,
+            max_bytes: 256 << 20,
+            allow_base_fallback: false,
+            admin_dir: None,
+        }
+    }
+}
+
+impl LoraConfig {
+    pub fn enabled(&self) -> bool {
+        !self.adapters.is_empty() || self.admin_dir.is_some()
+    }
+
+    pub fn validate_selection(&self, names: &[String]) -> candle_core::Result<()> {
+        for (i, name) in names.iter().enumerate() {
+            if names[..i].contains(name) || !self.adapters.iter().any(|(id, _)| id == name) {
+                candle_core::bail!("Unknown or duplicate LoRA adapter '{name}'");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(feature = "python"))]
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub struct EngineConfig {
     pub model_id: Option<String>,
     pub weight_path: Option<String>,
@@ -491,6 +531,8 @@ pub struct EngineConfig {
     /// External DFlash2 draft model (HuggingFace id or local directory).
     #[serde(default)]
     pub draft_model: Option<String>,
+    #[serde(default)]
+    pub lora: LoraConfig,
     pub enable_tool_grammar: bool,
 }
 
@@ -505,6 +547,7 @@ fn default_master_port() -> u16 {
 #[pyclass]
 #[allow(unused_variables)]
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub struct EngineConfig {
     #[pyo3(get, set)]
     pub model_id: Option<String>,
@@ -608,6 +651,8 @@ pub struct EngineConfig {
     #[pyo3(get, set)]
     #[serde(default)]
     pub draft_model: Option<String>,
+    #[serde(default)]
+    pub lora: LoraConfig,
     #[pyo3(get, set)]
     pub enable_tool_grammar: bool,
 }
@@ -628,10 +673,9 @@ impl EngineConfig {
         self.num_speculative_tokens = tokens;
         self
     }
-}
 
-#[cfg(not(feature = "python"))]
-impl EngineConfig {
+    // Shared by the CLI, EngineBuilder and the Python constructor. Keep
+    // Python-only keyword arguments in the PyO3 wrapper.
     pub fn new(
         model_id: Option<String>,
         weight_path: Option<String>,
@@ -697,7 +741,10 @@ impl EngineConfig {
             block_size: if cfg!(feature = "metal") { 32 } else { 64 },
             max_num_seqs: max_num_seqs.unwrap_or(32),
             max_num_parallel_reqs: max_num_seqs.unwrap_or(32), // placeholder; finalized after memory planning
+            #[cfg(not(feature = "python"))]
             max_num_batched_tokens: max_num_seqs.unwrap_or(32) * 1024, //placeholder
+            #[cfg(feature = "python")]
+            max_num_batched_tokens: 32768, //placeholder
             max_kv_cache_tokens: 0,
             config_model_len,
             max_model_len, //placeholder
@@ -734,6 +781,7 @@ impl EngineConfig {
             master_port,
             num_speculative_tokens,
             draft_model,
+            lora: Default::default(),
             enable_tool_grammar,
         }
     }
@@ -832,6 +880,10 @@ pub struct SamplingParams {
     /// When set, grammar constraints are deferred until after reasoning ends.
     #[serde(default)]
     pub guidance_reasoning_end_ids: Vec<u32>,
+    /// Ordered additive stack. Separate IPC variants carry these names so
+    /// existing sequence and PD wire layouts are unchanged.
+    #[serde(skip)]
+    pub lora_adapters: Vec<String>,
 }
 
 #[cfg(feature = "python")]
@@ -882,6 +934,11 @@ pub struct SamplingParams {
     /// When set, grammar constraints are deferred until after reasoning ends.
     #[serde(default)]
     pub guidance_reasoning_end_ids: Vec<u32>,
+    /// Ordered additive stack. Separate IPC variants carry these names so
+    /// existing sequence and PD wire layouts are unchanged.
+    #[serde(skip)]
+    #[pyo3(get, set)]
+    pub lora_adapters: Vec<String>,
 }
 
 #[cfg(not(feature = "python"))]
@@ -915,6 +972,7 @@ impl SamplingParams {
             grammar_json: None,
             reasoning_effort,
             guidance_reasoning_end_ids: Vec::new(),
+            lora_adapters: Vec::new(),
         }
     }
 
@@ -936,6 +994,7 @@ impl SamplingParams {
             grammar_json: None,
             reasoning_effort: None,
             guidance_reasoning_end_ids: Vec::new(),
+            lora_adapters: Vec::new(),
         }
     }
 }
@@ -959,6 +1018,7 @@ impl Default for SamplingParams {
             grammar_json: None,
             reasoning_effort: None,
             guidance_reasoning_end_ids: Vec::new(),
+            lora_adapters: Vec::new(),
         }
     }
 }

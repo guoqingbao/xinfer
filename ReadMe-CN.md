@@ -30,14 +30,6 @@
 
 ### 📦 安装
 
-**Windows x64（PowerShell）**
-
-```powershell
-irm https://guoqingbao.github.io/xinfer/install.ps1 | iex
-```
-
-[Windows 安装脚本](docs/windows.md) 根据 GPU 0 的计算能力选择对应的 GeForce 版本，校验 ZIP 后安装命令行程序和 CUDA 运行库。请先安装兼容 CUDA 13 的 NVIDIA 驱动和 x64 Visual C++ 可再发行组件。
-
 **Linux 和 macOS**
 
 **方式 1 — 安装 DEB 或 Python包**
@@ -50,6 +42,14 @@ curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash
 npm install -g xinfer-ai --allow-scripts=xinfer-ai
 ```
 install.sh 和 npm 会自动检测 GPU 的 CUDA 计算能力并下载对应的预编译二进制文件。
+
+**Windows x64（PowerShell）**
+
+```powershell
+irm https://guoqingbao.github.io/xinfer/install.ps1 | iex
+```
+
+[Windows 安装脚本](docs/windows.md) 根据 GPU 0 的计算能力选择对应的 GeForce 版本，校验 ZIP 后安装命令行程序和 CUDA 运行库。请先安装兼容 CUDA 13 的 NVIDIA 驱动和 x64 Visual C++ 可再发行组件。
 
 ---
 
@@ -405,6 +405,15 @@ xinfer --m mistralai/Ministral-3-3B --agent
 
 </details>
 
+### 按请求选择 LoRA 适配器
+
+```bash
+xinfer --m /data/Qwen4-35B-A3B-FP8 --server \
+  --lora terse=Shockem/Qwen4-35b-A3B-Terse-Coder-LoRA
+```
+
+请求中将 `model` 设为 `Qwen4-35B-A3B-FP8:terse` 即可使用适配器，去掉 `:terse` 即可使用基础模型。可重复指定 `--lora 名称=来源`，同一批次中的请求可选择不同的适配器。详见 [LoRA 与 Python 示例](docs/lora.md)。
+
 ---
 ## 📘 从源码编译安装
 
@@ -607,6 +616,7 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 | `--mcp-config` | MCP 服务器 JSON 配置 |
 | `--mcp-command` / `--mcp-args` | 单个 MCP 服务器命令及参数 |
 | `--num-speculative-tokens` | 每步推测草稿 token 数。在含 MTP 层的模型上启用**内置 MTP**，例如 `--num-speculative-tokens 3` |
+| [`--lora NAME=SOURCE`](docs/lora.md) | 注册 PEFT 适配器。可重复指定多个适配器，每个请求通过 `基础模型ID:适配器名` 选择。 |
 | `--draft-model` | 外部 **DFlash2** 草稿模型（HuggingFace ID 或本地目录）。设置后使用 DFlash2，而非内置 MTP。 |
 
 ### 环境变量

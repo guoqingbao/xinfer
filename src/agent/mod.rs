@@ -338,9 +338,20 @@ async fn state(State(app): State<App>) -> Reply {
         .iter()
         .map(|(k, j)| (k.clone(), j.status.clone()))
         .collect();
+    // Management can load or unload adapters while the workspace is open.
+    let lora: Vec<_> = app
+        .engine
+        .read()
+        .econfig
+        .lora
+        .adapters
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
     Ok(Json(
         json!({"sessions":sessions,"workspaces":workspaces,"executors":executors,"sharing":share,"jobs":jobs,
         "home":dirs::home_dir().unwrap_or_else(|| app.root.clone()).join(""),
+        "lora":lora,
         "q8_0":app.q8_0.filter(|_| app.control.cache_actions()),
         "fp8":app.fp8.as_ref().filter(|_| app.control.fp8_actions()),
         "instance":app.instance,"restored":app.restored,"managed":app.control.available(),"presets":turn::presets(),"limit":app.limit,"chat_port":app.chat_port,"model":app.model,"root":app.root}),
@@ -363,6 +374,7 @@ fn compact_percent(percent: u8) -> Result<u8> {
 
 #[derive(Deserialize)]
 struct Create {
+    lora: Option<String>,
     #[serde(default = "default_max_continuous_tool_calls")]
     max_continuous_tool_calls: NonZeroU32,
     #[serde(default = "default_compact_percent")]
@@ -377,6 +389,20 @@ struct Create {
     #[serde(default)]
     thinking: bool,
 }
+// An empty name explicitly restores the base model. Omitting the field in a
+// PATCH leaves the session selection untouched.
+fn session_adapter(app: &App, name: String) -> Result<Option<String>> {
+    if name.is_empty() {
+        return Ok(None);
+    }
+    app.engine
+        .read()
+        .econfig
+        .lora
+        .validate_selection(std::slice::from_ref(&name))?;
+    Ok(Some(name))
+}
+
 async fn create(State(app): State<App>, Json(c): Json<Create>) -> Reply {
     let compact_percent = compact_percent(c.compact_percent)?;
     let workspace = c.workspace.unwrap_or_else(|| app.root.clone());
@@ -411,6 +437,7 @@ async fn create(State(app): State<App>, Json(c): Json<Create>) -> Reply {
         executor: c.executor,
         mode: c.mode,
         thinking: c.thinking,
+        lora: session_adapter(&app, c.lora.unwrap_or_default())?,
         web: c.web,
         compact_percent,
         max_continuous_tool_calls: c.max_continuous_tool_calls,
@@ -472,6 +499,7 @@ async fn events(
 }
 #[derive(Deserialize)]
 struct Update {
+    lora: Option<String>,
     max_continuous_tool_calls: Option<NonZeroU32>,
     compact_percent: Option<u8>,
     web: Option<bool>,
@@ -489,6 +517,9 @@ async fn update(
     ensure!(!jobs.contains_key(&id), "Session running");
     let _lease = workspaces::reserve(&app.data, &id)?;
     let mut s = app.db.get(&id)?;
+    if let Some(name) = opts.lora {
+        s.lora = session_adapter(&app, name)?;
+    }
     if let Some(web) = opts.web {
         s.web = web;
     }

@@ -265,6 +265,35 @@ pub enum MessageType {
     UsableMemoryLeft(EngineConfig),
     /// shutdown subprocesses
     Shutdown,
+    // Preserve the base wire format and all existing bincode discriminants.
+    RunLoraPrefill(Vec<(Sequence, Vec<String>)>),
+    RunLoraDecode(Vec<(DecodeSequence, Vec<String>)>),
+}
+
+impl MessageType {
+    fn restore_lora(self) -> Self {
+        match self {
+            Self::RunLoraPrefill(rows) => Self::RunPrefill((
+                rows.into_iter()
+                    .map(|(mut row, names)| {
+                        row.sampling_params.lora_adapters = names;
+                        row
+                    })
+                    .collect(),
+                true,
+            )),
+            Self::RunLoraDecode(rows) => Self::RunDecode((
+                rows.into_iter()
+                    .map(|(mut row, names)| {
+                        row.sampling_params.lora_adapters = names;
+                        row
+                    })
+                    .collect(),
+                false,
+            )),
+            other => other,
+        }
+    }
 }
 
 //inter-node communication
@@ -324,7 +353,7 @@ pub fn receive_local(stream: &mut LocalStream, use_json: bool) -> std::io::Resul
     // Send acknowledgment
     stream.write_all(&[1])?;
     stream.flush()?;
-    Ok(message)
+    Ok(message.restore_lora())
 }
 
 pub fn send_and_expect_ack(
@@ -938,4 +967,36 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
     stop_flag.store(true, Ordering::Relaxed);
     crate::log_info!("Runner finished");
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod lora_tests {
+    use super::*;
+
+    #[test]
+    fn ipc_preserves_selections_and_the_base_wire_layout() {
+        let mut seq = Sequence::new(vec![1, 2, 3], 4, Default::default(), &None, -1);
+        seq.block_table.push(0);
+        let plain = bincode::serialize(&seq).unwrap();
+        let names = vec!["a".to_owned(), "b".to_owned()];
+        seq.sampling_params.lora_adapters = names.clone();
+        assert_eq!(bincode::serialize(&seq).unwrap(), plain);
+        let roundtrip = |msg: MessageType| {
+            let bytes = bincode::serialize(&msg).unwrap();
+            bincode::deserialize::<MessageType>(&bytes)
+                .unwrap()
+                .restore_lora()
+        };
+        let decode = DecodeSequence::new(&seq);
+        let prefill = roundtrip(MessageType::RunLoraPrefill(vec![(seq, names.clone())]));
+        let MessageType::RunPrefill((rows, true)) = prefill else {
+            panic!("expected prefill")
+        };
+        assert_eq!(rows[0].sampling_params.lora_adapters, names);
+        let decode = roundtrip(MessageType::RunLoraDecode(vec![(decode, names.clone())]));
+        let MessageType::RunDecode((rows, false)) = decode else {
+            panic!("expected decode")
+        };
+        assert_eq!(rows[0].sampling_params.lora_adapters, names);
+    }
 }

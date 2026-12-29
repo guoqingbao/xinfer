@@ -230,6 +230,40 @@ pub fn resolve_engine_model_id(econfig: &EngineConfig) -> Option<String> {
     None
 }
 
+/// Only interpret a suffix when the operator enabled LoRA. An exact match
+/// always identifies the base, including IDs containing a colon.
+pub fn resolve_lora_selection(
+    model: &str,
+    exposed_id: &str,
+    lora: &crate::utils::config::LoraConfig,
+) -> std::result::Result<Vec<String>, String> {
+    if !lora.enabled() || model == exposed_id || !model.contains(':') {
+        return Ok(vec![]);
+    }
+    let suffix = model
+        .strip_prefix(exposed_id)
+        .and_then(|s| s.strip_prefix(':'))
+        .ok_or_else(|| format!("Expected base model '{exposed_id}'"))?;
+    let names: Vec<_> = suffix.split('+').map(|s| s.trim().to_owned()).collect();
+    if names.len() > lora.max_tenants {
+        return Err("Adapter stack exceeds the configured limit".into());
+    }
+    if names
+        .iter()
+        .enumerate()
+        .any(|(i, n)| n.is_empty() || names[..i].contains(n))
+    {
+        return Err("Empty or duplicate adapter in LoRA selection".into());
+    }
+    if let Err(err) = lora.validate_selection(&names) {
+        if lora.allow_base_fallback {
+            return Ok(vec![]);
+        }
+        return Err(err.to_string());
+    }
+    Ok(names)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EncodingFormat {
@@ -914,6 +948,23 @@ pub struct Args {
     #[arg(long, default_value = None)]
     pub draft_model: Option<String>,
 
+    /// Register a local or Hugging Face PEFT adapter. Repeat for multiple adapters.
+    #[arg(long, value_name = "NAME=SOURCE")]
+    pub lora: Vec<String>,
+    /// Maximum resident adapters. Startup fails if exceeded.
+    #[arg(long, default_value_t = 16)]
+    pub lora_max_tenants: usize,
+    /// Maximum resident adapter weight bytes per rank.
+    #[arg(long, default_value_t = 268435456)]
+    pub lora_max_bytes: u64,
+    /// Enable idle-time adapter management from this local directory.
+    /// Requires XINFER_LORA_ADMIN_TOKEN and a single in-process runner.
+    #[arg(long)]
+    pub lora_admin_dir: Option<std::path::PathBuf>,
+    /// Serve the base model if any requested adapter name is unknown.
+    #[arg(long)]
+    pub lora_allow_base_fallback: bool,
+
     /// Enable grammar-based generation: tool grammar, structured outputs, and client constraints
     #[arg(long, default_value = "false")]
     pub enable_tool_grammar: bool,
@@ -1530,6 +1581,8 @@ pub async fn run_server(
     let has_vision = Arc::new(has_vision);
     let exposed_model_id = resolve_engine_model_id(&econfig).unwrap_or_else(|| model_name.clone());
     let exposed_max_model_len = resolved_max_model_len;
+    let catalog_engine = econfig.lora.enabled().then(|| engine.clone());
+    let admin_enabled = econfig.lora.admin_dir.is_some();
 
     let is_pd_server = if let Some(cfg) = &econfig.pd_config {
         matches!(cfg.role, PdRole::Server)
@@ -1583,29 +1636,56 @@ pub async fn run_server(
     let app = Router::new()
         .route(
             "/v1/models",
-            get(move || async move {
-                let m = if *has_vision {
-                    vec!["text", "image"]
-                } else {
-                    vec!["text", "embedding"]
-                };
-                Json(json!({
-                    "object": "list",
-                    "data": [
-                        {
-                            "id": exposed_model_id,
+            get(move || {
+                let lora_adapter_names: Vec<_> = catalog_engine
+                    .as_ref()
+                    .map(|engine| {
+                        engine
+                            .read()
+                            .econfig
+                            .lora
+                            .adapters
+                            .iter()
+                            .map(|(name, _)| name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                async move {
+                    let m = if *has_vision {
+                        vec!["text", "image"]
+                    } else {
+                        vec!["text", "embedding"]
+                    };
+                    let created = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as i64;
+                    let mut data = vec![json!({
+                        "id": exposed_model_id,
+                        "object": "model",
+                        "created": created,
+                        "owned_by": "xinfer",
+                        "permission": [],
+                        "modalities": m,
+                        "max_model_len": exposed_max_model_len,
+                    })];
+                    for adapter_name in &lora_adapter_names {
+                        data.push(json!({
+                            "id": format!("{exposed_model_id}:{adapter_name}"),
                             "object": "model",
-                            "created": std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
-                                .as_millis() as i64,
+                            "created": created,
                             "owned_by": "xinfer",
                             "permission": [],
-                            "modalities": m,
+                            "modalities": ["text"],
                             "max_model_len": exposed_max_model_len,
-                        }
-                    ]
-                }))
+                            "parent": exposed_model_id,
+                        }));
+                    }
+                    Json(json!({
+                        "object": "list",
+                        "data": data
+                    }))
+                }
             }),
         )
         .route("/v1/chat/completions", post(server::chat_completion))
@@ -1616,7 +1696,19 @@ pub async fn run_server(
             post(claude_server::count_tokens),
         )
         .route("/v1/embeddings", post(server::create_embeddings))
-        .route("/v1/usage", get(server::get_usage))
+        .route("/v1/usage", get(server::get_usage));
+    let app = if server_data.econfig.lora.enabled() {
+        app.route("/v1/lora", get(server::list_lora_adapters))
+    } else {
+        app
+    };
+    let app = if admin_enabled {
+        app.route("/v1/lora/load", post(server::load_lora_adapter))
+            .route("/v1/lora/unload", post(server::unload_lora_adapter))
+    } else {
+        app
+    };
+    let app = app
         .route("/tokenize", post(server::tokenize))
         .route("/detokenize", post(server::detokenize))
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024)) // 100MB body size limit
@@ -2395,5 +2487,28 @@ mod tests {
 
         assert_eq!(api_port, Some(8080));
         assert_eq!(api_url, None);
+    }
+
+    #[test]
+    fn adapter_selection_is_opt_in() {
+        let mut cfg = crate::utils::config::LoraConfig::default();
+        assert!(resolve_lora_selection("q:latest", "q", &cfg)
+            .unwrap()
+            .is_empty());
+        cfg.adapters = vec![("a".into(), "path".into()), ("b".into(), "path".into())];
+        assert!(resolve_lora_selection("q:tag", "q:tag", &cfg)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            resolve_lora_selection("q:tag:a+b", "q:tag", &cfg).unwrap(),
+            ["a", "b"]
+        );
+        for invalid in ["q:", "q:+a", "q:a+a", "wrong:a", "q:missing"] {
+            assert!(resolve_lora_selection(invalid, "q", &cfg).is_err());
+        }
+        cfg.allow_base_fallback = true;
+        assert!(resolve_lora_selection("q:a+unknown", "q", &cfg)
+            .unwrap()
+            .is_empty());
     }
 }

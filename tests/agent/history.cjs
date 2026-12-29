@@ -273,6 +273,40 @@ const serve = async (r) => {
     assert.equal(await group('/workspace').locator('.session').count(), 1)
     await p.locator('.workspaceSearch input').fill('')
     await group('/workspace').locator('.workspaceToggle').click()
+    const loraPicker = p.getByRole('combobox', { name: 'LoRA adapter' })
+    assert.equal(await loraPicker.count(), 0)
+    state.lora = ['terse', 'review']
+    await loraPicker.waitFor()
+    const openSession = async (i) => {
+      await group('/workspace').locator('.session').nth(i).click()
+      await p.locator('.loraPicker select:enabled').waitFor()
+    }
+    const chooseAdapter = async (value) => {
+      await Promise.all([
+        p.waitForResponse((r) => r.request().method() === 'PATCH'),
+        loraPicker.selectOption(value),
+      ])
+      await p.locator('.loraPicker select:enabled').waitFor()
+      assert.equal(await loraPicker.inputValue(), value)
+    }
+    await openSession(0)
+    assert.deepEqual(await loraPicker.locator('option').allTextContents(), ['Base model', 'terse', 'review'])
+    await chooseAdapter('terse')
+    await openSession(1)
+    assert.equal(await loraPicker.inputValue(), '')
+    await chooseAdapter('review')
+    await openSession(0)
+    assert.equal(await loraPicker.inputValue(), 'terse')
+    state.lora = ['review']
+    await loraPicker.locator('option:disabled').waitFor({ state: 'attached' })
+    await chooseAdapter('')
+    assert.deepEqual(await loraPicker.locator('option').allTextContents(), ['Base model', 'review'])
+    await openSession(1)
+    assert.equal(await loraPicker.inputValue(), 'review')
+    await chooseAdapter('')
+    state.lora = []
+    await loraPicker.waitFor({ state: 'detached' })
+    console.log('LoRA selection, session isolation and unload OK')
     await p.getByTitle('New session in /other').click()
     await p.locator('.workspaceCrumb[title="/other"]').waitFor()
     await click('.beneath .cwd')

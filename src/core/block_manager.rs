@@ -360,6 +360,15 @@ impl BlockManager {
         cache: &mut PrefixCache,
         seq: &Sequence,
     ) -> (usize, PrefixMatch) {
+        if !seq.sampling_params.lora_adapters.is_empty() {
+            return (
+                0,
+                PrefixMatch {
+                    matched_blocks: 0,
+                    last_hash: None,
+                },
+            );
+        }
         let (seed, seed_block) = seq
             .images
             .as_ref()
@@ -454,6 +463,7 @@ impl BlockManager {
         // otherwise creates no snapshot for the first tool result. Use the
         // existing warmup split to capture the last complete KV page.
         if self.mamba_prefix_enabled
+            && seq.sampling_params.lora_adapters.is_empty()
             && raw_matched_blocks == 0
             && seq.sampling_params.mcp_mode == Some(true)
             && seq.images.is_none()
@@ -519,7 +529,7 @@ impl BlockManager {
         seq: &Sequence,
         processed_tokens: usize,
     ) -> Option<u64> {
-        if !self.mamba_prefix_enabled {
+        if !self.mamba_prefix_enabled || !seq.sampling_params.lora_adapters.is_empty() {
             return None;
         }
         let Some(prefix_cache) = self.prefix_cache.as_ref() else {
@@ -667,6 +677,9 @@ impl BlockManager {
 
     // A sampled token has no KV entry until the next forward pass.
     pub(super) fn cache_computed_prefix(&mut self, seq: &Sequence, computed: usize) {
+        if !seq.sampling_params.lora_adapters.is_empty() {
+            return;
+        }
         let Some(prefix_cache) = self.prefix_cache.as_mut() else {
             return;
         };
@@ -1375,6 +1388,27 @@ mod tests {
         pool.allocate(&mut seq)?;
         assert_eq!(seq.prefix_hit_tokens, 8);
         assert_eq!(pool.get_num_free_blocks(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn adapted_requests_neither_read_nor_publish_base_prefixes() -> Result<()> {
+        let mut pool = pool(8);
+        let mut base = Sequence::new(vec![1; 9], 4, Default::default(), &None, -1);
+        pool.allocate(&mut base)?;
+        pool.cache_computed_prefix(&base, 8);
+        pool.deallocate(&base);
+        let mut adapted = Sequence::new(vec![1; 9], 4, Default::default(), &None, -1);
+        assert_eq!(pool.get_prefix_cache_match_tokens(&adapted), 8);
+        adapted.sampling_params.lora_adapters.push("a".into());
+        assert_eq!(pool.get_prefix_cache_match_tokens(&adapted), 0);
+        adapted.token_ids[0] = 2;
+        pool.allocate(&mut adapted)?;
+        assert_eq!(adapted.prefix_hit_tokens, 0);
+        pool.cache_computed_prefix(&adapted, 8);
+        pool.deallocate(&adapted);
+        let next = Sequence::new(adapted.token_ids.clone(), 4, Default::default(), &None, -1);
+        assert_eq!(pool.get_prefix_cache_match_tokens(&next), 0);
         Ok(())
     }
 

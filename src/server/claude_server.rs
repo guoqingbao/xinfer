@@ -2150,6 +2150,29 @@ pub async fn messages(
         }
     }
 
+    if data.econfig.lora.enabled() {
+        let exposed_id =
+            super::resolve_engine_model_id(&data.econfig).unwrap_or_else(|| "default".to_string());
+        match super::resolve_lora_selection(
+            &request.model,
+            &exposed_id,
+            &data.engine.read().econfig.lora,
+        ) {
+            Ok(names) => params.lora_adapters = names,
+            Err(msg) => {
+                return ClaudeResponder::Error(
+                    ClaudeErrorResponse {
+                        response_type: "error",
+                        error: ClaudeErrorBody {
+                            error_type: "invalid_request_error".to_string(),
+                            message: msg,
+                        },
+                    },
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                );
+            }
+        }
+    }
     let request_tools = request.tools.as_deref().unwrap_or_default();
     let mcp_tools = data
         .mcp_manager

@@ -5,6 +5,7 @@ import os
 import socket
 import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from xinfer import server
@@ -21,6 +22,48 @@ class ServerTests(unittest.TestCase):
         # Verify that the packaged extension accepts the arguments sent by server.py.
         return signature.bind(None, *call.args, **call.kwargs).arguments
 
+    def test_lora_arguments_reach_native_config(self):
+        args = server.parse_args([
+            "--w", "/models/base", "--lora", "code=org/code", "--lora", "review=/local/a=b",
+            "--lora-max-tenants", "3", "--lora-max-bytes", "1000000",
+            "--lora-admin-dir", "/approved", "--lora-allow-base-fallback",
+        ])
+        with patch.object(server, "Engine") as engine:
+            server.run_server(args)
+        config = engine.call_args.args[0]
+        self.assertEqual(config.lora, {"code": "org/code", "review": "/local/a=b"})
+        self.assertEqual(config.lora_max_tenants, 3)
+        self.assertEqual(config.lora_max_bytes, 1000000)
+        self.assertEqual(config.lora_admin_dir, Path("/approved"))
+        self.assertTrue(config.lora_allow_base_fallback)
+
+    def test_lora_defaults_and_per_request_selection(self):
+        from xinfer import EngineConfig, SamplingParams
+        config = EngineConfig("org/model", max_num_seqs=4)
+        self.assertEqual(config.lora, {})
+        self.assertEqual(config.lora_max_tenants, 16)
+        self.assertEqual(config.lora_max_bytes, 256 << 20)
+        self.assertFalse(config.lora_allow_base_fallback)
+        self.assertIsNone(config.lora_admin_dir)
+        self.assertEqual(config.device_ids, [0])
+        self.assertEqual(config.max_num_batched_tokens, 32768)
+        config.add_lora("code", "org/code")
+        with self.assertRaises(ValueError):
+            config.add_lora("code", "/duplicate")
+        with self.assertRaises(ValueError):
+            EngineConfig(lora={"bad+name": "/adapter"})
+        base = SamplingParams(0.0, 32)
+        stack = SamplingParams(lora_adapters=["code", "review"])
+        self.assertEqual(stack.lora_adapters, ["code", "review"])
+        self.assertEqual(base.lora_adapters, [])
+        self.assertEqual(EngineConfig().lora, {})
+
+    def test_invalid_lora_flags(self):
+        for flags in (["--lora", "incomplete"], ["--lora", "a="], ["--lora", "a:b=dir"],
+                      ["--lora", "a=one", "--lora", "a=two"], ["--lora-max-bytes", "-1"]):
+            with self.subTest(flags=flags), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                server.parse_args(flags)
+
     def test_agent(self):
         args = self.launch(
             "--agent", "--port", "9000", "--host", "127.0.0.1",
@@ -35,7 +78,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(args["agent_data"], "/data")
 
     def test_server_defaults(self):
-        for flags in ([], ["--ui-server"], ["--agent"]):
+        for flags in ([], ["--ui-server"], ["--agent"], ["--lora", "terse=/models/terse"]):
             args = self.launch(*flags)
             self.assertEqual(args["agent"], "--agent" in flags)
             self.assertEqual(args["with_ui_server"], "--ui-server" in flags)

@@ -400,12 +400,16 @@ fn switched_args(args: &[String], path: &Path, devices: &[usize]) -> Result<Vec<
             | "--num-speculative-tokens"
             | "--yarn-scaling-factor"
             | "--kvcache-dtype"
+            | "--lora"
+            | "--lora-admin-dir"
+            | "--lora-max-tenants"
+            | "--lora-max-bytes"
             | "--tool-prompt" => {
                 if !arg.contains('=') {
                     iter.next();
                 }
             }
-            "--cpu" => {}
+            "--cpu" | "--lora-allow-base-fallback" => {}
             _ => next.push(arg.clone()),
         }
     }
@@ -606,6 +610,18 @@ fn cache_restart_only_changes_the_kv_argument() {
     let mut explicit = base.clone();
     explicit.insert(1, "--kvcache-dtype=auto".into());
     assert_eq!(with_q8_0(&explicit, true), on);
+}
+
+#[test]
+fn lora_is_preserved_on_cache_restart_but_removed_on_model_switch() -> Result<()> {
+    let args = "--agent --m old --lora a=/one --lora=b=/two --lora-max-bytes 123 --lora-admin-dir=/models --lora-allow-base-fallback --lora-max-tenants=2"
+        .split_whitespace().map(String::from).collect::<Vec<_>>();
+    assert_eq!(with_cache(&args, KvCacheDtype::Fp8, true)[1..], args);
+    assert_eq!(
+        switched_args(&args, Path::new("new"), &[0])?,
+        ["--m=new", "--d=0", "--agent"]
+    );
+    Ok(())
 }
 
 #[test]
