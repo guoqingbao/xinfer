@@ -30,7 +30,15 @@
 
 ### 📦 安装
 
-**WSL2** — 请在 WSL 中使用 Linux 版本。若遇到 `CUDA_ERROR_NO_DEVICE`，请先在 WSL 中运行 `nvidia-smi`。NCCL 运行库使用 `libnccl.so.2`，无需创建 `libnccl.so.12` 软链接。可用 `export HF_ENDPOINT=https://hf-mirror.com` 设置镜像。详见 [WSL2 配置与排错](docs/wsl.md)。
+**Windows x64（PowerShell）**
+
+```powershell
+irm https://guoqingbao.github.io/xinfer/install.ps1 | iex
+```
+
+[Windows 安装脚本](docs/windows.md) 根据 GPU 0 的计算能力选择对应的 GeForce 版本，校验 ZIP 后安装命令行程序和 CUDA 运行库。请先安装兼容 CUDA 13 的 NVIDIA 驱动和 x64 Visual C++ 可再发行组件。
+
+**Linux 和 macOS**
 
 **方式 1 — 安装 DEB 或 Python包**
 ```bash

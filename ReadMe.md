@@ -31,7 +31,15 @@
 
 ### 📦 Install
 
-**WSL2** — Use the Linux build inside WSL. See [WSL2 setup and troubleshooting](docs/wsl.md) for CUDA driver discovery, `libnccl.so.2` and `HF_ENDPOINT`.
+**Windows x64 (PowerShell)**
+
+```powershell
+irm https://guoqingbao.github.io/xinfer/install.ps1 | iex
+```
+
+The [Windows installer](docs/windows.md) selects the GeForce build for GPU 0, verifies the ZIP and installs the CLI with its CUDA runtime libraries. It requires an NVIDIA driver compatible with CUDA 13 and the x64 Visual C++ Redistributable.
+
+**Linux and macOS**
 
 **Option 1 — Install DEB or Python package**
 ```bash

@@ -103,6 +103,10 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  windows:
+    needs: validate
+    uses: ./.github/workflows/windows.yml
+
   metal:
     name: metal-darwin-arm64
     runs-on: macos-latest
@@ -147,7 +151,7 @@ jobs:
   checksums:
     name: checksums
     runs-on: ubuntu-latest
-    needs: [validate, cuda, metal]
+    needs: [validate, cuda, metal, windows]
     permissions:
       contents: write
     steps:
@@ -164,7 +168,7 @@ jobs:
         run: |
           cd dist
           bash "$GITHUB_WORKSPACE/.github/scripts/verify-release.sh"
-          find . -type f \( -name "*.tar.gz" -o -name "*.deb" -o -name "*.whl" \) \
+          find . -type f \( -name "*.tar.gz" -o -name "*.deb" -o -name "*.zip" -o -name "*.whl" \) \
             -exec sha256sum {} + > SHA256SUMS
           cat SHA256SUMS
 
@@ -186,6 +190,7 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.deb
+            dist/*.zip
             dist/wheels/*.whl
             dist/SHA256SUMS
 
@@ -218,7 +223,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          sparse-checkout: paged
+          sparse-checkout: |
+            paged
+            .github/scripts
 
       - uses: actions/download-artifact@v8
         with:
@@ -271,6 +278,10 @@ jobs:
           cp -r paged/* site/
           sed -i "s|XINFER_VER = '[^']*'|XINFER_VER = '${VERSION}'|" site/assets/js/main.js
           sed -i "s|XINFER_VER='[^']*'|XINFER_VER='${VERSION}'|" site/mobile/index.html
+
+          # Publish the native Windows installer for this release.
+          sed -e "s|__VERSION__|${VERSION}|g" -e "s|__REPO__|${REPO}|g" \
+            .github/scripts/install.ps1 > site/install.ps1
 
           # Auto-detect install script
           cat > site/install.sh << 'SCRIPT'
