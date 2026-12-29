@@ -2381,6 +2381,21 @@ pub fn is_no_cuda_graph_supprt(architectures: String) -> bool {
     black_list.contains(&architectures.as_str())
 }
 
+pub(crate) fn get_arch_rope_for_format(
+    tokenizer: &Tokenizer,
+    architecture: String,
+    is_gguf: bool,
+) -> Result<(ModelType, String, bool)> {
+    let (model, template, default_interleaved) = get_arch_rope(tokenizer, architecture)?;
+    // These GGUF converters permute Q/K weights into adjacent rotary pairs.
+    // The canonical architecture name alone cannot distinguish the two layouts.
+    let interleaved = match model {
+        ModelType::MuseGlimmer | ModelType::Mistral3VL => is_gguf,
+        _ => default_interleaved,
+    };
+    Ok((model, template, interleaved))
+}
+
 pub fn get_arch_rope(
     tokenizer: &Tokenizer,
     architectures: String,
@@ -2918,6 +2933,19 @@ mod tests {
 
     fn empty_tokenizer() -> Tokenizer {
         Tokenizer::new(BPE::default())
+    }
+
+    #[test]
+    fn mistral3_and_muse_use_interleaved_rope_only_for_gguf() {
+        let tokenizer = empty_tokenizer();
+        for name in ["mistral3", "muse-glimmer"] {
+            let arch = super::canonical_gguf_arch(name);
+            for gguf in [false, true] {
+                let (_, _, interleaved) =
+                    super::get_arch_rope_for_format(&tokenizer, arch.clone(), gguf).unwrap();
+                assert_eq!(interleaved, gguf, "{arch}, gguf={gguf}");
+            }
+        }
     }
 
     #[test]
