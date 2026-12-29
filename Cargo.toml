@@ -27,7 +27,6 @@ subtle = "2"
 candle-core = { git = "https://github.com/guoqingbao/candle.git", version = "0.8.3", rev = "5c80a34" }
 candle-nn = { git = "https://github.com/guoqingbao/candle.git", version = "0.8.3", rev = "5c80a34" }
 serde = { version = "1.0.190", features = ["serde_derive"] }
-tokenizers = {version = "0.21.2", features = ["http"] }
 hf-hub = "0.4.1"
 anyhow = "1.0.75"
 itertools = "0.13.0"
@@ -106,6 +105,14 @@ metal-kernels = ["metal", "attention-rs/metal-paged-bf16"]
 metal-graph = ["metal-kernels", "attention-rs/metal-graph"]
 python = ["pyo3"]
 nvtx = ["dep:nvtx"]
+
+# esaxx-rs forces /MT in its optional C++ unigram trainer. Use its Rust
+# implementation on MSVC so the trainer does not conflict with the /MD CUDA objects.
+[target.'cfg(target_env = "msvc")'.dependencies]
+tokenizers = { version = "0.21.2", default-features = false, features = ["http", "onig", "progressbar"] }
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tokenizers = { version = "0.21.2", features = ["http"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 openssl-sys = { version = "0.9", features = ["vendored"] }
