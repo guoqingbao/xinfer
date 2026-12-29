@@ -58,6 +58,11 @@ impl MlpGraph {
         gate: &MergedParallelColumnLinear,
         down: &TensorParallelRowLinear,
     ) -> Option<MutexGuard<'_, SwiGluGraph>> {
+        // Captured projections contain only the base weights. Skip both
+        // capture and replay when even one row selects an adapter.
+        if crate::core::lora::active() {
+            return None;
+        }
         let shape = xs.dims2().ok()?;
         if !matches!(shape.0, 1..=8) || !xs.is_contiguous() || !xs.device().is_metal() {
             return None;
@@ -144,6 +149,14 @@ fn capture_only_during_warmup_and_replay_only_matching_shapes() -> candle_core::
             assert!(graphs.get(&x, &gate, &down).is_some());
             assert!(graphs.get(&x, &gate, &down).is_some());
             assert_eq!(CaptureScope::captured(), 1);
+        }
+        assert!(graphs.get(&x, &gate, &down).is_some());
+        if !quant {
+            let _mixed = crate::core::lora_tests::mixed_batch(&dev)?;
+            assert!(graphs.get(&x, &gate, &down).is_none());
+            let _capture = CaptureScope::enter();
+            assert!(MlpGraph::default().get(&x, &gate, &down).is_none());
+            assert_eq!(CaptureScope::captured(), 0);
         }
         assert!(graphs.get(&x, &gate, &down).is_some());
         assert!(graphs

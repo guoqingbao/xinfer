@@ -4,8 +4,6 @@ use std::{net::TcpListener, process::Command};
 
 #[test]
 fn api_bind_address_is_consistent_across_launch_modes() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port().to_string();
     for (flags, expected) in [
         (&[][..], "0.0.0.0"),
         (&["--server"], "0.0.0.0"),
@@ -14,8 +12,12 @@ fn api_bind_address_is_consistent_across_launch_modes() {
         (&["--agent"], "0.0.0.0"),
         (&["--agent", "--server", "127.0.0.1"], "127.0.0.1"),
     ] {
+        // On macOS a loopback listener can coexist with a wildcard bind.
+        // Occupy exactly the address under test and keep the probe offline.
+        let listener = TcpListener::bind((expected, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
         let output = Command::new(env!("CARGO_BIN_EXE_xinfer"))
-            .args(["--m", "test", "--port", &port])
+            .args(["--m", ".", "--port", &port])
             .args(flags)
             .output()
             .unwrap();

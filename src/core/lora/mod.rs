@@ -27,6 +27,7 @@ thread_local! {
     static ACTIVE: RefCell<Option<Batch>> = const { RefCell::new(None) };
 }
 
+#[cfg(any(test, feature = "cuda", feature = "metal-graph"))]
 pub(crate) fn active() -> bool {
     ACTIVE.with(|slot| slot.borrow().is_some())
 }
@@ -40,10 +41,17 @@ impl Capture {
         Self
     }
 
-    pub fn finish(self, cfg: &EngineConfig, device: &Device, dtype: DType) -> Result<Catalog> {
+    pub fn finish(
+        self,
+        cfg: &EngineConfig,
+        device: &Device,
+        dtype: DType,
+        interleaved_head_dim: Option<usize>,
+    ) -> Result<Catalog> {
         let sites = BUILD.with(|s| s.take()).unwrap_or_default();
         let mut catalog = Catalog {
             sites,
+            interleaved_head_dim,
             device: device.clone(),
             dtype,
             adapters: HashMap::new(),
@@ -79,6 +87,22 @@ fn canonical(path: &str) -> &str {
     path
 }
 
+/// GGUF stores standard projections directly under blk.N. Restore the
+/// logical module only for runtime sites, keeping PEFT target validation strict.
+fn site_key(path: &str, leaf: &str) -> Option<String> {
+    if let Some(block) = path.strip_prefix("blk.") {
+        let layer = block.parse::<usize>().ok()?;
+        let module = match leaf {
+            "q_proj" | "k_proj" | "v_proj" | "o_proj" => "self_attn",
+            "gate_proj" | "up_proj" | "down_proj" => "mlp",
+            "in_proj_qkv" | "in_proj_z" | "in_proj_b" | "in_proj_a" | "out_proj" => "linear_attn",
+            _ => return None,
+        };
+        return Some(format!("{layer}.{module}.{leaf}"));
+    }
+    Some(format!("{}.{leaf}", canonical(path)))
+}
+
 impl Site {
     pub fn new(path: &str, leaf: &str, input: usize, output: usize, shard: Shard) -> Option<Self> {
         Self::packed(path, leaf, input, &[output], shard)
@@ -94,7 +118,7 @@ impl Site {
         BUILD.with(|cell| {
             let mut table = cell.borrow_mut();
             let sites = table.as_mut()?;
-            let key = format!("{}.{leaf}", canonical(path));
+            let key = site_key(path, leaf)?;
             let site = Self(sites.len());
             let world = shard.world_size.max(1);
             let mut offset = 0;
@@ -160,6 +184,7 @@ struct Adapter {
 
 pub(crate) struct Catalog {
     sites: Sites,
+    interleaved_head_dim: Option<usize>,
     device: Device,
     dtype: DType,
     adapters: HashMap<String, Arc<Adapter>>,

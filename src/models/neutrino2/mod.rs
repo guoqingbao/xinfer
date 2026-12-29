@@ -118,6 +118,7 @@ pub struct Neutrino2 {
     embed_norm: Tensor,
     out_norm: Tensor,
     final_query: Tensor,
+    #[cfg(feature = "cuda")]
     graph_history: Tensor,
     state: Mutex<HashMap<usize, (usize, Tensor)>>,
 }
@@ -269,6 +270,7 @@ impl Neutrino2 {
     }
     // Capture and eager execution share every layer. The replay buffer has
     // a fixed address. Sequence history is committed only on successful enqueue.
+    #[cfg(feature = "cuda")]
     pub(crate) fn replay_decode(
         &self,
         meta: &InputMetadata,
@@ -360,6 +362,7 @@ impl Neutrino2 {
         meta: &InputMetadata,
         hidden: bool,
     ) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
         if !meta.is_prefill && meta.sequence_ids.is_none() {
             let (Some(cache), Some(tables), Some(lengths)) = (
                 caches,

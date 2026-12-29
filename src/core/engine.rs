@@ -290,12 +290,8 @@ impl LLMEngine {
         let use_runner = false;
 
         if econfig.lora.enabled() {
-            if cfg!(feature = "metal-graph")
-                || is_gguf
-                || econfig.pd_config.is_some()
-                || econfig.num_nodes > 1
-            {
-                candle_core::bail!("LoRA requires single-node, non-PD serving with safetensors weights and no Metal graphs");
+            if econfig.pd_config.is_some() || econfig.num_nodes > 1 {
+                candle_core::bail!("LoRA requires single-node, non-PD serving");
             }
             if let Some(dir) = &econfig.lora.admin_dir {
                 if use_runner

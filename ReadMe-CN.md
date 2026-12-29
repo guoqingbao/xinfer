@@ -175,7 +175,7 @@ XINFER_MOE_OFFLOAD=0.2 xinfer \
 * ✅ Qwen3.8-Next 系列
 * ✅ Qwen4（Dense/MoE系列、27B、35B, QSA 注意力和 PLE）
 * ✅ **腾讯混元 Hy4.1 Flash**（文本和图像，支持 BF16 Safetensors、稀疏 MLA 和 Engram 嵌入表内存映射）
-* ✅ [Neutrino-2](docs/neutrino2.md)（文本生成，原生 FERMV510 权重）
+* ✅ [Neutrino-2](docs/neutrino2.md)（CUDA 和 Metal，使用原生 FERMV510 服务端权重进行文本生成）
 * ✅ Muse-Glimmer-1.5-30B（文本和图像，支持 Safetensors 和 GGUF）
 * ✅ Mistral v1、v2
 * ✅ Mistral-3-VL Reasoning（3B、8B、14B、多模态）

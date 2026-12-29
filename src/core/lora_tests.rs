@@ -50,6 +50,75 @@ fn select(names: &[&str]) -> SamplingParams {
 }
 
 #[test]
+fn gguf_blocks_match_only_corresponding_peft_projections() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let a = Tensor::new(&[[1f32]], &Device::Cpu)?;
+    let b = Tensor::new(&[[2f32]], &Device::Cpu)?;
+    let targets = [
+        ("0.linear_attn.out_proj", &a, &b),
+        ("0.mlp.down_proj", &a, &b),
+        ("3.self_attn.o_proj", &a, &b),
+    ];
+    let mut cfg = EngineConfig::default();
+    cfg.lora
+        .adapters
+        .push(("test".into(), fixture.save("test", 1, &targets)?));
+    let capture = Capture::start();
+    let register = |path, leaf| Site::new(path, leaf, 1, 1, shard(1, 0, 1));
+    let sites = [
+        register("blk.0", "out_proj").unwrap(),
+        register("blk.0", "down_proj").unwrap(),
+        register("blk.3", "o_proj").unwrap(),
+    ];
+    let other = register("blk.1", "down_proj").unwrap();
+    assert!(register("blk.0.expert", "down_proj").is_none());
+    let catalog = capture.finish(&cfg, &Device::Cpu, DType::F32, None)?;
+    let params = select(&["test"]);
+    let _guard = catalog.enter([(&params, 1)].into_iter())?.unwrap();
+    for site in sites {
+        assert_eq!(site.apply(&a, a.clone())?.to_vec2::<f32>()?, [[3.]]);
+    }
+    assert_eq!(other.apply(&a, a.clone())?.id(), a.id());
+    Ok(())
+}
+
+#[test]
+fn gguf_interleaves_only_qk_rows_within_each_rotary_head() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let a = Tensor::new(&[[1f32]], &Device::Cpu)?;
+    let b = Tensor::arange(0f32, 8., &Device::Cpu)?.reshape((8, 1))?;
+    let targets = [
+        ("0.self_attn.q_proj", &a, &b),
+        ("0.self_attn.k_proj", &a, &b),
+        ("0.self_attn.v_proj", &a, &b),
+    ];
+    let mut cfg = EngineConfig::default();
+    cfg.lora
+        .adapters
+        .push(("test".into(), fixture.save("test", 1, &targets)?));
+    for dim in [None, Some(4)] {
+        let capture = Capture::start();
+        let [q, k, v] = ["q_proj", "k_proj", "v_proj"]
+            .map(|leaf| Site::new("blk.0", leaf, 1, 8, shard(0, 0, 1)).unwrap());
+        let catalog = capture.finish(&cfg, &Device::Cpu, DType::F32, dim)?;
+        let params = select(&["test"]);
+        let _guard = catalog.enter([(&params, 1)].into_iter())?.unwrap();
+        let output = |site: Site| -> Result<Vec<f32>> {
+            site.apply(&a, Tensor::zeros((1, 8), DType::F32, &Device::Cpu)?)?
+                .flatten_all()?
+                .to_vec1()
+        };
+        let original = [0., 1., 2., 3., 4., 5., 6., 7.];
+        let paired = [0., 2., 1., 3., 4., 6., 5., 7.];
+        let expected = if dim.is_some() { paired } else { original };
+        assert_eq!(output(q)?, expected);
+        assert_eq!(output(k)?, expected);
+        assert_eq!(output(v)?, original);
+    }
+    Ok(())
+}
+
+#[test]
 fn mixed_chunks_and_stacks_preserve_base_rows() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut cfg = EngineConfig::default();
@@ -62,7 +131,7 @@ fn mixed_chunks_and_stacks_preserve_base_rows() -> Result<()> {
     ];
     let capture = Capture::start();
     let site = Site::new("model.layers.3.mlp", "down_proj", 2, 3, shard(1, 0, 1)).unwrap();
-    let mut catalog = capture.finish(&cfg, &Device::Cpu, DType::F32)?;
+    let mut catalog = capture.finish(&cfg, &Device::Cpu, DType::F32, None)?;
     let (base, a, b, stack) = (
         select(&[]),
         select(&["a"]),
@@ -136,7 +205,7 @@ fn packed_column_and_row_parallel_shards() -> Result<()> {
     )
     .unwrap();
     let row = Site::new("model.layers.1.mlp", "down_proj", 4, 8, shard(1, 1, 2)).unwrap();
-    let catalog = capture.finish(&cfg, &Device::Cpu, DType::F32)?;
+    let catalog = capture.finish(&cfg, &Device::Cpu, DType::F32, None)?;
     let params = select(&["tp"]);
     let _guard = catalog.enter([(&params, 1)].into_iter())?;
     let apply = |site: Site, input: Tensor, width| {
@@ -169,7 +238,7 @@ fn validate_checkpoint_before_publication() -> Result<()> {
     let mut cfg = EngineConfig::default();
     cfg.lora.admin_dir = Some(fixture.0.clone());
     cfg.lora.max_bytes = 20;
-    let mut catalog = capture.finish(&cfg, &Device::Cpu, DType::F32)?;
+    let mut catalog = capture.finish(&cfg, &Device::Cpu, DType::F32, None)?;
     let a = Tensor::ones((1, 2), DType::F32, &Device::Cpu)?;
     let b = Tensor::ones((3, 1), DType::F32, &Device::Cpu)?;
     let key = "1.self_attn.q_proj";
@@ -209,4 +278,21 @@ fn validate_checkpoint_before_publication() -> Result<()> {
         assert!(admin_source(&fixture.0, "outside").is_none());
     }
     Ok(())
+}
+
+/// Exercise graph eligibility with a real rank-one PEFT selection.
+#[cfg(feature = "metal-graph")]
+pub(crate) fn mixed_batch(dev: &Device) -> Result<super::lora::Guard> {
+    let fixture = Fixture::new()?;
+    let mut cfg = EngineConfig::default();
+    let a = Tensor::ones((1, 768), DType::F32, &Device::Cpu)?;
+    let b = Tensor::ones((512, 1), DType::F32, &Device::Cpu)?;
+    let source = fixture.save("a", 1, &[("0.mlp.down_proj", &a, &b)])?;
+    cfg.lora.adapters.push(("a".into(), source));
+    let capture = Capture::start();
+    Site::new("model.layers.0.mlp", "down_proj", 768, 512, shard(1, 0, 1)).unwrap();
+    let catalog = capture.finish(&cfg, dev, DType::BF16, None)?;
+    Ok(catalog
+        .enter([(&select(&[]), 7), (&select(&["a"]), 1)].into_iter())?
+        .unwrap())
 }

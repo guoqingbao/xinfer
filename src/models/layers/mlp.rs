@@ -721,9 +721,10 @@ impl MLP {
         // ran `silu(gate) * up` (two more launches); the fused kernel reads the
         // packed output in place.  BF16/F16/F32 are supported by the CUDA and
         // Metal kernels. Clipped activations use separate projections below.
-        if !self
+        let adapted = self
             .lora
-            .is_some_and(|[gate, up, _]| gate.selected() || up.selected())
+            .filter(|[gate, up, _]| gate.selected() || up.selected());
+        if (adapted.is_none() || xs.device().is_metal())
             && self.swiglu_limit <= 0.0
             && matches!(self.activation, Activation::Silu)
             && matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32)
@@ -731,6 +732,16 @@ impl MLP {
             if let GateUpProjection::Packed(gate_up_proj) = &self.gate_up_proj {
                 if let Some((packed, splits)) = gate_up_proj.forward_packed(xs)? {
                     if splits.len() == 2 && splits[0] == splits[1] {
+                        // Metal rounds only after the fused multiply. Keep that
+                        // rounding for base rows sharing a batch with LoRA.
+                        let packed = if let Some([gate, up, _]) = adapted {
+                            let width = splits[0];
+                            let g = gate.apply(xs, packed.narrow(1, 0, width)?)?;
+                            let u = up.apply(xs, packed.narrow(1, width, width)?)?;
+                            Tensor::cat(&[g, u], 1)?
+                        } else {
+                            packed
+                        };
                         let activated =
                             attention_rs::silu_and_mul::silu_and_mul(&packed, splits[0])?;
                         return self

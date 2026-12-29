@@ -1,4 +1,4 @@
-"""Opt-in GPU test for Qwen4 with the Shockem adapter named 'terse'.
+"""Opt-in GPU test with the first adapter named 'terse'.
 
 Start the server as documented in docs/lora.md. No model downloads or server
 changes are made by this test. Run against an idle server with greedy sampling.
@@ -24,7 +24,7 @@ def request(path, body=None):
         return json.load(response)
 
 
-@unittest.skipUnless(URL, "set XINFER_LORA_TEST_URL to run against Qwen4")
+@unittest.skipUnless(URL, "set XINFER_LORA_TEST_URL to run against a LoRA server")
 class LoraServingTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -53,7 +53,10 @@ class LoraServingTest(unittest.TestCase):
     def test_concurrent_adapter_selection(self):
         first, second = self.adapter, f"{self.base}:{SECOND}"
         self.assertEqual(self.models[second]["parent"], self.base)
-        prompt = "Write a Python function for binary search, with no explanation."
+        prompt = os.environ.get(
+            "XINFER_LORA_TEST_PROMPT",
+            "Write a Python function for binary search, with no explanation.",
+        )
         start = Barrier(4, timeout=10)
 
         def submit(name):

@@ -68,15 +68,17 @@ The loader reads `adapter_config.json` and `adapter_model.safetensors` or its sh
 
 The runtime adds `(X Aᵀ) Bᵀ` scaled by `lora_alpha / r`, or `lora_alpha / sqrt(r)` for rsLoRA. It supports per-module `rank_pattern` and `alpha_pattern` entries. Ambiguous matches fail. Packed base projections still accept individual PEFT targets. Tensor parallelism splits the adapter along the base projection's shard boundaries.
 
-Adapters are for text generation on single-node safetensors models. Embedding requests and image inputs cannot use adapters. Expert weights, absorbed MLA, embedding tables, LM heads, DoRA, saved full modules, GGUF, PD disaggregation, multi-node serving and Metal graphs are unsupported. An unsupported weight rejects the whole adapter.
+Adapters support single-node text generation with safetensors or GGUF base weights. Compatibility depends on the projections the model exposes. For example, a Qwen4 MoE adapter can target the attention and DeltaNet projections listed above. The same checks apply to non-Qwen models. For a GGUF base, supply a standard PEFT safetensors adapter trained on the corresponding checkpoint. xInfer maps GGUF blocks to PEFT layer paths and interleaves query and key rows when required by the base model's rotary layout.
 
-Adapted sequences bypass both reads and writes of prefix KV and recurrent snapshots. Batches containing an adapted row run eager prefill and decode with ordinary sampling. CUDA graph replay and MTP or DFlash speculative decode remain available for base-only batches. Eager decode may be slower and can produce different rounding near a token tie. A mixed batch pays this cost even for its base rows. Grouping similar requests reduces the number of matrix multiplications.
+Embedding requests, image inputs, expert weights, absorbed MLA, embedding tables, LM heads, DoRA, saved full modules, PD disaggregation and multi-node serving are unsupported. An unsupported weight rejects the whole adapter.
+
+Adapted sequences bypass both reads and writes of prefix KV and recurrent snapshots. Batches containing an adapted row run eager prefill and decode with ordinary sampling. Base-only batches remain eligible for CUDA graph replay, Metal MLP graphs and MTP or DFlash speculative decode. Eager decode may be slower and can produce different rounding near a token tie. A mixed batch pays this cost even for its base rows. Grouping similar requests reduces the number of matrix multiplications.
 
 Startup loads all adapters before KV cache planning. The defaults are 16 adapters (`--lora-max-tenants`) and 268435456 bytes of resident adapter weights per rank (`--lora-max-bytes`). Both are hard limits. No automatic eviction or CPU swapping occurs. Leave headroom for activations and temporary workspaces.
 
 ## Optional runtime management
 
-Fixed startup adapters need no management endpoint. `GET /v1/lora` lists names when enabled. For runtime changes use an in-process runner (a `cuda` build without `nccl`), set a private `XINFER_LORA_ADMIN_TOKEN`, and pass `--lora-admin-dir /srv/adapters`. This reserves the unused adapter budget before KV planning. Keep the root and its contents under operator control. Restrict access to the listener and use TLS when sending the bearer token over a network.
+Fixed startup adapters need no management endpoint. `GET /v1/lora` lists names when enabled. For runtime changes use an in-process runner (Metal or CUDA without `nccl`), set a private `XINFER_LORA_ADMIN_TOKEN`, and pass `--lora-admin-dir /srv/adapters`. This reserves the unused adapter budget before KV planning. Keep the root and its contents under operator control. Restrict access to the listener and use TLS when sending the bearer token over a network.
 
 ```sh
 # Load /srv/adapters/release-1, then remove it.
@@ -91,6 +93,46 @@ curl http://127.0.0.1:8000/v1/lora/unload \
 Management accepts only direct local child directories. Calls require an idle engine (HTTP 409 if busy) and block new admissions during the change. Successful changes update discovery and routing together. Unload before reusing a name. Changes last until restart.
 
 ## Verification
+
+### Apple Silicon
+
+Build and run the following server with two rank-eight Qwen3 adapters. The first run can download the base and adapters. Use local directories in place of the repository IDs for offline use.
+
+```sh
+cargo build --release --features metal
+./target/release/xinfer --m Qwen/Qwen3-0.6B --server 127.0.0.1:8000 \
+  --max-model-len 1024 --max-num-seqs 4 --disable-reasoning \
+  --lora terse=vllm/self_cognition_Alice --lora review=vllm/self_cognition_Bob
+```
+
+In another terminal, use a prompt that distinguishes these adapters. The test compares concurrent requests against single-adapter controls and checks invalid selections and base isolation.
+
+```sh
+NO_PROXY=127.0.0.1 XINFER_LORA_TEST_URL=http://127.0.0.1:8000/v1 \
+  XINFER_LORA_TEST_SECOND=review XINFER_LORA_TEST_PROMPT='Who are you?' \
+  python3 tests/test_lora_serving.py
+```
+
+For Qwen3.5, the following test uses local snapshot directories for `mlx-community/Qwen3.5-0.8B-nvfp4`, `G1lollipop/Qwen3.5-0.8B-GSM8K-SFT-LoRA` and `delimitter/qwen3.5-0.8b-synoema-tools-v1`. The first adapter also targets all five Gated DeltaNet projections. Each of the four batch positions runs the base model and both adapters, with matching homogeneous batches as controls.
+
+```sh
+XINFER_TEST_MODEL_DIR=/data/Qwen3.5-0.8B-nvfp4 \
+XINFER_LORA_A=/data/gsm8k XINFER_LORA_B=/data/synoema \
+cargo test --release --locked --features metal --test batch_inference mixed_lora_batch -- --ignored
+```
+
+For a 4B Agent on Metal, point `--m` at the directory containing `Qwen3.5-4B-Q3_K_M.gguf` from `unsloth/Qwen3.5-4B-GGUF`. Set `LAN_IP` to the address of a trusted network interface. Choose an adapter per Agent session or use a composite API model ID such as `Qwen3.5-4B:Terse`.
+
+```sh
+./target/release/xinfer --m /data/Qwen3.5-4B --agent \
+  --agent-bind "$LAN_IP" --server "$LAN_IP:8000" \
+  --max-model-len 16384 --max-num-seqs 2 \
+  --lora Terse=tenet-lab/Tenet-Qwen3.5-4B-Terse-Unslop-v4-LoRA \
+  --lora Humanizer=Mantyweb/qwen3.5-4b-manty-humanizer-v1 \
+  --lora Grug=Novasaki/Qwen3.5-4B-GrugSpeech-Native
+```
+
+### CUDA
 
 Run `cargo test --locked --features cuda --tests` for numerical, loader, cache, IPC and API tests. For a GPU check with the Qwen4 example above, run the server with `--disable-cuda-graph` and run:
 
