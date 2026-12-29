@@ -1,6 +1,7 @@
 pub mod block_manager;
 pub(crate) mod decode;
 pub mod engine;
+pub mod lora;
 pub mod prefix_cache;
 pub mod runner;
 pub mod scheduler;
@@ -248,7 +249,7 @@ macro_rules! graph_wrapper {
                                     positions: &Tensor,
                                     kv_caches: Option<&Vec<(Tensor, Tensor)>>,
                                     input_metadata: &InputMetadata,
-                                    embeded_inputs: bool| {
+embeded_inputs: bool| {
                     crate::graph_model_forward!(
                         $variant,
                         model_arc,

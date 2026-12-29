@@ -2150,6 +2150,38 @@ pub async fn messages(
         }
     }
 
+    // LoRA adapter selection from the request `model` field (the `base:adapter`
+    // composite, the same form the `/v1/models` listing exposes). A bare base id
+    // (no `:`) means no adapter. The right side may be a `+`-separated list of
+    // adapters (the additive stack).
+    let exposed_id = super::resolve_engine_model_id(&data.econfig)
+        .unwrap_or_else(|| "default".to_string());
+    match super::resolve_lora_selection(&request.model, &exposed_id, &data.econfig.lora) {
+        Ok(sel) => {
+            if sel.lora_tenant.is_some() || !sel.lora_tenants.is_empty() {
+                params.lora_tenant = sel.lora_tenant;
+                params.lora_tenants = sel.lora_tenants;
+                crate::log_info!(
+                    "[LoRA] model={model_id} tenant={:?} stack={:?}",
+                    params.lora_tenant,
+                    params.lora_tenants,
+                );
+            }
+        }
+        Err(msg) => {
+            return ClaudeResponder::Error(
+                ClaudeErrorResponse {
+                    response_type: "error",
+                    error: ClaudeErrorBody {
+                        error_type: "invalid_request_error".to_string(),
+                        message: msg,
+                    },
+                },
+                StatusCode::UNPROCESSABLE_ENTITY,
+            );
+        }
+    }
+
     let request_tools = request.tools.as_deref().unwrap_or_default();
     let mcp_tools = data
         .mcp_manager

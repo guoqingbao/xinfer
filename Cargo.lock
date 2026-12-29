@@ -182,7 +182,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "attention-rs"
 version = "0.7.1"
-source = "git+https://github.com/guoqingbao/attention.rs.git?rev=1303270#13032700e5cb0c780a1568501833ec9264d05b8a"
+source = "git+https://github.com/guoqingbao/attention.rs.git?rev=f8cd73f33a29d96f49bfa794664ac8c7da7c797b#f8cd73f33a29d96f49bfa794664ac8c7da7c797b"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -352,15 +352,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
-name = "bincode"
-version = "1.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -491,7 +482,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 [[package]]
 name = "candle-core"
 version = "0.8.3"
-source = "git+https://github.com/guoqingbao/candle.git?rev=e92c704#e92c704f6f4434127041dc77a8f6412a710c6a97"
+source = "git+https://github.com/guoqingbao/candle.git?rev=6c0e866#6c0e866dfa5ba03aad06407b4d7b78987e09a81e"
 dependencies = [
  "byteorder",
  "candle-kernels",
@@ -517,7 +508,7 @@ dependencies = [
 [[package]]
 name = "candle-kernels"
 version = "0.8.3"
-source = "git+https://github.com/guoqingbao/candle.git?rev=e92c704#e92c704f6f4434127041dc77a8f6412a710c6a97"
+source = "git+https://github.com/guoqingbao/candle.git?rev=6c0e866#6c0e866dfa5ba03aad06407b4d7b78987e09a81e"
 dependencies = [
  "cudaforge",
 ]
@@ -525,7 +516,7 @@ dependencies = [
 [[package]]
 name = "candle-metal-kernels"
 version = "0.8.3"
-source = "git+https://github.com/guoqingbao/candle.git?rev=e92c704#e92c704f6f4434127041dc77a8f6412a710c6a97"
+source = "git+https://github.com/guoqingbao/candle.git?rev=6c0e866#6c0e866dfa5ba03aad06407b4d7b78987e09a81e"
 dependencies = [
  "metal 0.27.0",
  "once_cell",
@@ -536,7 +527,7 @@ dependencies = [
 [[package]]
 name = "candle-nn"
 version = "0.8.3"
-source = "git+https://github.com/guoqingbao/candle.git?rev=e92c704#e92c704f6f4434127041dc77a8f6412a710c6a97"
+source = "git+https://github.com/guoqingbao/candle.git?rev=6c0e866#6c0e866dfa5ba03aad06407b4d7b78987e09a81e"
 dependencies = [
  "candle-core",
  "candle-metal-kernels",
@@ -962,7 +953,7 @@ dependencies = [
 [[package]]
 name = "cudarc"
 version = "0.14.1"
-source = "git+https://github.com/guoqingbao/cudarc.git?rev=14f58fb#14f58fb06b7064f5941e4f6a9b35a05f176d236b"
+source = "git+https://github.com/guoqingbao/cudarc.git?rev=2e81793#2e81793a40ce596fd07a4355ceb8459696dd1f36"
 dependencies = [
  "half",
  "libloading",
@@ -1456,7 +1447,7 @@ checksum = "d45db016d36b838f563236e9193d0ee6ce38f3f68b6c94e914b4929c96bbb890"
 [[package]]
 name = "flashattn-rs"
 version = "0.1.1"
-source = "git+https://github.com/guoqingbao/flashattn.rs.git?rev=5dd3f13#5dd3f1392cdbf255101dabc501a47c2e8ba95755"
+source = "git+https://github.com/guoqingbao/flashattn.rs.git?rev=a8e8952#a8e89525828d3fc366f7d38ea10bf260273935f1"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -2694,7 +2685,7 @@ dependencies = [
 [[package]]
 name = "kernels"
 version = "0.7.1"
-source = "git+https://github.com/guoqingbao/attention.rs.git?rev=1303270#13032700e5cb0c780a1568501833ec9264d05b8a"
+source = "git+https://github.com/guoqingbao/attention.rs.git?rev=f8cd73f33a29d96f49bfa794664ac8c7da7c797b#f8cd73f33a29d96f49bfa794664ac8c7da7c797b"
 dependencies = [
  "anyhow",
  "cudaforge",
@@ -3004,7 +2995,7 @@ dependencies = [
 [[package]]
 name = "metal-kernels"
 version = "0.2.6"
-source = "git+https://github.com/guoqingbao/attention.rs.git?rev=1303270#13032700e5cb0c780a1568501833ec9264d05b8a"
+source = "git+https://github.com/guoqingbao/attention.rs.git?rev=f8cd73f33a29d96f49bfa794664ac8c7da7c797b#f8cd73f33a29d96f49bfa794664ac8c7da7c797b"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -4230,6 +4221,25 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rmp"
+version = "0.8.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ba8be72d372b2c9b35542551678538b562e7cf86c3315773cae48dfbfe7790c"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "rmp-serde"
+version = "1.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
+dependencies = [
+ "rmp",
+ "serde",
 ]
 
 [[package]]
@@ -6388,7 +6398,6 @@ dependencies = [
  "axum 0.8.9",
  "axum-server",
  "base64 0.22.1",
- "bincode",
  "bytemuck",
  "candle-core",
  "candle-nn",
@@ -6429,6 +6438,7 @@ dependencies = [
  "reedline",
  "regex",
  "reqwest",
+ "rmp-serde",
  "rusqlite",
  "rustchatui",
  "rustls",
