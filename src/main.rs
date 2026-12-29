@@ -601,5 +601,5 @@ async fn run() -> Result<()> {
         }
     }
 
-    Ok(())
+    LLMEngine::shutdown(&engine).await
 }

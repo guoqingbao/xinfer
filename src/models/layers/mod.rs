@@ -124,6 +124,21 @@ impl VarBuilderX<'_> {
             "No weight files found!"
         );
         let weight_files = model_pathes.get_weight_filenames();
+        if model_pathes.is_neutrino2() {
+            // The native loader owns the mmap. Keep the usual builder for
+            // device selection and optional-key probes without parsing it as safetensors.
+            let empty: &[PathBuf] = &[];
+            let vb = unsafe {
+                candle_nn::var_builder::ShardedSafeTensors::var_builder(empty, dtype, device)?
+            };
+            return Ok(Self(
+                Either::Left(vb),
+                String::new(),
+                None,
+                None,
+                Some(weight_files),
+            ));
+        }
         if is_gguf {
             let vb =
                 crate::utils::gguf_varbuilder::VarBuilder::from_gguf_files(&weight_files, device)?;

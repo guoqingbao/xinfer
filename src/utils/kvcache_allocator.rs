@@ -188,6 +188,7 @@ pub struct KVCacheAllocator {
     num_hidden_layers: usize,
     /// Number of layers that need KV cache (excludes GDN/Mamba layers)
     num_kv_layers: usize,
+    neutrino2: bool,
     qsa_bytes_per_block: usize,
     num_kv_heads: usize,
     head_dim: usize,
@@ -483,7 +484,15 @@ impl KVCacheAllocator {
             .unwrap_or(config.max_position_embeddings);
 
         // For hybrid models (e.g., Qwen3.5), only count full-attention layers
-        let num_kv_layers = if let Some(block_types) = qwen3_hybrid_layer_types(config) {
+        let neutrino2 = config
+            .architectures
+            .as_ref()
+            .and_then(|a| a.first())
+            .is_some_and(|a| a == "Neutrino2");
+        let num_kv_layers = if neutrino2 {
+            // Two extra visits to the twelve core layers.
+            crate::models::neutrino2::VISITS
+        } else if let Some(block_types) = qwen3_hybrid_layer_types(config) {
             block_types
                 .iter()
                 .filter(|t| matches!(t.as_str(), "full_attention" | "qwen_sparse_attention"))
@@ -719,6 +728,7 @@ impl KVCacheAllocator {
         Self {
             num_hidden_layers: config.num_hidden_layers,
             num_kv_layers,
+            neutrino2,
             qsa_bytes_per_block,
             num_kv_heads: config.num_key_value_heads,
             head_dim,
@@ -761,7 +771,8 @@ impl KVCacheAllocator {
             is_moe,
             prefill_chunk_size: econfig.effective_prefill_chunk_size(),
             #[cfg(feature = "flashinfer")]
-            use_flashinfer_workspace: uses_flashinfer(config, num_shards, kvcache_dtype, is_mla),
+            use_flashinfer_workspace: !neutrino2
+                && uses_flashinfer(config, num_shards, kvcache_dtype, is_mla),
             #[cfg(not(feature = "flashinfer"))]
             use_flashinfer_workspace: false,
         }
@@ -1553,6 +1564,10 @@ impl KVCacheAllocator {
         // request preallocation limit is not a request-count-times-context
         // reservation: a request consumes blocks only for its actual tokens.
         let mut num_gpu_blocks = min_available_memory as usize / per_block;
+        if self.neutrino2 {
+            num_gpu_blocks = num_gpu_blocks
+                .min(max_num_seqs.saturating_mul(max_model_len.div_ceil(self.block_size)));
+        }
 
         // When the user pins the context length, spending the whole budget on
         // KV leaves the GPU short of memory for activations; on unified-memory
@@ -1658,7 +1673,7 @@ impl KVCacheAllocator {
 
     /// Keep the Agent's cache controls in sync with the allocation checks.
     pub(crate) fn supports_q8_0(&self, device: &Device, pd: bool) -> bool {
-        device.is_metal()
+        (device.is_metal() || (self.neutrino2 && device.is_cuda()))
             && self.kv_backend.is_flash()
             && !pd
             && self.num_kv_layers > 0
@@ -1716,7 +1731,7 @@ impl KVCacheAllocator {
 
         let q8 = self.kvcache_dtype == crate::utils::config::KvCacheDtype::Q8_0;
         if q8 && !self.supports_q8_0(device, pd_config.is_some()) {
-            candle_core::bail!("Q8_0 KV requires local Metal flash attention with head dimensions divisible by 32 up to 256");
+            candle_core::bail!("Q8_0 KV requires CUDA Neutrino2 or local Metal flash attention with head dimensions divisible by 32 up to 256");
         }
         let cache_dtype = if self.kvcache_dtype.is_fp8_keys() || q8 {
             DType::U8

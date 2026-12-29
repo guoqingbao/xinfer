@@ -2,6 +2,7 @@ use crate::models::gemma3::Gemma3ForConditionalGeneration;
 use crate::models::gemma4::Gemma4ForCausalLM;
 use crate::models::hy_v4_flash::HyV4FlashForConditionalGeneration;
 use crate::models::muse_glimmer::MuseGlimmerForConditionalGeneration;
+use crate::models::neutrino2::Neutrino2;
 // src/core/runner.rs
 use crate::models::layers::distributed::Comm;
 use crate::models::layers::linear::set_linear_is_prefill;
@@ -174,6 +175,7 @@ fn guided_decoding_requests<'a>(
 }
 
 pub enum Model {
+    Neutrino2(Arc<Neutrino2>),
     Qwen3(Arc<Qwen3ForCausalLM>),
     Qwen3MoE(Arc<Qwen3MoEForCausalLM>),
     Qwen3_5(Arc<Qwen3_5ForCausalLM>),
@@ -491,6 +493,7 @@ impl ModelRunner {
                 Mistral3VL => Mistral3ForConditionalGeneration,
                 Gemma3 => Gemma3ForConditionalGeneration,
                 HyV4Flash => HyV4FlashForConditionalGeneration,
+                Neutrino2 => Neutrino2,
                 MuseGlimmer => MuseGlimmerForConditionalGeneration,
                 Gemma4 => Gemma4ForCausalLM,
                 Qwen3VL => Qwen3VLForConditionalGeneration,
@@ -524,6 +527,7 @@ impl ModelRunner {
                 Mistral3VL => NoneArg,
                 Gemma3 => NoneArg,
                 HyV4Flash => NoneArg,
+                Neutrino2 => EmbedInputs,
                 MuseGlimmer => NoneArg,
                 Gemma4 => EmbedInputs,
                 Qwen3VL => NoneArg,
@@ -554,6 +558,7 @@ impl ModelRunner {
                     Mistral3VL => NoneArg,
                     Gemma3 => NoneArg,
                     HyV4Flash => NoneArg,
+                    Neutrino2 => EmbedInputs,
                     MuseGlimmer => NoneArg,
                     Gemma4 => EmbedInputs,
                     Qwen3VL => NoneArg,
@@ -636,7 +641,10 @@ impl ModelRunner {
         };
 
         #[cfg(all(feature = "cuda", feature = "graph"))]
-        let graph_capture_max_num_seqs = if is_hybrid_mamba_model {
+        let graph_capture_max_num_seqs = if matches!(model, Model::Neutrino2(_)) {
+            // Only the single-request decode path has a persistent history buffer.
+            1
+        } else if is_hybrid_mamba_model {
             mamba_cache_capacity.max(1)
         } else {
             econfig.max_num_parallel_reqs.max(1)
@@ -1179,11 +1187,17 @@ impl ModelRunner {
             {
                 // Protect recurrent state through the token readback.
                 let _cache_guard = self.lock_graph_state();
-                let logits = self.decode_capturer.replay_for_sampling(
-                    &input_ids,
-                    &positions,
-                    &input_metadata,
-                )?;
+                let replay = || {
+                    self.decode_capturer.replay_for_sampling(
+                        &input_ids,
+                        &positions,
+                        &input_metadata,
+                    )
+                };
+                let logits = match &self.model {
+                    Model::Neutrino2(model) => model.replay_decode(&input_metadata, replay)?,
+                    _ => replay()?,
+                };
                 let output_ids = self.sample(&logits, seqs, false)?;
                 #[cfg(feature = "nvtx")]
                 nvtx::range_pop!();
@@ -1364,6 +1378,7 @@ impl ModelRunner {
                     Mistral3VL => images,
                     Gemma3 => images,
                     HyV4Flash => images,
+                    Neutrino2 => false,
                     MuseGlimmer => images,
                     Gemma4 => false,
                     Qwen3VL => images,
@@ -1442,6 +1457,7 @@ impl ModelRunner {
                 GLM4 => false,
                 Gemma3 => None,
                 HyV4Flash => None,
+                Neutrino2 => false,
                 MuseGlimmer => None,
                 Gemma4 => false,
                 MiniMax => false,
@@ -1732,7 +1748,7 @@ impl ModelRunner {
         // Keep host block tables for models that address pages directly.
         let block_tables_host = matches!(
             self.model,
-            Model::DeepSeekV4(_) | Model::Qwen4(_) | Model::HyV4Flash(_)
+            Model::DeepSeekV4(_) | Model::Qwen4(_) | Model::HyV4Flash(_) | Model::Neutrino2(_)
         )
         .then(|| {
             seqs.iter()
@@ -1892,7 +1908,10 @@ impl ModelRunner {
             block_tables_host: (!packed
                 && matches!(
                     self.model,
-                    Model::DeepSeekV4(_) | Model::Qwen4(_) | Model::HyV4Flash(_)
+                    Model::DeepSeekV4(_)
+                        | Model::Qwen4(_)
+                        | Model::HyV4Flash(_)
+                        | Model::Neutrino2(_)
                 ))
             .then(|| active_block_tables.iter().map(|bt| bt.to_vec()).collect()),
             context_lens_host: Some(context_lens_host),
@@ -2048,6 +2067,7 @@ impl ModelRunner {
             Model::Qwen3_5MoE(model) => model.release_sequence_state(id),
             Model::Qwen4(model) => model.release_sequence_state(id),
             Model::Qwen3VL(model) => model.release_sequence_state(id),
+            Model::Neutrino2(model) => model.release_sequence_state(id),
             Model::DeepSeekV4(model) => model.clear_seq_state(id),
             _ => {}
         }
@@ -2072,6 +2092,7 @@ impl ModelRunner {
             Model::Mistral3VL(model) => model.get_vocab_size(),
             Model::Gemma3(model) => model.get_vocab_size(),
             Model::HyV4Flash(model) => model.get_vocab_size(),
+            Model::Neutrino2(model) => model.get_vocab_size(),
             Model::MuseGlimmer(model) => model.get_vocab_size(),
             Model::Gemma4(model) => model.get_vocab_size(),
             Model::Qwen3VL(model) => model.get_vocab_size(),

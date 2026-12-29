@@ -1680,7 +1680,9 @@ pub fn init_config_tokenizer(
         loader.prepare_model_weights(econfig.hf_token.clone(), econfig.hf_token_path.clone())?;
     if !is_gguf {
         let config_path = model_pathes.get_config_filename();
-        let mut config: Config = if let Ok(cfg) = is_multi_model(&config_path) {
+        let mut config: Config = if model_pathes.is_neutrino2() {
+            crate::models::neutrino2::config(&config_path, econfig)?
+        } else if let Ok(cfg) = is_multi_model(&config_path) {
             if matches!(
                 cfg.architectures
                     .as_deref()
@@ -1977,9 +1979,11 @@ pub fn init_config_tokenizer(
             match std::fs::read(tokenizer_config_path).map_err(candle_core::Error::wrap) {
                 Ok(f) => serde_json::from_slice(&f).map_err(candle_core::Error::wrap)?,
                 _ => {
-                    crate::log_error!(
-                        "Missing tokenizer_config.json file, chat template may not correct!"
-                    );
+                    if !model_pathes.is_neutrino2() {
+                        crate::log_error!(
+                            "Missing tokenizer_config.json file, chat template may not correct!"
+                        );
+                    }
                     TokenizerConfig {
                         model_max_length: None,
                         add_bos_token: None,
@@ -2550,6 +2554,7 @@ pub fn get_arch_rope(
             ModelType::HyV4Flash,
             "<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>{}<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>".to_string(),
         ),
+        "Neutrino2" => (ModelType::Neutrino2, "<|message_user|><|content_text|>{}<|end_message|><|message_model|><|content_text|>".into()),
         "MuseGlimmerForConditionalGeneration" | "MuseGlimmerForCausalLM" | "muse-glimmer" => (
             ModelType::MuseGlimmer,
             "<|begin_of_text|><|start|>user<|message|>{}<|eot|><|start|>assistant".to_string(),
@@ -2638,6 +2643,15 @@ pub fn prepare_engine_config(
     generation_cfg: &mut Option<GenerationConfig>,
 ) -> (EngineConfig, bool) {
     let mut econfig = econfig.clone();
+    if config
+        .architectures
+        .as_ref()
+        .and_then(|a| a.first())
+        .is_some_and(|a| a == "Neutrino2")
+    {
+        // Prefix reuse also needs a matching snapshot of 48 convolution histories.
+        econfig.prefix_cache = Some(false);
+    }
     econfig.prefill_chunk_size =
         crate::utils::config::normalize_prefill_chunk_size(econfig.prefill_chunk_size);
 

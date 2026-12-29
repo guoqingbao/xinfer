@@ -5,6 +5,66 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Identify the wire format independently of the repository, filename or extension.
+pub(crate) fn is_ferm_v51(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0; 8];
+    path.is_file()
+        && fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+        && magic == *b"FERMV510"
+}
+
+fn neutrino_config(path: &Path) -> bool {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|v| v["model_type"] == "neutrino2")
+}
+
+fn server_weights(dir: &Path) -> Result<Option<PathBuf>> {
+    if !neutrino_config(&dir.join("config.json")) {
+        return Ok(None);
+    }
+    let mut weights = None;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if is_ferm_v51(&path) && weights.replace(path).is_some() {
+            candle_core::bail!(
+                "Multiple FERMV510 checkpoints in {}. Select one with --m <file>",
+                dir.display()
+            )
+        }
+    }
+    Ok(weights)
+}
+
+// The published manifest can also describe Mac and draft files in other repositories.
+fn remote_server_file(
+    manifest: &[u8],
+    files: &std::collections::HashSet<String>,
+) -> Result<String> {
+    let doc: serde_json::Value =
+        serde_json::from_slice(manifest).map_err(candle_core::Error::wrap)?;
+    let mut matches = doc["files"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, entry)| {
+            files.contains(*name)
+                && entry["platform"]
+                    .as_str()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("nvidia"))
+        });
+    match (matches.next(), matches.next()) {
+        (Some((name, _)), None) => Ok(name.clone()),
+        _ => {
+            candle_core::bail!("Ambiguous or missing NVIDIA server weights. Use --m <local file>.")
+        }
+    }
+}
+
 pub struct Downloader {
     model_id: Option<String>,
     weight_path: Option<String>,
@@ -48,6 +108,10 @@ impl ModelPaths {
     pub fn get_tokenizer_config_filename(&self) -> PathBuf {
         self.tokenizer_config_filename.clone()
     }
+    pub fn is_neutrino2(&self) -> bool {
+        matches!(self.filenames.as_slice(), [p] if is_ferm_v51(p))
+    }
+
     pub fn get_weight_filenames(&self) -> Vec<PathBuf> {
         self.filenames.clone()
     }
@@ -154,7 +218,36 @@ impl Downloader {
         }
     }
 
-    fn local_safetensors_model(path: &str) -> Result<ModelPaths> {
+    fn local_model(path: &str) -> Result<(ModelPaths, bool)> {
+        let p = Path::new(path);
+        if p.is_file() {
+            if is_ferm_v51(p) {
+                let dir = p
+                    .parent()
+                    .and_then(Path::to_str)
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or(".");
+                return Ok((Self::local_model_dir(dir, Some(p.to_path_buf()))?, false));
+            }
+            return Ok((Self::local_gguf_model(p)?, true));
+        }
+        let native = server_weights(p)?;
+        if native.is_none() {
+            if let Some(main) = Self::find_main_gguf_in_dir(p) {
+                crate::log_info!(
+                    "Auto-detected main GGUF file in directory: {}",
+                    main.display()
+                );
+                return Ok((Self::local_gguf_model(&main)?, true));
+            }
+            if neutrino_config(&p.join("config.json")) {
+                candle_core::bail!("No FERMV510 server checkpoint found in {}", p.display())
+            }
+        }
+        Ok((Self::local_model_dir(path, native)?, false))
+    }
+
+    fn local_model_dir(path: &str, native: Option<PathBuf>) -> Result<ModelPaths> {
         if !Path::new(path).is_dir() {
             candle_core::bail!(
                 "Safetensors model path must be a directory. Use --m <path/to/model.gguf> or --f <path/to/model.gguf> for GGUF files."
@@ -179,7 +272,9 @@ impl Downloader {
             tokenizer_filename,
             tokenizer_config_filename: Path::new(path).join("tokenizer_config.json"),
             config_filename: Path::new(path).join("config.json"),
-            filenames: if Path::new(path)
+            filenames: if let Some(weights) = native {
+                vec![weights]
+            } else if Path::new(path)
                 .join("model.safetensors.index.json")
                 .exists()
             {
@@ -297,6 +392,28 @@ mod tests {
     use super::Downloader;
 
     #[test]
+    fn neutrino2_discovers_renamed_weights() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("xinfer-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("config.json"), br#"{"model_type":"neutrino2"}"#).unwrap();
+        fs::write(dir.join("other.weights"), b"not a server checkpoint").unwrap();
+        let path = dir.join("new-name.anything");
+        fs::write(&path, b"FERMV510").unwrap();
+        let (paths, gguf) = Downloader::local_model(dir.to_str().unwrap()).unwrap();
+        assert!(!gguf && paths.is_neutrino2());
+        assert_eq!(paths.filenames, [path.clone()]);
+        fs::write(dir.join("another"), b"FERMV510").unwrap();
+        assert!(Downloader::local_model(dir.to_str().unwrap()).is_err());
+        let (paths, _) = Downloader::local_model(path.to_str().unwrap()).unwrap();
+        assert_eq!(paths.filenames, [path]);
+        fs::remove_dir_all(&dir).unwrap();
+        let manifest=br#"{"files":{"a":{"platform":"Apple silicon"},"b":{"platform":"NVIDIA serving runtime"},"c":{"platform":"NVIDIA serving runtime"}}}"#;
+        let names = ["a".to_owned(), "b".to_owned()].into_iter().collect();
+        assert_eq!(super::remote_server_file(manifest, &names).unwrap(), "b");
+    }
+
+    #[test]
     fn hub_endpoint_applies_to_metadata_and_files() {
         for (setting, base) in [
             (
@@ -390,22 +507,7 @@ impl Downloader {
             &self.weight_path,
             &self.weight_file,
         ) {
-            (None, Some(path), None) => {
-                let p = Path::new(path.as_str());
-                if p.is_dir() {
-                    if let Some(main_gguf) = Self::find_main_gguf_in_dir(p) {
-                        crate::log_info!(
-                            "Auto-detected main GGUF file in directory: {}",
-                            main_gguf.display()
-                        );
-                        (Self::local_gguf_model(&main_gguf)?, true)
-                    } else {
-                        (Self::local_safetensors_model(path)?, false)
-                    }
-                } else {
-                    (Self::local_safetensors_model(path)?, false)
-                }
-            }
+            (None, Some(path), None) => Self::local_model(path)?,
             //model in a quantized file (gguf/ggml format)
             (None, path, Some(file)) => {
                 let path = path.clone().unwrap_or_default();
@@ -416,24 +518,7 @@ impl Downloader {
                 self.download_gguf_with_token(None, hf_token, hf_token_path)?,
                 true,
             ),
-            (Some(model), None, None) if Path::new(model).exists() => {
-                let path = Path::new(model);
-                if path.is_dir() {
-                    if let Some(main_gguf) = Self::find_main_gguf_in_dir(path) {
-                        crate::log_info!(
-                            "Auto-detected main GGUF file in directory: {}",
-                            main_gguf.display()
-                        );
-                        (Self::local_gguf_model(&main_gguf)?, true)
-                    } else {
-                        (Self::local_safetensors_model(model)?, false)
-                    }
-                } else if path.is_file() {
-                    (Self::local_gguf_model(path)?, true)
-                } else {
-                    candle_core::bail!("Unsupported model path: {}", path.display());
-                }
-            }
+            (Some(model), None, None) if Path::new(model).exists() => Self::local_model(model)?,
             (Some(_), None, None) => {
                 //try download model anonymously
                 let loaded = self.download_model(None, hf_token.clone(), hf_token_path.clone());
@@ -615,7 +700,7 @@ impl Downloader {
         if !cache_path.exists() {
             return None;
         }
-        if contains_gguf(&cache_path) {
+        if server_weights(&cache_path).ok().flatten().is_some() || contains_gguf(&cache_path) {
             crate::log_warn!("Cache found {:?}", cache_path);
             return Some(cache_path);
         }
@@ -685,6 +770,9 @@ impl Downloader {
         let mut filenames = vec![];
 
         if let Some(cache_path) = self.check_cache() {
+            if let Some(native) = server_weights(&cache_path)? {
+                return Self::local_model_dir(&cache_path.to_string_lossy(), Some(native));
+            }
             let root_tokenizer_filename = cache_path.join("tokenizer.json");
             let tokenizer_filename = if root_tokenizer_filename.is_file() {
                 root_tokenizer_filename
@@ -802,10 +890,22 @@ impl Downloader {
             None
         };
 
-        for rfilename in remote_files.iter().filter(|x| x.ends_with(".safetensors")) {
-            let filename =
-                self.hf_get_with_retry(&api, rfilename, 5, std::time::Duration::from_secs(5))?;
-            filenames.push(filename);
+        if neutrino_config(&config_filename) {
+            let manifest = api
+                .get("WEIGHTS_MANIFEST.json")
+                .map_err(candle_core::Error::wrap)?;
+            let name = remote_server_file(&fs::read(manifest)?, &remote_files)?;
+            let path = self.hf_get_with_retry(&api, &name, 5, std::time::Duration::from_secs(5))?;
+            if !is_ferm_v51(&path) {
+                candle_core::bail!("Expected FERMV510 weights in {}", path.display())
+            }
+            filenames.push(path);
+        } else {
+            for rfilename in remote_files.iter().filter(|x| x.ends_with(".safetensors")) {
+                let filename =
+                    self.hf_get_with_retry(&api, rfilename, 5, std::time::Duration::from_secs(5))?;
+                filenames.push(filename);
+            }
         }
 
         Ok(ModelPaths {

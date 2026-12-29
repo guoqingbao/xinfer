@@ -16,6 +16,7 @@ const BOS_TOKEN_STRINGS: &[&str] = &[
 ];
 
 const REASONING_TOKEN_PAIRS: &[(&str, &str)] = &[
+    ("<|content_thinking|>", "<|end_message|>"),
     ("<thinking>", "</thinking>"),
     ("[THINK]", "[/THINK]"),
     ("<|thinking|>", "<|/thinking|>"),

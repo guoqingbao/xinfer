@@ -13,6 +13,7 @@ pub mod llama4;
 pub mod minimax;
 pub mod mistral3_vl;
 pub mod muse_glimmer;
+pub mod neutrino2;
 pub mod phi4;
 pub mod qwen3;
 pub mod qwen3_5;

@@ -119,6 +119,7 @@ pub struct LLMEngine {
     active_requests: HashSet<usize>,
     cancelled_sequences: Vec<usize>,
     work_ready: Arc<tokio::sync::Notify>,
+    worker: Option<tokio::task::JoinHandle<()>>,
     stop_flag: Arc<AtomicBool>,
     has_vision: bool,
     model_name: String,
@@ -687,6 +688,7 @@ impl LLMEngine {
             active_requests: HashSet::new(),
             cancelled_sequences: Vec::new(),
             work_ready: Arc::new(tokio::sync::Notify::new()),
+            worker: None,
             stop_flag: stop_flag.clone(),
             has_vision: config.is_multi_model.unwrap_or(false),
             model_type,
@@ -885,6 +887,8 @@ impl LLMEngine {
             self.stream_decoders.insert(
                 seq_id,
                 super::StreamDecoder {
+                    neutrino: matches!(self.model_type, ModelType::Neutrino2)
+                        .then(Default::default),
                     recipient: matches!(self.model_type, ModelType::MuseGlimmer)
                         .then(Default::default),
                     ..Default::default()
@@ -1995,8 +1999,24 @@ impl LLMEngine {
                                 stop_sequence,
                             )) => {
                                 let decoded_len = decoded_ids.len();
-                                let decode_output =
-                                    crate::utils::muse_chat::decode(&tokenizer, &decoded_ids)?;
+                                let decode_output = if tokenizer
+                                    .token_to_id("<|content_model_end_sampling|>")
+                                    .is_some()
+                                {
+                                    let mut decoder = super::StreamDecoder {
+                                        neutrino: Some(Default::default()),
+                                        ..Default::default()
+                                    };
+                                    let mut text = String::new();
+                                    for &id in &decoded_ids {
+                                        if let Some(chunk) = decoder.step(&tokenizer, id)? {
+                                            text.push_str(&chunk);
+                                        }
+                                    }
+                                    text
+                                } else {
+                                    crate::utils::muse_chat::decode(&tokenizer, &decoded_ids)?
+                                };
 
                                 output = Some(GenerationOutput {
                                     seq_id,
@@ -2354,8 +2374,24 @@ impl LLMEngine {
         Ok((outputs, prompt_tokens))
     }
 
+    /// Wait for the scheduler to release its runner references before CLI exit.
+    /// Otherwise the CUDA driver can shut down during tensor destruction.
+    pub async fn shutdown(engine: &Arc<RwLock<Self>>) -> Result<()> {
+        let worker = {
+            let mut guard = engine.write();
+            guard.stop_flag.store(true, Ordering::Release);
+            guard.work_ready.notify_one();
+            guard.worker.take()
+        };
+        if let Some(worker) = worker {
+            worker.await.map_err(candle_core::Error::wrap)?;
+        }
+        Ok(())
+    }
+
     pub fn start_engine(engine: Arc<RwLock<Self>>) {
-        GLOBAL_RT.spawn(async move {
+        let owner = engine.clone();
+        let worker = GLOBAL_RT.spawn(async move {
             let weak_engine = Arc::downgrade(&engine);
             let mut engine = engine;
             let (is_pd_server, runners, mtp_enabled, dflash_enabled, lora_enabled, work_ready) = {
@@ -2374,6 +2410,9 @@ impl LLMEngine {
             loop {
                 let idle = {
                     let guard = engine.read();
+                    if guard.stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     guard.is_idle() && !is_pd_server
                 };
 
@@ -2487,6 +2526,7 @@ impl LLMEngine {
                 tokio::task::yield_now().await;
             }
         });
+        owner.write().worker = Some(worker);
     }
 
     pub fn get_model_info(&self) -> (bool, String, Option<usize>) {
