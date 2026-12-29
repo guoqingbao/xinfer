@@ -297,6 +297,31 @@ mod tests {
     use super::Downloader;
 
     #[test]
+    fn hub_endpoint_applies_to_metadata_and_files() {
+        for (setting, base) in [
+            (
+                Some(" https://example.org/mirror/ "),
+                "https://example.org/mirror",
+            ),
+            (Some(""), "https://huggingface.co"),
+            (None, "https://huggingface.co"),
+        ] {
+            let repo = super::hub_builder(setting)
+                .build()
+                .unwrap()
+                .model("org/test".into());
+            assert_eq!(
+                repo.url("config.json"),
+                format!("{base}/org/test/resolve/main/config.json")
+            );
+            assert_eq!(
+                repo.info_request().url(),
+                format!("{base}/api/models/org/test/revision/main")
+            );
+        }
+    }
+
+    #[test]
     fn pick_mmproj_prefers_exact_match() {
         let selected = Downloader::pick_mmproj_filename(
             [
@@ -319,28 +344,39 @@ mod tests {
     }
 }
 
-pub(crate) fn get_token(hf_token: Option<String>, hf_token_path: Option<String>) -> Result<String> {
-    Ok(match (hf_token, hf_token_path) {
-        (Some(envvar), None) => env::var(envvar)
-            .map_err(candle_core::Error::wrap)?
-            .trim()
-            .to_string(),
-        (None, Some(path)) => fs::read_to_string(path)
-            .map_err(candle_core::Error::wrap)?
-            .trim()
-            .to_string(),
-        (None, None) => fs::read_to_string(format!(
-            "{}/.cache/huggingface/token",
-            dirs::home_dir().unwrap().display()
-        ))
-        .map_err(candle_core::Error::wrap)?
-        .trim()
-        .to_string(),
-        (Some(_), Some(path)) => fs::read_to_string(path)
-            .map_err(candle_core::Error::wrap)?
-            .trim()
-            .to_string(),
-    })
+fn hub_builder(endpoint: Option<&str>) -> ApiBuilder {
+    let mut builder = ApiBuilder::from_cache(hf_hub::Cache::from_env());
+    if let Some(path) = env::var_os("HF_HUB_CACHE") {
+        builder = builder.with_cache_dir(path.into());
+    }
+    if let Some(url) = endpoint
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        // A mirror should not receive credentials cached for huggingface.co.
+        if url != "https://huggingface.co" {
+            builder = builder.with_token(None);
+        }
+        builder = builder.with_endpoint(url.to_owned());
+    }
+    builder
+}
+
+fn hub_api(
+    progress: bool,
+    token_var: Option<String>,
+    token_path: Option<String>,
+) -> Result<hf_hub::api::sync::Api> {
+    let mut builder = hub_builder(env::var("HF_ENDPOINT").ok().as_deref()).with_progress(progress);
+    let token = match (token_var, token_path) {
+        (_, Some(path)) => Some(fs::read_to_string(path)?),
+        (Some(var), None) => Some(env::var(var).map_err(candle_core::Error::wrap)?),
+        (None, None) => None,
+    };
+    if let Some(token) = token {
+        builder = builder.with_token(Some(token.trim().to_owned()));
+    }
+    builder.build().map_err(candle_core::Error::wrap)
 }
 
 impl Downloader {
@@ -376,7 +412,10 @@ impl Downloader {
                 let main_file = Path::new(&path).join(file);
                 (Self::local_gguf_model(&main_file)?, true)
             }
-            (Some(_), None, Some(_)) => (self.download_gguf_model(None)?, true),
+            (Some(_), None, Some(_)) => (
+                self.download_gguf_with_token(None, hf_token, hf_token_path)?,
+                true,
+            ),
             (Some(model), None, None) if Path::new(model).exists() => {
                 let path = Path::new(model);
                 if path.is_dir() {
@@ -399,17 +438,14 @@ impl Downloader {
                 //try download model anonymously
                 let loaded = self.download_model(None, hf_token.clone(), hf_token_path.clone());
                 // crate::log_warn!("Model pathes {:?}", loaded);
-                if loaded.is_ok() {
-                    (loaded.unwrap(), false)
+                if loaded.is_ok() || env::var("HF_ENDPOINT").is_ok_and(|s| !s.trim().is_empty()) {
+                    (loaded?, false)
                 } else {
                     //if it's failed, try using huggingface token
                     crate::log_info!("Try request model using cached huggingface token...");
                     if hf_token.is_none() && hf_token_path.is_none() {
                         //no token provided
-                        let token_path = format!(
-                            "{}/.cache/huggingface/token",
-                            dirs::home_dir().unwrap().display()
-                        );
+                        let token_path = hf_hub::Cache::from_env().token_path();
                         if !Path::new(&token_path).exists() {
                             //also no token cache
                             use std::io::Write;
@@ -525,11 +561,7 @@ impl Downloader {
             }
         }
 
-        let api = ApiBuilder::new()
-            .with_progress(true)
-            .with_token(Some(get_token(hf_token.clone(), hf_token_path.clone())?))
-            .build()
-            .map_err(candle_core::Error::wrap)?;
+        let api = hub_api(true, hf_token, hf_token_path)?;
         let revision = revision.unwrap_or("main".to_string());
         let api = api.repo(Repo::with_revision(
             self.model_id.clone().unwrap(),
@@ -570,20 +602,9 @@ impl Downloader {
             .to_string()
             .replace("/", "--");
 
-        let home_folder = if dirs::home_dir().is_some() {
-            let mut path = dirs::home_dir().unwrap();
-            path.push(".cache/huggingface/hub/");
-            if !path.exists() {
-                let _ = std::fs::create_dir_all(&path);
-            }
-            path
-        } else {
-            "./".into()
-        };
-
-        let cache_dir: std::path::PathBuf = std::env::var("HF_HUB_CACHE")
-            .map(std::path::PathBuf::from)
-            .unwrap_or(home_folder.into());
+        let cache_dir = env::var_os("HF_HUB_CACHE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| hf_hub::Cache::from_env().path().clone());
         let cache_path = cache_dir.join(format!("models--{sanitized_id}/"));
         if !cache_path.join("refs/main").exists() {
             return None;
@@ -680,10 +701,7 @@ impl Downloader {
             let chat_template_filename = if chat_template_filename.exists() {
                 Some(chat_template_filename)
             } else {
-                let api = ApiBuilder::new()
-                    .with_progress(false)
-                    .with_token(Some(get_token(hf_token.clone(), hf_token_path.clone())?))
-                    .build()
+                let api = hub_api(false, hf_token.clone(), hf_token_path.clone())
                     .ok()
                     .map(|a| {
                         let rev = revision.clone().unwrap_or("main".to_string());
@@ -738,11 +756,7 @@ impl Downloader {
             });
         }
 
-        let api = ApiBuilder::new()
-            .with_progress(true)
-            .with_token(Some(get_token(hf_token, hf_token_path)?))
-            .build()
-            .map_err(candle_core::Error::wrap)?;
+        let api = hub_api(true, hf_token, hf_token_path)?;
         let revision = revision.unwrap_or("main".to_string());
         let api = api.repo(Repo::with_revision(
             self.model_id.clone().unwrap(),
@@ -838,6 +852,15 @@ impl Downloader {
     }
 
     pub fn download_gguf_model(&self, revision: Option<String>) -> Result<ModelPaths> {
+        self.download_gguf_with_token(revision, None, None)
+    }
+
+    fn download_gguf_with_token(
+        &self,
+        revision: Option<String>,
+        hf_token: Option<String>,
+        hf_token_path: Option<String>,
+    ) -> Result<ModelPaths> {
         assert!(self.model_id.is_some(), "No model id provided!");
         crate::log_info!(
             "Downloading GGUF file {} from repo {}",
@@ -846,7 +869,7 @@ impl Downloader {
         );
         let mut filename = self.weight_file.clone().unwrap();
         let mut filenames = vec![];
-        let api = hf_hub::api::sync::Api::new().unwrap();
+        let api = hub_api(true, hf_token, hf_token_path)?;
         let revision = revision.unwrap_or("main".to_string());
         let repo = api.repo(hf_hub::Repo::with_revision(
             self.model_id.clone().unwrap(),
