@@ -991,11 +991,13 @@ pub enum ModelType {
     Qwen3VL,
     LLaMa4,
     MiniMax,
+    Neutrino2,
 }
 impl ModelType {
     /// Convert architecture string to ModelType
     pub fn from_architectures(architectures: &[String]) -> Option<Self> {
         architectures.first().and_then(|arch| match arch.as_str() {
+            "Neutrino2" => Some(ModelType::Neutrino2),
             "Qwen3ForCausalLM" => Some(ModelType::Qwen3),
             "Qwen3MoEForCausalLM" => Some(ModelType::Qwen3MoE),
             "Qwen3_5ForCausalLM" => Some(ModelType::Qwen3_5),

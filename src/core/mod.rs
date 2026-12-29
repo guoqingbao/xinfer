@@ -106,6 +106,7 @@ pub trait DecodeStreamTrait: Send + Sync {
 /// a self-referential lifetime.
 #[derive(Default)]
 struct StreamDecoder {
+    neutrino: Option<crate::models::neutrino2::MessageDecoder>,
     recipient: Option<crate::utils::muse_chat::RecipientDecoder>,
     ids: Vec<u32>,
     prefix: String,
@@ -127,6 +128,9 @@ impl StreamDecoder {
             &mut self.prefix_index,
         )
         .map_err(candle_core::Error::wrap)?;
+        if let Some(decoder) = &mut self.neutrino {
+            return Ok(text.and_then(|s| decoder.push(s)));
+        }
         match (&mut self.recipient, text) {
             (Some(decoder), Some(chunk)) => {
                 let body = decoder.push(&chunk);

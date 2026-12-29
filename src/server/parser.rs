@@ -412,6 +412,18 @@ impl ToolConfig {
                 start_is_special: false,
                 end_is_special: false,
             },
+            ModelType::Neutrino2 => {
+                start_ids.insert(200049);
+                end_ids.insert(200010);
+                ToolConfig {
+                    start_token_ids: start_ids,
+                    end_token_ids: end_ids,
+                    start_token_str: "<|content_invoke_tool_json|>".into(),
+                    end_token_str: "<|end_message|>".into(),
+                    start_is_special: true,
+                    end_is_special: true,
+                }
+            }
             ModelType::MuseGlimmer => ToolConfig {
                 start_token_ids: start_ids,
                 end_token_ids: end_ids,
@@ -1821,6 +1833,7 @@ impl StreamToolParser {
             | ModelType::Gemma3
             | ModelType::Gemma4
             | ModelType::HyV4Flash
+            | ModelType::Neutrino2
             | ModelType::MuseGlimmer => "json",
             ModelType::LLaMa4 => "pythonic",
             ModelType::Phi | ModelType::Phi4 => "qwen",

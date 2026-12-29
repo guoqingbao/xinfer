@@ -815,7 +815,7 @@ pub struct Args {
     #[arg(long, visible_alias = "p")]
     pub port: Option<usize>,
 
-    #[arg(long, default_value = None, help = "KV cache dtype: auto (default, uses model dtype), fp8, turbo8, turbo4, turbo3, nvfp4, q8_0 (Metal)")]
+    #[arg(long, default_value = None, help = "KV cache dtype: auto (default, uses model dtype), fp8, turbo8, turbo4, turbo3, nvfp4, q8_0 (Metal or CUDA Neutrino2)")]
     pub kvcache_dtype: Option<String>,
 
     // After model loading, the percentage of the remaining gpu memory for kvcache
@@ -951,13 +951,13 @@ pub(crate) fn normalize_model_source(
              For local GGUF files, use --m <path/to/model.gguf> or --f <path/to/model.gguf>."
         );
     }
-    if path.is_dir() {
+    if path.is_dir() || crate::utils::downloader::is_ferm_v51(path) {
         *weight_path = model_id.take();
     } else if path.is_file() && has_gguf_extension(path) {
         *weight_file = model_id.take();
     } else {
         candle_core::bail!(
-            "--m local files must be GGUF files. Use --m <local_dir> for safetensors models."
+            "--m local files must be GGUF or FERMV510. Use --m <local_dir> for safetensors models."
         );
     }
     Ok(())
