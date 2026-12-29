@@ -10,7 +10,6 @@ use candle_core::{DType, Device, Result, Tensor};
 use parking_lot::{Mutex, RwLock};
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 #[cfg(test)]
-#[path = "../../../tests/neutrino2/model.rs"]
 mod tests;
 mod weights;
 
@@ -22,6 +21,9 @@ pub(crate) fn config(
     config_path: &std::path::Path,
     econfig: &crate::utils::config::EngineConfig,
 ) -> Result<Config> {
+    if econfig.lora.enabled() {
+        candle_core::bail!("Neutrino-2 native FERMV510 weights do not support LoRA adapters");
+    }
     if econfig.isq.is_some()
         || econfig.pd_config.is_some()
         || !matches!(

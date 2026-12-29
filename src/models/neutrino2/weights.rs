@@ -610,5 +610,4 @@ pub(super) fn load(
 }
 
 #[cfg(test)]
-#[path = "../../../tests/neutrino2/weights.rs"]
 mod tests;

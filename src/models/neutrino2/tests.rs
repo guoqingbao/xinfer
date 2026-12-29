@@ -3,6 +3,17 @@
 use super::*;
 
 #[test]
+fn rejects_lora_before_loading_native_weights() {
+    let mut cfg = crate::utils::config::EngineConfig::default();
+    let path = std::path::Path::new("unused");
+    cfg.lora.adapters.push(("code".into(), "/adapter".into()));
+    assert!(config(path, &cfg).unwrap_err().to_string().contains("LoRA"));
+    cfg.lora.adapters.clear();
+    cfg.lora.admin_dir = Some("/adapters".into());
+    assert!(config(path, &cfg).unwrap_err().to_string().contains("LoRA"));
+}
+
+#[test]
 fn schedule_has_distinct_histories() {
     let steps = schedule().collect::<Vec<_>>();
     assert_eq!(steps.len(), 48);

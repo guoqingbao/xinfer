@@ -2,14 +2,13 @@
 
 Powered by Neutrino, Fermion Research
 
-Use the native **FERMV510 server checkpoint** for text generation on one BF16-capable CUDA GPU. The model code is shared across backends. The Metal entry points in attention.rs return an explicit unsupported-kernel error. The separate Mac checkpoint and draft head have different formats.
+xInfer runs the native **FERMV510 server checkpoint** on a single CUDA GPU. Inference requires BF16 support. The KV cache can use BF16 or Q8_0.
+
+Metal, the Mac checkpoint, the draft head and LoRA adapters are unsupported.
 
 ## Running locally
 
-Cargo fetches the pinned [attention.rs kernels](https://github.com/guoqingbao/attention.rs/pull/144) automatically. Use a free GPU and a single request for reproducible measurements.
-
 ```bash
-cargo check --release --features cuda
 cargo build --release --features cuda --bin xinfer
 CUDA_VISIBLE_DEVICES=0 ./target/release/xinfer --m /data/Neutrino-2 \
   --max-model-len 10240 --max-num-seqs 1 --temperature 0 \
@@ -24,7 +23,7 @@ CUDA_VISIBLE_DEVICES='' python3 scripts/neutrino2_tables.py > /tmp/ferm-v51.tabl
   install -m 600 /tmp/ferm-v51.tables /data/Neutrino-2/neutrino2-ferm-v51.tables
 ```
 
-* Use `--kvcache-dtype q8_0` when memory is limiting. BF16 is the default. For a server replace `--prompts ...` with `--server 127.0.0.1:8000`. For deterministic short answers use `reasoning_effort: "none"` and temperature zero.
+* Use `--kvcache-dtype q8_0` when memory is limiting. BF16 is the default. To serve the model, replace `--prompts ...` with `--server`. The API listens on `0.0.0.0:8000` by default. For deterministic short answers use `reasoning_effort: "none"` and temperature zero.
 * Use the [model card](https://huggingface.co/FermionResearch/Neutrino-2) and [license](https://huggingface.co/FermionResearch/Neutrino-2/blob/main/LICENSE.md) when deploying or redistributing. This checkout includes no weights, tokenizer, derived tables or reference logits.
 
 ## Architecture and cache ownership

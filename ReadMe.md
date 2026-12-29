@@ -176,7 +176,7 @@ Throughput covers decode across the entire batch. [M4 benchmark setup](docs/perf
 * ✅ Qwen3.8-Next
 * ✅ Qwen4 (Dense/MoE, 27B, 35B, QSA attention, and PLE)
 * ✅ **Tencent Hy4.1 Flash** (text and images, BF16 Safetensors, sparse MLA and memory-mapped Engram tables)
-* ✅ [Neutrino-2](docs/neutrino2.md) (native FERMV510 server weights, single CUDA GPU, BF16 or Q8_0 KV)
+* ✅ [Neutrino-2](docs/neutrino2.md) (text generation, native FERMV510 weights)
 * ✅ Muse-Glimmer-1.5-30B (text and images, Safetensors and GGUF)
 * ✅ Mistral v1, v2
 * ✅ Mistral-3-VL Reasoning (3B, 8B, 14B, Multimodal model)
