@@ -253,12 +253,7 @@ impl LLMEngine {
             }
         }
         let (model_type, default_chat_template, is_rope_i) =
-            crate::utils::get_arch_rope(&tokenizer, arch.clone())?;
-        let is_rope_i = if matches!(model_type, ModelType::MuseGlimmer) {
-            is_gguf
-        } else {
-            is_rope_i
-        };
+            crate::utils::get_arch_rope_for_format(&tokenizer, arch.clone(), is_gguf)?;
         log_info!("Use ROPE interleaved {is_rope_i}");
 
         let is_pd_server = if let Some(p_cfg) = &econfig.pd_config {
