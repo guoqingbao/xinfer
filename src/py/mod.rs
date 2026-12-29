@@ -6,13 +6,14 @@ use crate::server::{ensure_server_bindings_available, resolve_server_addr, run_s
 use crate::transfer::{PdConfig, PdMethod, PdRole};
 use crate::utils::chat_template::Message;
 use crate::utils::config::ReasoningEffort;
-use crate::utils::config::{EngineConfig, GenerationConfig, LoraConfig, SamplingParams};
+use crate::utils::config::{EngineConfig, GenerationConfig, SamplingParams};
 use crate::utils::get_dtype;
 use llguidance::api::TopLevelGrammar;
 use parking_lot::RwLock;
 use pyo3::exceptions::PyStopIteration;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -339,6 +340,52 @@ impl Message {
 
 #[pymethods]
 impl EngineConfig {
+    /// Configure a named startup adapter before constructing the engine.
+    fn add_lora(&mut self, name: String, source: String) -> PyResult<()> {
+        if !crate::core::lora::valid_name(&name) || source.trim().is_empty() {
+            return Err(PyValueError::new_err(
+                "Expected a valid LoRA name and nonempty source",
+            ));
+        }
+        if self
+            .lora
+            .adapters
+            .iter()
+            .any(|(existing, _)| existing == &name)
+        {
+            return Err(PyValueError::new_err(format!(
+                "Duplicate LoRA name '{name}'"
+            )));
+        }
+        self.lora.adapters.push((name, source));
+        Ok(())
+    }
+
+    #[getter]
+    fn lora(&self) -> BTreeMap<String, String> {
+        self.lora.adapters.iter().cloned().collect()
+    }
+
+    #[getter]
+    fn lora_max_tenants(&self) -> usize {
+        self.lora.max_tenants
+    }
+
+    #[getter]
+    fn lora_max_bytes(&self) -> u64 {
+        self.lora.max_bytes
+    }
+
+    #[getter]
+    fn lora_admin_dir(&self) -> Option<PathBuf> {
+        self.lora.admin_dir.clone()
+    }
+
+    #[getter]
+    fn lora_allow_base_fallback(&self) -> bool {
+        self.lora.allow_base_fallback
+    }
+
     #[new]
     #[pyo3(signature = (model_id=None, weight_path=None, weight_file=None,
         hf_token=None, hf_token_path=None, enforce_parser=None,
@@ -352,8 +399,9 @@ impl EngineConfig {
         disable_reasoning=false, disable_cuda_graph=false, prefill_chunk_size=Some(8192),
         num_nodes=1, node_rank=0, master_addr=None, master_port=29500,
         enable_tool_grammar=false, num_speculative_tokens=None,
-        draft_model=None, lora=LoraConfig::default(),))]
-    pub fn new(
+        draft_model=None, *, lora=None, lora_max_tenants=None, lora_max_bytes=None,
+        lora_admin_dir=None, lora_allow_base_fallback=false))]
+    fn py_new(
         model_id: Option<String>,
         weight_path: Option<String>,
         weight_file: Option<String>,
@@ -394,50 +442,35 @@ impl EngineConfig {
         enable_tool_grammar: bool,
         num_speculative_tokens: Option<usize>,
         draft_model: Option<String>,
-        lora: LoraConfig,
-    ) -> Self {
-        let mut device_ids = device_ids.unwrap_or_default();
-        if device_ids.is_empty() {
-            device_ids.push(0);
-        }
-
-        Self {
+        lora: Option<BTreeMap<String, String>>,
+        lora_max_tenants: Option<usize>,
+        lora_max_bytes: Option<u64>,
+        lora_admin_dir: Option<PathBuf>,
+        lora_allow_base_fallback: bool,
+    ) -> PyResult<Self> {
+        let mut cfg = Self::new(
             model_id,
             weight_path,
             weight_file,
             hf_token,
             hf_token_path,
             enforce_parser,
-            num_blocks: 128, //placeholder
-            kv_fraction,
-            mamba_fraction,
-            cpu_mem_fold,
-            kvcache_memory_bytes: 0, //placeholder
-            mamba_memory_bytes: 0,
-            mamba_slot_bytes: 0,
-            mamba_cache_capacity: None,
-            block_size: if cfg!(feature = "metal") { 32 } else { 64 },
-            max_num_seqs: max_num_seqs.unwrap_or(32),
-            max_num_parallel_reqs: max_num_seqs.unwrap_or(32), // finalized after memory planning
-            max_num_batched_tokens: 32768,                     //placeholder
-            max_kv_cache_tokens: 0,
+            max_num_seqs,
             config_model_len,
-            max_model_len, //placeholder
+            max_model_len,
             max_tokens,
             isq,
             num_shards,
-            device_ids: Some(device_ids),
+            device_ids,
             generation_cfg,
             seed,
-            prefix_cache: Some(!disable_prefix_cache),
+            disable_prefix_cache,
             prefix_cache_max_tokens,
-            kvcache_dtype: if let Some(ref s) = kvcache_dtype {
-                crate::utils::config::KvCacheDtype::from_str_opt(s)
-                    .unwrap_or(crate::utils::config::KvCacheDtype::Auto)
-            } else {
-                crate::utils::config::KvCacheDtype::Auto
-            },
+            kvcache_dtype,
             server_mode,
+            cpu_mem_fold,
+            kv_fraction,
+            mamba_fraction,
             pd_config,
             mcp_command,
             mcp_config,
@@ -448,28 +481,31 @@ impl EngineConfig {
             yarn_scaling_factor,
             disable_reasoning,
             disable_cuda_graph,
-            prefill_chunk_size: crate::utils::config::normalize_prefill_chunk_size(
-                prefill_chunk_size.unwrap_or(crate::utils::config::DEFAULT_PREFILL_CHUNK_SIZE),
-            ),
+            prefill_chunk_size,
             num_nodes,
             node_rank,
             master_addr,
             master_port,
+            enable_tool_grammar,
             num_speculative_tokens,
             draft_model,
-            lora,
-            enable_tool_grammar,
+        );
+        if let Some(max) = lora_max_tenants {
+            cfg.lora.max_tenants = max;
         }
+        if let Some(max) = lora_max_bytes {
+            cfg.lora.max_bytes = max;
+        }
+        cfg.lora.admin_dir = lora_admin_dir;
+        cfg.lora.allow_base_fallback = lora_allow_base_fallback;
+        for (name, source) in lora.unwrap_or_default() {
+            cfg.add_lora(name, source)?;
+        }
+        Ok(cfg)
     }
 }
 
-#[pymethods]
 impl SamplingParams {
-    #[new]
-    #[pyo3(signature = (temperature=None, max_tokens=None,
-        ignore_eos=Some(false), top_k=None, top_p=None, session_id=None,
-        frequency_penalty=None, presence_penalty=None, thinking=None,
-        grammar_json=None))]
     pub fn new(
         temperature: Option<f32>,
         max_tokens: Option<usize>,
@@ -504,9 +540,45 @@ impl SamplingParams {
             grammar,
             reasoning_effort: None,
             guidance_reasoning_end_ids: Vec::new(),
-            lora_tenant: None,
-            lora_tenants: Vec::new(),
+            lora_adapters: Vec::new(),
         }
+    }
+}
+
+#[pymethods]
+impl SamplingParams {
+    #[new]
+    #[pyo3(signature = (temperature=None, max_tokens=None,
+        ignore_eos=Some(false), top_k=None, top_p=None, session_id=None,
+        frequency_penalty=None, presence_penalty=None, thinking=None,
+        grammar_json=None, *, lora_adapters=None))]
+    fn py_new(
+        temperature: Option<f32>,
+        max_tokens: Option<usize>,
+        ignore_eos: Option<bool>,
+        top_k: Option<isize>,
+        top_p: Option<f32>,
+        session_id: Option<String>,
+        frequency_penalty: Option<f32>,
+        presence_penalty: Option<f32>,
+        thinking: Option<bool>,
+        grammar_json: Option<String>,
+        lora_adapters: Option<Vec<String>>,
+    ) -> Self {
+        let mut params = Self::new(
+            temperature,
+            max_tokens,
+            ignore_eos,
+            top_k,
+            top_p,
+            session_id,
+            frequency_penalty,
+            presence_penalty,
+            thinking,
+            grammar_json,
+        );
+        params.lora_adapters = lora_adapters.unwrap_or_default();
+        params
     }
 
     #[staticmethod]
@@ -528,8 +600,7 @@ impl SamplingParams {
             grammar: None,
             reasoning_effort: None,
             guidance_reasoning_end_ids: Vec::new(),
-            lora_tenant: None,
-            lora_tenants: Vec::new(),
+            lora_adapters: Vec::new(),
         }
     }
 

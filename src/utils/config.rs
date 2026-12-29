@@ -107,11 +107,11 @@ impl<'de> Deserialize<'de> for EosTokenId {
 
             deserializer.deserialize_any(EosTokenIdVisitor)
         } else {
-            // For non-human-readable formats (MsgPack): deserialize as "tagged"
-            let tagged_id = TaggedEosTokenId::deserialize(deserializer)?;
-            let id = match tagged_id {
-                TaggedEosTokenId::Single(v) => EosTokenId::Single(v),
-                TaggedEosTokenId::Multiple(v) => EosTokenId::Multiple(v),
+            // For Bincode: deserialize as "tagged"
+            let bincode_id = BincodeEosTokenId::deserialize(deserializer)?;
+            let id = match bincode_id {
+                BincodeEosTokenId::Single(v) => EosTokenId::Single(v),
+                BincodeEosTokenId::Multiple(v) => EosTokenId::Multiple(v),
             };
             Ok(id)
         }
@@ -130,12 +130,12 @@ impl Serialize for EosTokenId {
                 EosTokenId::Multiple(v) => v.serialize(serializer),
             }
         } else {
-            // For non-human-readable formats (MsgPack): serialize as "tagged"
-            let tagged_id = match self {
-                EosTokenId::Single(v) => TaggedEosTokenId::Single(*v),
-                EosTokenId::Multiple(v) => TaggedEosTokenId::Multiple(v.clone()),
+            // For Bincode: serialize as "tagged"
+            let bincode_id = match self {
+                EosTokenId::Single(v) => BincodeEosTokenId::Single(*v),
+                EosTokenId::Multiple(v) => BincodeEosTokenId::Multiple(v.clone()),
             };
-            tagged_id.serialize(serializer)
+            bincode_id.serialize(serializer)
         }
     }
 }
@@ -221,11 +221,10 @@ where
     }
 }
 
-// For non-human-readable formats (MsgPack), the untagged visitor above is not
-// available, so we round-trip through a plain derived enum (externally tagged).
-// We keep it private inside this module.
+// To make the "tagged" logic work for bincode, we need a separate
+// definition of the enum with derived traits. We keep it private inside this module.
 #[derive(Serialize, Deserialize)]
-enum TaggedEosTokenId {
+enum BincodeEosTokenId {
     Single(u32),
     Multiple(Vec<u32>),
 }
@@ -421,43 +420,48 @@ pub fn normalize_prefill_chunk_size(size: usize) -> usize {
     rounded.clamp(MIN_PREFILL_CHUNK_SIZE, MAX_PREFILL_CHUNK_SIZE)
 }
 
-/// The LoRA multi-tenant serving config (the operator surface). The
-/// `adapters` is the list of (name, source) pairs (the `--lora NAME=SOURCE`
-/// CLI, repeatable). The source is a Hugging Face id or a local dir (the
-/// common model loader resolves it). The `max_tenants`/`max_bytes` are the
-/// residency budgets. The `eviction_policy` is the LRU/FIFO selection. The
-/// `pinned` are the SLA-guaranteed tenants. The `allow_base_fallback`
-/// controls the unknown-adapter behavior (the 404 vs the base-model fallback).
-#[cfg_attr(feature = "python", pyclass)]
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+/// Adapters are resident for the lifetime of the engine unless an operator
+/// explicitly changes the catalog while the engine is idle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LoraConfig {
-    /// The (name, source) pairs (the `--lora NAME=SOURCE`, repeatable).
     pub adapters: Vec<(String, String)>,
-    /// The max concurrent resident tenants (the registered-tier cap, the
-    /// weights on GPU).
-    #[serde(default)]
-    pub max_tenants: Option<usize>,
-    /// The max distinct tenants in one batch (the active-tier cap, the bank
-    /// slots). The `0` means unlimited (no active cap).
-    #[serde(default)]
-    pub max_active: Option<usize>,
-    /// The max resident adapter bytes (the GPU memory bound).
-    #[serde(default)]
-    pub max_bytes: Option<u64>,
-    /// The eviction policy (the "lru"/"fifo").
-    #[serde(default)]
-    pub eviction_policy: Option<String>,
-    /// The pinned tenants (the SLA guarantee, never evicted).
-    #[serde(default)]
-    pub pinned: Vec<String>,
-    /// The unknown-adapter behavior: the `true` falls back to the
-    /// base model, the `false` returns a 404.
-    #[serde(default)]
+    pub max_tenants: usize,
+    pub max_bytes: u64,
     pub allow_base_fallback: bool,
+    pub admin_dir: Option<std::path::PathBuf>,
+}
+
+impl Default for LoraConfig {
+    fn default() -> Self {
+        Self {
+            adapters: Vec::new(),
+            max_tenants: 16,
+            max_bytes: 256 << 20,
+            allow_base_fallback: false,
+            admin_dir: None,
+        }
+    }
+}
+
+impl LoraConfig {
+    pub fn enabled(&self) -> bool {
+        !self.adapters.is_empty() || self.admin_dir.is_some()
+    }
+
+    pub fn validate_selection(&self, names: &[String]) -> candle_core::Result<()> {
+        for (i, name) in names.iter().enumerate() {
+            if names[..i].contains(name) || !self.adapters.iter().any(|(id, _)| id == name) {
+                candle_core::bail!("Unknown or duplicate LoRA adapter '{name}'");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(feature = "python"))]
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub struct EngineConfig {
     pub model_id: Option<String>,
     pub weight_path: Option<String>,
@@ -527,10 +531,6 @@ pub struct EngineConfig {
     /// External DFlash2 draft model (HuggingFace id or local directory).
     #[serde(default)]
     pub draft_model: Option<String>,
-    /// The LoRA multi-tenant serving config (the operator surface). The
-    /// `adapters` is the (name, source) list (the `--lora NAME=SOURCE`), the
-    /// budgets + the policy + the pinned tenants. The empty config = no LoRA
-    /// (the prior operation, the zero overhead).
     #[serde(default)]
     pub lora: LoraConfig,
     pub enable_tool_grammar: bool,
@@ -547,6 +547,7 @@ fn default_master_port() -> u16 {
 #[pyclass]
 #[allow(unused_variables)]
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub struct EngineConfig {
     #[pyo3(get, set)]
     pub model_id: Option<String>,
@@ -650,7 +651,6 @@ pub struct EngineConfig {
     #[pyo3(get, set)]
     #[serde(default)]
     pub draft_model: Option<String>,
-    #[pyo3(get)]
     #[serde(default)]
     pub lora: LoraConfig,
     #[pyo3(get, set)]
@@ -673,10 +673,9 @@ impl EngineConfig {
         self.num_speculative_tokens = tokens;
         self
     }
-}
 
-#[cfg(not(feature = "python"))]
-impl EngineConfig {
+    // Shared by the CLI, EngineBuilder and the Python constructor. Keep
+    // Python-only keyword arguments in the PyO3 wrapper.
     pub fn new(
         model_id: Option<String>,
         weight_path: Option<String>,
@@ -718,7 +717,6 @@ impl EngineConfig {
         enable_tool_grammar: bool,
         num_speculative_tokens: Option<usize>,
         draft_model: Option<String>,
-        lora: LoraConfig,
     ) -> Self {
         let mut device_ids = device_ids.unwrap_or_default();
         if device_ids.is_empty() {
@@ -743,7 +741,10 @@ impl EngineConfig {
             block_size: if cfg!(feature = "metal") { 32 } else { 64 },
             max_num_seqs: max_num_seqs.unwrap_or(32),
             max_num_parallel_reqs: max_num_seqs.unwrap_or(32), // placeholder; finalized after memory planning
+            #[cfg(not(feature = "python"))]
             max_num_batched_tokens: max_num_seqs.unwrap_or(32) * 1024, //placeholder
+            #[cfg(feature = "python")]
+            max_num_batched_tokens: 32768, //placeholder
             max_kv_cache_tokens: 0,
             config_model_len,
             max_model_len, //placeholder
@@ -780,7 +781,7 @@ impl EngineConfig {
             master_port,
             num_speculative_tokens,
             draft_model,
-            lora,
+            lora: Default::default(),
             enable_tool_grammar,
         }
     }
@@ -879,18 +880,10 @@ pub struct SamplingParams {
     /// When set, grammar constraints are deferred until after reasoning ends.
     #[serde(default)]
     pub guidance_reasoning_end_ids: Vec<u32>,
-    /// The LoRA tenant id (the per-request adapter selection). When set, the
-    /// runner activates this tenant's LoRA adapters for the forward pass (the
-    /// `set_active_tenant`). The `None` means the base model (no adapter).
-    #[serde(default)]
-    pub lora_tenant: Option<String>,
-    /// The LoRA tenant stack (the additive multi-adapter composition). When
-    /// non-empty, the runner composes all listed tenants' deltas additively:
-    /// `base + sum_j scaling_j * (x @ A_j) @ B_j`. This takes precedence over
-    /// the single `lora_tenant` (the prior behavior). The empty means no stack
-    /// (the single-tenant or base-model path).
-    #[serde(default)]
-    pub lora_tenants: Vec<String>,
+    /// Ordered additive stack. Separate IPC variants carry these names so
+    /// existing sequence and PD wire layouts are unchanged.
+    #[serde(skip)]
+    pub lora_adapters: Vec<String>,
 }
 
 #[cfg(feature = "python")]
@@ -941,16 +934,11 @@ pub struct SamplingParams {
     /// When set, grammar constraints are deferred until after reasoning ends.
     #[serde(default)]
     pub guidance_reasoning_end_ids: Vec<u32>,
-    /// The LoRA tenant id (the per-request adapter selection). The `None` means
-    /// the base model (no adapter). Mirrors the non-python SamplingParams.
+    /// Ordered additive stack. Separate IPC variants carry these names so
+    /// existing sequence and PD wire layouts are unchanged.
+    #[serde(skip)]
     #[pyo3(get, set)]
-    #[serde(default)]
-    pub lora_tenant: Option<String>,
-    /// The LoRA tenant stack (the additive multi-adapter composition). The empty
-    /// means no stack. Mirrors the non-python SamplingParams.
-    #[pyo3(get, set)]
-    #[serde(default)]
-    pub lora_tenants: Vec<String>,
+    pub lora_adapters: Vec<String>,
 }
 
 #[cfg(not(feature = "python"))]
@@ -984,8 +972,7 @@ impl SamplingParams {
             grammar_json: None,
             reasoning_effort,
             guidance_reasoning_end_ids: Vec::new(),
-            lora_tenant: None,
-            lora_tenants: Vec::new(),
+            lora_adapters: Vec::new(),
         }
     }
 
@@ -1007,8 +994,7 @@ impl SamplingParams {
             grammar_json: None,
             reasoning_effort: None,
             guidance_reasoning_end_ids: Vec::new(),
-            lora_tenant: None,
-            lora_tenants: Vec::new(),
+            lora_adapters: Vec::new(),
         }
     }
 }
@@ -1032,8 +1018,7 @@ impl Default for SamplingParams {
             grammar_json: None,
             reasoning_effort: None,
             guidance_reasoning_end_ids: Vec::new(),
-            lora_tenant: None,
-            lora_tenants: Vec::new(),
+            lora_adapters: Vec::new(),
         }
     }
 }

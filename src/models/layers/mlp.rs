@@ -32,6 +32,7 @@ enum GateUpProjection {
 }
 
 pub struct MLP {
+    lora: Option<[crate::core::lora::Site; 3]>,
     #[cfg(feature = "metal-graph")]
     graph: super::metal_graph::MlpGraph,
     gate_up_proj: GateUpProjection,
@@ -70,6 +71,7 @@ impl MLP {
             dtype,
         )?;
         Ok(Self {
+            lora: None,
             #[cfg(feature = "metal-graph")]
             graph: Default::default(),
             gate_up_proj,
@@ -388,9 +390,7 @@ impl MLP {
                     block_size,
                     sm_version,
                     vec![local_gate, local_up],
-                )?
-                .with_tp(comm.rank(), comm.world_size())
-                .with_lora_module(format!("{}.gate_up_proj", vb.module_path()));
+                )?;
                 return Ok(Some(GateUpProjection::Packed(merged)));
             }
 
@@ -416,9 +416,7 @@ impl MLP {
                 None,
                 vec![gate_weight.dim(0)?, up_weight.dim(0)?],
                 &None,
-            )?
-            .with_tp(comm.rank(), comm.world_size())
-            .with_lora_module(format!("{}.gate_up_proj", vb.module_path()));
+            )?;
             return Ok(Some(GateUpProjection::Packed(merged)));
         }
 
@@ -467,9 +465,7 @@ impl MLP {
                 block_size,
                 sm_version,
                 vec![local_gate, local_up],
-            )?
-            .with_tp(comm.rank(), comm.world_size())
-            .with_lora_module(format!("{}.gate_up_proj", vb.module_path()));
+            )?;
             return Ok(Some(GateUpProjection::Packed(merged)));
         }
 
@@ -495,9 +491,7 @@ impl MLP {
             None,
             vec![gate_weight.dim(0)?, up_weight.dim(0)?],
             &None,
-        )?
-        .with_tp(comm.rank(), comm.world_size())
-        .with_lora_module(format!("{}.gate_up_proj", vb.module_path()));
+        )?;
         Ok(Some(GateUpProjection::Packed(merged)))
     }
 
@@ -583,7 +577,7 @@ impl MLP {
                 quant_cfg,
                 quant,
                 dtype,
-            )?.with_lora_module(format!("{}.gate_proj", vb.module_path()));
+            )?;
 
             let up_proj = TensorParallelColumnLinear::load_with_shard(
                 hidden_size,
@@ -610,7 +604,7 @@ impl MLP {
                 quant_cfg,
                 quant,
                 dtype,
-            )?.with_lora_module(format!("{}.up_proj", vb.module_path()));
+            )?;
             if is_qvar_builder && !gate_up_merged {
                 Self::merge_gguf_gate_up(gate_proj, up_proj, dtype)
             } else {
@@ -630,9 +624,26 @@ impl MLP {
             quant_cfg,
             quant,
             dtype,
-        )?.with_lora_module(format!("{}.down_proj", vb.module_path()));
+        )?;
 
+        use crate::core::lora::Site;
+        let path = vb.module_path();
+        let col = shard(0, comm.rank(), comm.world_size());
+        let lora = (|| {
+            Some([
+                Site::new(path, "gate_proj", hidden_size, intermediate_size, col)?,
+                Site::new(path, "up_proj", hidden_size, intermediate_size, col)?,
+                Site::new(
+                    path,
+                    "down_proj",
+                    intermediate_size,
+                    hidden_size,
+                    shard(1, comm.rank(), comm.world_size()),
+                )?,
+            ])
+        })();
         Ok(Self {
+            lora,
             #[cfg(feature = "metal-graph")]
             graph: Default::default(),
             gate_up_proj,
@@ -654,7 +665,12 @@ impl MLP {
         router: &super::linear::LinearX,
     ) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
-        if self.swiglu_limit <= 0. && matches!(self.activation, Activation::Silu) {
+        if !self
+            .lora
+            .is_some_and(|sites| sites.iter().any(|site| site.selected()))
+            && self.swiglu_limit <= 0.
+            && matches!(self.activation, Activation::Silu)
+        {
             if let GateUpProjection::Separate { gate_proj, up_proj } = &self.gate_up_proj {
                 if let Some(out) = self
                     .down_proj
@@ -705,7 +721,10 @@ impl MLP {
         // ran `silu(gate) * up` (two more launches); the fused kernel reads the
         // packed output in place.  BF16/F16/F32 are supported by the CUDA and
         // Metal kernels. Clipped activations use separate projections below.
-        if self.swiglu_limit <= 0.0
+        if !self
+            .lora
+            .is_some_and(|[gate, up, _]| gate.selected() || up.selected())
+            && self.swiglu_limit <= 0.0
             && matches!(self.activation, Activation::Silu)
             && matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32)
         {
@@ -714,7 +733,9 @@ impl MLP {
                     if splits.len() == 2 && splits[0] == splits[1] {
                         let activated =
                             attention_rs::silu_and_mul::silu_and_mul(&packed, splits[0])?;
-                        return self.down_proj.forward(&activated);
+                        return self
+                            .down_proj
+                            .forward_with_lora(&activated, self.lora.map(|sites| sites[2]));
                     }
                 }
             }
@@ -766,6 +787,11 @@ impl MLP {
                 (gate, up)
             }
         };
+        let (gate, up) = if let Some([gate_site, up_site, _]) = self.lora {
+            (gate_site.apply(xs, gate)?, up_site.apply(xs, up)?)
+        } else {
+            (gate, up)
+        };
         let activated = if self.swiglu_limit > 0.0 && matches!(self.activation, Activation::Silu) {
             // DeepSeek V4's reference Expert promotes both projections to
             // FP32, clamps asymmetrically (gate <= limit, up in [-limit,
@@ -782,7 +808,9 @@ impl MLP {
             {
                 let activated =
                     attention_rs::deepseek_v4::clipped_swiglu(&gate, &up, self.swiglu_limit)?;
-                return self.down_proj.forward(&activated);
+                return self
+                    .down_proj
+                    .forward_with_lora(&activated, self.lora.map(|sites| sites[2]));
             }
             let gate = gate.to_dtype(DType::F32)?.minimum(self.swiglu_limit)?;
             let up = up
@@ -793,7 +821,8 @@ impl MLP {
         } else {
             (self.activation.forward(&gate)? * up)?
         };
-        self.down_proj.forward(&activated)
+        self.down_proj
+            .forward_with_lora(&activated, self.lora.map(|sites| sites[2]))
     }
 }
 

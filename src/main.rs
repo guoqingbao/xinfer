@@ -218,7 +218,7 @@ async fn run() -> Result<()> {
         }
     }
 
-    let econfig = EngineConfig::new(
+    let mut econfig = EngineConfig::new(
         args.model_id,
         args.weight_path,
         args.weight_file,
@@ -259,26 +259,20 @@ async fn run() -> Result<()> {
         args.enable_tool_grammar,
         args.num_speculative_tokens,
         args.draft_model.clone(),
-        xinfer::utils::config::LoraConfig {
-            adapters: args
-                .lora
-                .iter()
-                .filter_map(|spec| {
-                    let (name, source) = spec
-                        .split_once('=')
-                        .map(|(n, s)| (n.to_string(), s.to_string()))
-                        .unwrap_or_else(|| (spec.clone(), spec.clone()));
-                    Some((name, source))
-                })
-                .collect(),
-            max_tenants: args.lora_max_tenants,
-            max_active: args.lora_max_active,
-            max_bytes: args.lora_max_bytes,
-            eviction_policy: args.lora_eviction_policy.clone(),
-            pinned: args.lora_pin.clone(),
-            allow_base_fallback: args.lora_allow_base_fallback,
-        },
     );
+    for spec in &args.lora {
+        let Some((name, source)) = spec.split_once('=') else {
+            candle_core::bail!("Expected --lora NAME=SOURCE");
+        };
+        econfig
+            .lora
+            .adapters
+            .push((name.to_owned(), source.to_owned()));
+    }
+    econfig.lora.max_tenants = args.lora_max_tenants;
+    econfig.lora.max_bytes = args.lora_max_bytes;
+    econfig.lora.admin_dir = args.lora_admin_dir.clone();
+    econfig.lora.allow_base_fallback = args.lora_allow_base_fallback;
 
     // Multi-node worker nodes run a daemon loop instead of the full engine
     if econfig.num_nodes > 1 && econfig.node_rank > 0 {

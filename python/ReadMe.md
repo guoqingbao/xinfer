@@ -47,6 +47,15 @@ for item in stream:
    print(item.data)
 ```
 
+### LoRA serving
+
+```bash
+python3 -m xinfer.server --w /data/Qwen4-35B-A3B-FP8 --max-num-seqs 4 \
+  --lora terse=Shockem/Qwen4-35b-A3B-Terse-Coder-LoRA --lora review=/models/review
+```
+
+The API listens on `0.0.0.0:8000` by default. Use a compatible local adapter in place of `/models/review`. Select `Qwen4-35B-A3B-FP8:terse`, `Qwen4-35B-A3B-FP8:review` or the base ID in each request. See [the Python batch example](../docs/lora.md#python-batch-generation).
+
 ### Client Usage of Prefix Cache
 
 **Key changes for the client:**

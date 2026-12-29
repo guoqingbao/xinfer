@@ -265,14 +265,48 @@ pub enum MessageType {
     UsableMemoryLeft(EngineConfig),
     /// shutdown subprocesses
     Shutdown,
+    // Preserve the base wire format and all existing bincode discriminants.
+    RunLoraPrefill(Vec<(Sequence, Vec<String>)>),
+    RunLoraDecode(Vec<(DecodeSequence, Vec<String>)>),
+}
+
+impl MessageType {
+    fn restore_lora(self) -> Self {
+        match self {
+            Self::RunLoraPrefill(rows) => Self::RunPrefill((
+                rows.into_iter()
+                    .map(|(mut row, names)| {
+                        row.sampling_params.lora_adapters = names;
+                        row
+                    })
+                    .collect(),
+                true,
+            )),
+            Self::RunLoraDecode(rows) => Self::RunDecode((
+                rows.into_iter()
+                    .map(|(mut row, names)| {
+                        row.sampling_params.lora_adapters = names;
+                        row
+                    })
+                    .collect(),
+                false,
+            )),
+            other => other,
+        }
+    }
 }
 
 //inter-node communication
 pub fn send_local(
     streams: &mut Vec<LocalStream>,
     message: &MessageType,
+    use_json: bool,
 ) -> std::io::Result<()> {
-    let serialized = rmp_serde::to_vec(message).expect("MsgPack serialization failed");
+    let serialized = if use_json {
+        serde_json::to_vec(message).expect("JSON serialization failed")
+    } else {
+        bincode::serialize(message).expect("Bincode serialization failed")
+    };
 
     for stream in streams.iter_mut() {
         stream.write_all(&(serialized.len() as u32).to_le_bytes())?;
@@ -292,7 +326,7 @@ pub fn send_local(
     Ok(())
 }
 
-pub fn receive_local(stream: &mut LocalStream) -> std::io::Result<MessageType> {
+pub fn receive_local(stream: &mut LocalStream, use_json: bool) -> std::io::Result<MessageType> {
     let mut length_buf = [0u8; 4];
     stream.read_exact(&mut length_buf)?;
     let length = u32::from_le_bytes(length_buf) as usize;
@@ -300,17 +334,26 @@ pub fn receive_local(stream: &mut LocalStream) -> std::io::Result<MessageType> {
     let mut serialized = vec![0u8; length];
     stream.read_exact(&mut serialized)?;
 
-    let message: MessageType = rmp_serde::from_slice(&serialized).map_err(|err| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("MsgPack deserialization failed: {err}"),
-        )
-    })?;
+    let message: MessageType = if use_json {
+        serde_json::from_slice(&serialized).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("JSON deserialization failed: {err}"),
+            )
+        })?
+    } else {
+        bincode::deserialize(&serialized).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Bincode deserialization failed: {err}"),
+            )
+        })?
+    };
 
     // Send acknowledgment
     stream.write_all(&[1])?;
     stream.flush()?;
-    Ok(message)
+    Ok(message.restore_lora())
 }
 
 pub fn send_and_expect_ack(
@@ -320,11 +363,11 @@ pub fn send_and_expect_ack(
     rank: usize,
 ) -> candle_core::Result<()> {
     use interprocess::TryClone;
-    send_local(&mut vec![stream.try_clone()?], msg)?;
+    send_local(&mut vec![stream.try_clone()?], msg, true)?;
 
     crate::log_info!("Waiting runner {} {} response...", rank, stage);
 
-    match receive_local(stream)? {
+    match receive_local(stream, false)? {
         MessageType::InitAck(true) => Ok(()),
         _ => candle_core::bail!("Runner {} failed during {}", rank, stage),
     }
@@ -380,10 +423,12 @@ macro_rules! def_broadcast_message_to_runners {
                             // Send the message
                             send_local(
                                 &mut vec![stream.try_clone()?],
-                                &$msg_variant($($msg_arg),*))?;
+                                &$msg_variant($($msg_arg),*),
+                                false,
+                            )?;
 
                             // Wait for the response
-                            let response = receive_local(&mut stream)?;
+                            let response = receive_local(&mut stream, false)?;
                             match response {
                                 // Match on the expected response containing the value
                                 $resp_variant(value) => {
@@ -423,9 +468,9 @@ macro_rules! def_broadcast_message_to_runners {
                         .into_par_iter()
                         .map(|mut stream| {
                             let msg = request.clone();
-                            send_local(&mut vec![stream.try_clone()?], &msg)?;
+                            send_local(&mut vec![stream.try_clone()?], &msg, false)?;
 
-                            let response = receive_local(&mut stream)?;
+                            let response = receive_local(&mut stream, false)?;
                             match response {
                                 $resp_variant(value) => Ok(value),
                                 other => {
@@ -436,7 +481,7 @@ macro_rules! def_broadcast_message_to_runners {
                         .collect();
 
                     let mut values = local_results?;
-                    let serialized = rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
+                    let serialized = bincode::serialize(&request).expect("Bincode serialization failed");
 
                     for tcp_stream in remote_streams.iter_mut() {
                         crate::utils::multi_node::send_tcp(tcp_stream, &serialized)?;
@@ -444,8 +489,8 @@ macro_rules! def_broadcast_message_to_runners {
 
                     for tcp_stream in remote_streams.iter_mut() {
                         let data = crate::utils::multi_node::recv_tcp(tcp_stream)?;
-                        let response: MessageType = rmp_serde::from_slice(&data)
-                            .expect("MsgPack deserialization failed");
+                        let response: MessageType = bincode::deserialize(&data)
+                            .expect("Bincode deserialization failed");
                         match response {
                             $resp_variant(value) => values.push(value),
                             MessageType::Error(err) => {
@@ -537,7 +582,7 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let _ = heartbeat_worker(None, true, stop_flag.clone(), &uuid_str);
 
-    let msg = receive_local(&mut stream)?;
+    let msg = receive_local(&mut stream, true)?;
     let runner = match msg {
         MessageType::Init(mut init_req) => {
             crate::log_info!("Received init request: {:?}", init_req);
@@ -682,7 +727,9 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
 
             send_local(
                 &mut vec![stream.try_clone()?],
-                &MessageType::InitAck(true))?;
+                &MessageType::InitAck(true),
+                false,
+            )?;
             runner
         }
         _ => {
@@ -693,7 +740,7 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
 
     model_loaded.store(true, Ordering::SeqCst);
     loop {
-        match receive_local(&mut stream) {
+        match receive_local(&mut stream, false) {
             Ok(MessageType::Shutdown) => {
                 crate::log_info!("Runner exit");
                 break;
@@ -708,7 +755,9 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::RunResponse(outputs.unwrap_or(vec![])))?;
+                    &MessageType::RunResponse(outputs.unwrap_or(vec![])),
+                    false,
+                )?;
             }
             Ok(MessageType::RunDecode((sequences, is_prefill))) => {
                 let outputs = runner.run(Seqs::DecodeVec(&sequences), is_prefill);
@@ -717,7 +766,9 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::RunResponse(outputs.unwrap_or(vec![])))?;
+                    &MessageType::RunResponse(outputs.unwrap_or(vec![])),
+                    false,
+                )?;
             }
             Ok(MessageType::RunDecodeDFlash(sequences)) => {
                 let outputs = runner.run_dflash_decode(Seqs::DecodeVec(&sequences));
@@ -726,7 +777,9 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::RunResponseDFlash(outputs.unwrap_or_default()))?;
+                    &MessageType::RunResponseDFlash(outputs.unwrap_or_default()),
+                    false,
+                )?;
             }
             Ok(MessageType::RunEmbed((sequences, strategy))) => {
                 use crate::core::sequence::Sequence;
@@ -738,7 +791,9 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::RunResponseEmbed(outputs.unwrap_or(vec![vec![]])))?;
+                    &MessageType::RunResponseEmbed(outputs.unwrap_or(vec![vec![]])),
+                    false,
+                )?;
             }
             Ok(MessageType::LoadingProgress(_)) => {
                 crate::log_info!("Received loading progress message");
@@ -755,7 +810,9 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::KVCacheSwapResponse(ret.is_ok()))?;
+                    &MessageType::KVCacheSwapResponse(ret.is_ok()),
+                    false,
+                )?;
             }
             Ok(MessageType::FinishDecode(id)) => {
                 runner.finished(id);
@@ -773,7 +830,9 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::CaptureMambaPrefixStateResponse(ret.unwrap_or(false)))?;
+                    &MessageType::CaptureMambaPrefixStateResponse(ret.unwrap_or(false)),
+                    false,
+                )?;
             }
             Ok(MessageType::HasMambaPrefixState(hash)) => {
                 let ret = runner.has_mamba_prefix_state(hash);
@@ -782,7 +841,9 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::HasMambaPrefixStateResponse(ret.unwrap_or(false)))?;
+                    &MessageType::HasMambaPrefixStateResponse(ret.unwrap_or(false)),
+                    false,
+                )?;
             }
             Ok(MessageType::RemoveMambaPrefixState(hash)) => {
                 let ret = runner.remove_mamba_prefix_state(hash);
@@ -791,19 +852,25 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::RemoveMambaPrefixStateResponse(ret.unwrap_or(false)))?;
+                    &MessageType::RemoveMambaPrefixStateResponse(ret.unwrap_or(false)),
+                    false,
+                )?;
             }
             Ok(MessageType::TransferPrefill(sequence)) => {
                 let ret = runner.transfer_prefill(&sequence);
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::TransferPrefillResponse(ret.is_ok()))?;
+                    &MessageType::TransferPrefillResponse(ret.is_ok()),
+                    false,
+                )?;
             }
             Ok(MessageType::ReceivePrefill(id)) => {
                 let ret = runner.try_receive_prefill(id);
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::ReceivePrefillResponse(ret.unwrap_or((false, None))))?;
+                    &MessageType::ReceivePrefillResponse(ret.unwrap_or((false, None))),
+                    false,
+                )?;
             }
             Ok(MessageType::CheckPrefillStatus(id)) => {
                 let status = runner.check_prefill_status(id);
@@ -811,7 +878,9 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                     &mut vec![stream.try_clone()?],
                     &MessageType::CheckPrefillStatusResponse(
                         status.is_ok() && status.unwrap_or(false),
-                    ))?;
+                    ),
+                    false,
+                )?;
             }
             Ok(MessageType::KvCacheSend((sequence, token))) => {
                 let ret = runner.send_kvcache(&sequence, token);
@@ -820,7 +889,9 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::KvCacheSendResponse(ret.is_ok()))?;
+                    &MessageType::KvCacheSendResponse(ret.is_ok()),
+                    false,
+                )?;
             }
             Ok(MessageType::KvCacheReceive(sequence)) => {
                 let ret = runner.receive_kvcache(&sequence);
@@ -829,13 +900,17 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::KvCacheReceiveResponse(ret.unwrap_or((false, 0, 0, 0))))?;
+                    &MessageType::KvCacheReceiveResponse(ret.unwrap_or((false, 0, 0, 0))),
+                    false,
+                )?;
             }
             Ok(MessageType::KvCacheRelease(id)) => {
                 let status = runner.release_remote_kvcache(id);
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::KvCacheReleaseResponse(status.is_ok() && status.unwrap_or(false)))?;
+                    &MessageType::KvCacheReleaseResponse(status.is_ok() && status.unwrap_or(false)),
+                    false,
+                )?;
             }
             Ok(MessageType::CheckKvCacheRelease(id)) => {
                 let status = runner.check_kvcache_release(id);
@@ -843,7 +918,9 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                     &mut vec![stream.try_clone()?],
                     &MessageType::CheckKvCacheReleaseResponse(
                         status.is_ok() && status.unwrap_or(false),
-                    ))?;
+                    ),
+                    false,
+                )?;
             }
             Ok(MessageType::RunDecodeMTP(sequences)) => {
                 let outputs = runner.run_mtp_decode(Seqs::DecodeVec(&sequences));
@@ -851,13 +928,17 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                     Ok(multi_tokens) => {
                         send_local(
                             &mut vec![stream.try_clone()?],
-                            &MessageType::RunResponseMTP(multi_tokens))?;
+                            &MessageType::RunResponseMTP(multi_tokens),
+                            false,
+                        )?;
                     }
                     Err(e) => {
                         crate::log_error!("Runner MTP decode error: {:?}", e);
                         send_local(
                             &mut vec![stream.try_clone()?],
-                            &MessageType::RunResponseMTP(vec![]))?;
+                            &MessageType::RunResponseMTP(vec![]),
+                            false,
+                        )?;
                     }
                 }
             }
@@ -868,7 +949,9 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::ClearBlocksResponse(ret.is_ok()))?;
+                    &MessageType::ClearBlocksResponse(ret.is_ok()),
+                    false,
+                )?;
             }
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::UnexpectedEof {
@@ -884,4 +967,36 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
     stop_flag.store(true, Ordering::Relaxed);
     crate::log_info!("Runner finished");
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod lora_tests {
+    use super::*;
+
+    #[test]
+    fn ipc_preserves_selections_and_the_base_wire_layout() {
+        let mut seq = Sequence::new(vec![1, 2, 3], 4, Default::default(), &None, -1);
+        seq.block_table.push(0);
+        let plain = bincode::serialize(&seq).unwrap();
+        let names = vec!["a".to_owned(), "b".to_owned()];
+        seq.sampling_params.lora_adapters = names.clone();
+        assert_eq!(bincode::serialize(&seq).unwrap(), plain);
+        let roundtrip = |msg: MessageType| {
+            let bytes = bincode::serialize(&msg).unwrap();
+            bincode::deserialize::<MessageType>(&bytes)
+                .unwrap()
+                .restore_lora()
+        };
+        let decode = DecodeSequence::new(&seq);
+        let prefill = roundtrip(MessageType::RunLoraPrefill(vec![(seq, names.clone())]));
+        let MessageType::RunPrefill((rows, true)) = prefill else {
+            panic!("expected prefill")
+        };
+        assert_eq!(rows[0].sampling_params.lora_adapters, names);
+        let decode = roundtrip(MessageType::RunLoraDecode(vec![(decode, names.clone())]));
+        let MessageType::RunDecode((rows, false)) = decode else {
+            panic!("expected decode")
+        };
+        assert_eq!(rows[0].sampling_params.lora_adapters, names);
+    }
 }

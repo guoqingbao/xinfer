@@ -3,7 +3,7 @@ use crate::core::GenerationOutput;
 use crate::server::{build_messages_and_images, run_server, ChatMessage};
 use crate::tools::Tool;
 use crate::utils::chat_template::Message;
-use crate::utils::config::{EngineConfig, LoraConfig, SamplingParams};
+use crate::utils::config::{EngineConfig, SamplingParams};
 use crate::utils::get_dtype;
 use candle_core::{DType, Result};
 use parking_lot::RwLock;
@@ -25,6 +25,7 @@ pub enum ModelRepo {
 #[derive(Clone, Debug)]
 pub struct EngineBuilder {
     repo: ModelRepo,
+    lora: Vec<(String, String)>,
     isq: Option<String>,
     dtype: Option<DType>,
     flash_attn: Option<bool>,
@@ -42,6 +43,7 @@ impl EngineBuilder {
     pub fn new(repo: ModelRepo) -> Self {
         Self {
             repo,
+            lora: Vec::new(),
             isq: None,
             dtype: None,
             flash_attn: None,
@@ -54,6 +56,12 @@ impl EngineBuilder {
             yarn_scaling_factor: None,
             device_ids: None,
         }
+    }
+
+    /// Register a PEFT adapter. Select it with SamplingParams::lora_adapters.
+    pub fn with_lora(mut self, name: impl Into<String>, source: impl Into<String>) -> Self {
+        self.lora.push((name.into(), source.into()));
+        self
     }
 
     pub fn with_isq(mut self, isq: impl Into<String>) -> Self {
@@ -116,7 +124,6 @@ impl EngineBuilder {
         Ok(self)
     }
 
-    #[cfg(not(feature = "python"))]
     pub fn build(self) -> Result<Engine> {
         let (model_id, weight_path, weight_file) = match self.repo {
             ModelRepo::ModelID((model_id, filename)) => (
@@ -172,9 +179,9 @@ impl EngineBuilder {
             false,
             None, // num_speculative_tokens
             None, // draft_model
-            LoraConfig::default(), // lora
         );
 
+        econfig.lora.adapters = self.lora;
         if let Some(kv_dtype) = self.kvcache_dtype {
             econfig.kvcache_dtype = kv_dtype;
         }

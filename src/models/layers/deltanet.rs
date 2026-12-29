@@ -56,6 +56,7 @@ struct ProjectedGdnInputs {
 }
 
 pub struct GatedDeltaNet {
+    lora: Option<[crate::core::lora::Site; 5]>,
     #[cfg(feature = "cuda")]
     qwen4_verify: bool,
     projection: GdnProjection,
@@ -271,13 +272,13 @@ impl GatedDeltaNet {
                     None,
                     vec![k / world, k / world, v / world, v / world],
                     &None,
-                )?.with_tp(rank, world),
+                )?,
                 in_proj_ba: MergedParallelColumnLinear::from_packed_local(
                     ba,
                     None,
                     vec![n / world, n / world],
                     &None,
-                )?.with_tp(rank, world),
+                )?,
             });
         }
 
@@ -293,8 +294,7 @@ impl GatedDeltaNet {
             &qc_qkvz,
             &q_qkvz,
             dtype,
-        )
-        .map(|l| l.with_lora_module(format!("{}.in_proj_qkvz", vb.module_path())));
+        );
 
         let vb_ba = vb.pp("in_proj_ba");
         let (qc_ba, q_ba) = Self::resolve_quant_for_weight(&vb_ba, &quantization_config, &quant);
@@ -307,8 +307,7 @@ impl GatedDeltaNet {
             &qc_ba,
             &q_ba,
             dtype,
-        )
-        .map(|l| l.with_lora_module(format!("{}.in_proj_ba", vb.module_path())));
+        );
 
         match (fused_qkvz, fused_ba) {
             (Ok(in_proj_qkvz), Ok(in_proj_ba)) => {
@@ -345,7 +344,6 @@ impl GatedDeltaNet {
                     )
                 },
             )
-            .map(|l| l.with_lora_module(format!("{}.in_proj_z", vb.module_path())))
         } else {
             let vb_z = vb.pp(projection_key_map["in_proj_z"]);
             let (qc_z, q_z) = Self::resolve_quant_for_weight(&vb_z, &quantization_config, &quant);
@@ -359,7 +357,6 @@ impl GatedDeltaNet {
                 &q_z,
                 dtype,
             )
-            .map(|l| l.with_lora_module(format!("{}.in_proj_z", vb.module_path())))
         };
 
         let split_b = if vb.is_qvar_builder() && num_k_heads_global != num_v_heads_global {
@@ -372,7 +369,6 @@ impl GatedDeltaNet {
                 DType::F32,
                 |w| undo_tiled_v_heads_first_dim(&w, num_k_heads_global, num_v_heads_global, 1),
             )
-            .map(|l| l.with_lora_module(format!("{}.in_proj_b", vb.module_path())))
         } else {
             let vb_b = vb.pp(projection_key_map["in_proj_b"]);
             let (qc_b, q_b) = Self::resolve_quant_for_weight(&vb_b, &quantization_config, &quant);
@@ -386,7 +382,6 @@ impl GatedDeltaNet {
                 &q_b,
                 dtype,
             )
-            .map(|l| l.with_lora_module(format!("{}.in_proj_b", vb.module_path())))
         };
         let split_a = if vb.is_qvar_builder() && num_k_heads_global != num_v_heads_global {
             load_restored_gguf_column_linear(
@@ -398,7 +393,6 @@ impl GatedDeltaNet {
                 DType::F32,
                 |w| undo_tiled_v_heads_first_dim(&w, num_k_heads_global, num_v_heads_global, 1),
             )
-            .map(|l| l.with_lora_module(format!("{}.in_proj_a", vb.module_path())))
         } else {
             let vb_a = vb.pp(projection_key_map["in_proj_a"]);
             let (qc_a, q_a) = Self::resolve_quant_for_weight(&vb_a, &quantization_config, &quant);
@@ -412,7 +406,6 @@ impl GatedDeltaNet {
                 &q_a,
                 dtype,
             )
-            .map(|l| l.with_lora_module(format!("{}.in_proj_a", vb.module_path())))
         };
 
         match (split_z, split_b, split_a) {
@@ -435,7 +428,6 @@ impl GatedDeltaNet {
                             comm.clone(),
                             DType::F32,
                         )
-                        .map(|l| l.with_lora_module(format!("{}.in_proj_qkv", vb.module_path())))
                     } else {
                         let vb_qkv = vb.pp(projection_key_map["in_proj_qkv"]);
                         let (qc_qkv, q_qkv) =
@@ -452,7 +444,6 @@ impl GatedDeltaNet {
                             &q_qkv,
                             dtype,
                         )
-                        .map(|l| l.with_lora_module(format!("{}.in_proj_qkv", vb.module_path())))
                     };
 
                     match split_qkv_merged {
@@ -495,7 +486,6 @@ impl GatedDeltaNet {
                                 )
                             },
                         )
-                        .map(|l| l.with_lora_module(format!("{}.in_proj_qkv", vb.module_path())))
                     } else {
                         let vb_qkv = vb.pp(projection_key_map["in_proj_qkv"]);
                         let (qc_qkv, q_qkv) =
@@ -510,7 +500,6 @@ impl GatedDeltaNet {
                             &q_qkv,
                             dtype,
                         )
-                        .map(|l| l.with_lora_module(format!("{}.in_proj_qkv", vb.module_path())))
                     };
 
                 if let Ok(in_proj_qkv) = split_qkv_legacy {
@@ -636,9 +625,10 @@ impl GatedDeltaNet {
                 self.head_v_dim,
             )?
         };
-        let out = self
-            .out_proj
-            .forward(&gated_output.to_dtype(self.model_dtype)?)?;
+        let out = self.out_proj.forward_with_lora(
+            &gated_output.to_dtype(self.model_dtype)?,
+            self.lora.map(|sites| sites[4]),
+        )?;
         if out.dtype() != original_dtype {
             out.to_dtype(original_dtype)
         } else {
@@ -1030,7 +1020,6 @@ impl GatedDeltaNet {
                     )
                 },
             )?
-            .with_lora_module(format!("{}.out_proj", vb.module_path()))
         } else {
             let vb_out = vb.pp(gdn_key_map["out_proj"]);
             let (qc_out, q_out) = if is_quantized {
@@ -1047,7 +1036,6 @@ impl GatedDeltaNet {
                 &q_out,
                 dtype,
             )?
-            .with_lora_module(format!("{}.out_proj", vb.module_path()))
         };
 
         // GDN output norm (gated RMSNorm): both Qwen3.5 and Qwen3Next use per-head params.
@@ -1093,7 +1081,32 @@ impl GatedDeltaNet {
         } else {
             (None, None)
         };
+        use crate::core::lora::Site;
+        let path = vb.module_path();
+        let hidden = config.hidden_size;
+        let lora = (|| {
+            Some([
+                Site::packed(
+                    path,
+                    "in_proj_qkv",
+                    hidden,
+                    &[key_dim_global, key_dim_global, value_dim_global],
+                    sd,
+                )?,
+                Site::new(path, "in_proj_z", hidden, value_dim_global, sd)?,
+                Site::new(path, "in_proj_b", hidden, num_v_heads_global, sd)?,
+                Site::new(path, "in_proj_a", hidden, num_v_heads_global, sd)?,
+                Site::new(
+                    path,
+                    "out_proj",
+                    value_dim_global,
+                    hidden,
+                    shard(1, rank, world_size),
+                )?,
+            ])
+        })();
         Ok(Self {
+            lora,
             #[cfg(feature = "cuda")]
             qwen4_verify: config.mtp_enabled
                 && config
@@ -1151,6 +1164,16 @@ impl GatedDeltaNet {
         // Every projection layout returns QKV packed in the same order, so
         // both prefill and decode can share the packed convolution input.
         let ProjectedGdnInputs { qkv, z, b, a } = self.project_inputs(xs)?;
+        let (qkv, z, b, a) = if let Some([qkv_site, z_site, b_site, a_site, _]) = self.lora {
+            (
+                qkv_site.apply(xs, qkv)?,
+                z_site.apply(xs, z)?,
+                b_site.apply(xs, b)?,
+                a_site.apply(xs, a)?,
+            )
+        } else {
+            (qkv, z, b, a)
+        };
         let (qkv, z, b, a) = if qkv.dtype() != self.gdn_dtype {
             (
                 qkv.to_dtype(self.gdn_dtype)?,

@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterator, Tuple, Union, List, Literal, Mapping, Optional, Callable
 from enum import Enum
 from collections.abc import AsyncGenerator
@@ -47,6 +48,7 @@ class GenerationConfig:
 
 @dataclass
 class EngineConfig:
+    def add_lora(self, name: str, source: str) -> None: ...
     model_id: Optional[str]
     weight_path: Optional[str]
     weight_file: Optional[str]
@@ -90,7 +92,18 @@ class EngineConfig:
     node_rank: int
     master_addr: Optional[str]
     master_port: int
-    mtp_num_speculative_tokens: Optional[int]
+    num_speculative_tokens: Optional[int]
+    draft_model: Optional[str]
+    @property
+    def lora(self) -> dict[str, str]: ...
+    @property
+    def lora_max_tenants(self) -> int: ...
+    @property
+    def lora_max_bytes(self) -> int: ...
+    @property
+    def lora_admin_dir(self) -> Optional[Path]: ...
+    @property
+    def lora_allow_base_fallback(self) -> bool: ...
     enable_tool_grammar: bool
 
     def __init__(
@@ -133,11 +146,34 @@ class EngineConfig:
         master_addr: Optional[str] = None,
         master_port: int = 29500,
         enable_tool_grammar: bool = False,
-        mtp_num_speculative_tokens: Optional[int] = None,
+        num_speculative_tokens: Optional[int] = None,
+        draft_model: Optional[str] = None,
+        *,
+        lora: Optional[dict[str, str]] = None,
+        lora_max_tenants: Optional[int] = None,
+        lora_max_bytes: Optional[int] = None,
+        lora_admin_dir: Optional[Union[str, Path]] = None,
+        lora_allow_base_fallback: bool = False,
     ) -> None: ...
 
 @dataclass
 class SamplingParams:
+    def __init__(
+        self,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        ignore_eos: Optional[bool] = False,
+        top_k: Optional[int] = None,
+        top_p: Optional[float] = None,
+        session_id: Optional[str] = None,
+        frequency_penalty: Optional[float] = None,
+        presence_penalty: Optional[float] = None,
+        thinking: Optional[bool] = None,
+        grammar_json: Optional[str] = None,
+        *,
+        lora_adapters: Optional[List[str]] = None,
+    ) -> None: ...
+    lora_adapters: List[str]
     temperature: Optional[float]
     max_tokens: Optional[int]
     ignore_eos: Optional[bool]
@@ -189,7 +225,7 @@ class EngineStream:
     def __next__(self) -> StreamItem: ...
 
 class Engine:
-    def __init__(econfig: EngineConfig, dtype: DType) -> Engine:
+    def __init__(self, econfig: EngineConfig, dtype: str) -> None:
         """
         Create an xInfer engine with given engine config and dtype ("f16", "bf16", and "f32")
         """

@@ -4,12 +4,6 @@ use crate::models::hy_v4_flash::HyV4FlashForConditionalGeneration;
 use crate::models::muse_glimmer::MuseGlimmerForConditionalGeneration;
 // src/core/runner.rs
 use crate::models::layers::distributed::Comm;
-use crate::core::lora::{
-    activate_tenant, active_tenant, deactivate_tenant, ensure_tenant_loaded,
-    global_adapter_count, global_adapter_modules, init_global_site_registry, init_lora_registry,
-    set_active_tenant, set_global_registry, set_lora_execution, LoraExecution,
-    LoraRegistry, DEFAULT_LORA_MAX_BYTES,
-};
 use crate::models::layers::linear::set_linear_is_prefill;
 use crate::models::layers::VarBuilderX;
 use crate::models::qwen3_5_mtp::Qwen3_5MtpHead;
@@ -272,6 +266,7 @@ pub struct CpuTqLayerCache {
 }
 
 pub struct ModelRunner {
+    pub(crate) lora: Option<crate::core::lora::Catalog>,
     pub(crate) model: Model,
     gpu_kv_cache: Arc<Mutex<GpuKvCache>>,
     cpu_kv_cache: Arc<Mutex<CpuKvCache>>,
@@ -299,31 +294,6 @@ pub struct ModelRunner {
     pub(crate) mtp_num_speculative: usize,
     /// Optional external DFlash2 drafter.
     pub(crate) dflash_drafter: Option<crate::speculative::DFlashDrafter>,
-    /// The per-instance LoRA registry (the multi-tenant adapter set, the
-    /// shared-base + per-tenant delta). Empty when no adapter is configured.
-    /// The `Mutex` allows the on-demand load (the `ensure_tenant_loaded`, the
-    /// write path) to mutate the registry; the read path (the `apply_lora_delta`)
-    /// locks it briefly.
-    pub(crate) lora_registry: Arc<Mutex<LoraRegistry>>,
-    /// The per-tenant decode graph capturers (the LoRA + the CUDA graph). Each
-    /// loaded LoRA tenant gets its own captured decode graph (the base model +
-    /// that tenant's delta baked in at capture time), so a graph-replayed decode
-    /// for that tenant is fast + correct. The base model (no tenant) uses the
-    /// `decode_capturer`. The empty when no LoRA tenant is loaded (the prior
-    /// single-graph behavior).
-    #[cfg(all(feature = "cuda", feature = "graph"))]
-    pub tenant_decode_capturers: Mutex<HashMap<String, GraphCapturer<CudaGraphWrapper<CudaGraphFn>>>>,
-    /// The max number of sequences for the graph capture (the `graph_capture_max_num_seqs`
-    /// from the constructor). Stored so the per-tenant graph capture (the
-    /// `warmup_capture`) can build per-tenant `GraphCapturer`s with the same batch
-    /// sizing as the base capturer.
-    #[cfg(all(feature = "cuda", feature = "graph"))]
-    graph_capture_max_num_seqs: usize,
-    /// The model's hidden size (the `Config.hidden_size`), stored for the per-tenant
-    /// graph capture (the `GraphCapturer::new` needs it). The `EngineConfig` does not
-    /// carry the hidden size, so it is stored separately from the model config.
-    #[cfg(all(feature = "cuda", feature = "graph"))]
-    graph_hidden_size: usize,
 }
 
 impl ModelRunner {
@@ -490,11 +460,10 @@ impl ModelRunner {
             config.mtp_max_verify_tokens = max_seqs.saturating_mul(spec_tokens.saturating_add(1));
         }
 
-        // Initialize the global LoRA site registry (the `with_lora_module` calls in the
-        // model linears register into it during the model construction below). The
-        // OnceLock (set once, no re-init).
-        init_global_site_registry();
-
+        let capture = econfig
+            .lora
+            .enabled()
+            .then(crate::core::lora::Capture::start);
         let model = crate::build_model!(
             model_type,
             vb,
@@ -528,6 +497,10 @@ impl ModelRunner {
                 MiniMax => MiniMaxForCausalLM,
             }
         )?;
+
+        let lora = capture
+            .map(|c| c.finish(econfig, &device, dtype))
+            .transpose()?;
 
         #[cfg(all(feature = "cuda", feature = "graph"))]
         let wrapper = crate::graph_wrapper!(
@@ -600,8 +573,10 @@ impl ModelRunner {
             use interprocess::TryClone;
             send_local(
                 &mut vec![s.try_clone()?],
-                &MessageType::InitAck(true))?;
-            let msg = receive_local(&mut s.try_clone()?)?;
+                &MessageType::InitAck(true),
+                false,
+            )?;
+            let msg = receive_local(&mut s.try_clone()?, true)?;
             if let MessageType::UsableMemoryLeft(ecfg) = msg {
                 *econfig = ecfg.clone(); // Update Engine config
             }
@@ -614,7 +589,10 @@ impl ModelRunner {
             econfig.kvcache_dtype = allocator.resolved_kvcache_dtype();
             config.kvcache_dtype = econfig.kvcache_dtype;
             let device_ids = econfig.device_ids.clone().unwrap_or(vec![0]);
-            match allocator.plan(&device_ids, econfig) {
+            let reserve = lora
+                .as_ref()
+                .map_or(0, |catalog| catalog.remaining_reserve(econfig));
+            match allocator.plan_with_reserve(&device_ids, econfig, reserve) {
                 Ok(_) => {
                     crate::log_info!("KVCache allocation successfully planned!");
                 }
@@ -941,26 +919,8 @@ impl ModelRunner {
             }
         }
 
-        // The per-instance LoRA registry (the multi-tenant adapters, the
-        // shared-base + per-tenant delta). The `lora_bank_cap` is the LoRA adapter
-        // load-space reserve (the `econfig.lora.max_bytes`, netted from the KV
-        // budget by the upstream plan).
-        let lora_bank_cap = if econfig.lora.adapters.is_empty() {
-            0
-        } else {
-            econfig.lora.max_bytes.unwrap_or(DEFAULT_LORA_MAX_BYTES) as usize
-        };
-        let lora_registry = std::sync::Arc::new(std::sync::Mutex::new(
-            init_lora_registry(econfig, &device, dtype, Some(lora_bank_cap as u64))?,
-        ));
-        // Register the global site registry (the model linears' `with_lora_module`
-        // calls resolve against it). The empty registry (no LoRA configured) is a
-        // no-op (the prior single-model behavior).
-        if !lora_registry.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-            set_global_registry(lora_registry.clone());
-        }
-
         Ok(Self {
+            lora,
             model,
             gpu_kv_cache: Arc::new(Mutex::new(gpu_kv_cache)),
             cpu_kv_cache: Arc::new(Mutex::new(cpu_kv_cache)),
@@ -1012,24 +972,11 @@ impl ModelRunner {
             mtp_head,
             mtp_num_speculative,
             dflash_drafter,
-            lora_registry,
-            #[cfg(all(feature = "cuda", feature = "graph"))]
-            tenant_decode_capturers: Mutex::new(HashMap::new()),
-            #[cfg(all(feature = "cuda", feature = "graph"))]
-            graph_capture_max_num_seqs,
-            #[cfg(all(feature = "cuda", feature = "graph"))]
-            graph_hidden_size: config.hidden_size,
         })
     }
 
     pub fn has_dflash_drafter(&self) -> bool {
         self.dflash_drafter.is_some()
-    }
-
-    /// Whether the instance has a LoRA registry (the multi-tenant adapters loaded).
-    /// The `true` when at least one tenant is registered (the `--lora` set).
-    pub fn has_lora(&self) -> bool {
-        !self.lora_registry.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Initialize MTP head for speculative decoding.
@@ -1169,10 +1116,30 @@ impl ModelRunner {
 
     #[allow(unused)]
     pub fn run(&self, seqs: Seqs, is_prefill: bool) -> Result<Vec<u32>> {
+        let lora = match &self.lora {
+            Some(catalog) => match seqs {
+                Seqs::SeqRefs(rows) => catalog.enter(rows.iter().map(|s| {
+                    let tokens = if is_prefill {
+                        s.prefill_chunk_tokens(self.config.effective_prefill_chunk_size())
+                    } else {
+                        1
+                    };
+                    (&s.sampling_params, tokens)
+                }))?,
+                Seqs::DecodeVec(rows) => {
+                    catalog.enter(rows.iter().map(|s| (&s.sampling_params, 1)))?
+                }
+            },
+            None => None,
+        };
         #[cfg(feature = "nvtx")]
         nvtx::range_push!("{}", if is_prefill { "prefill" } else { "decoding" });
         #[cfg(feature = "cuda")]
-        if !is_prefill && !self.config.disable_cuda_graph && self.dflash_drafter.is_none() {
+        if lora.is_none()
+            && !is_prefill
+            && !self.config.disable_cuda_graph
+            && self.dflash_drafter.is_none()
+        {
             if let Some(logits) = self.try_single_decode(seqs)? {
                 let out = self.sample(&logits, seqs, false)?;
                 #[cfg(feature = "nvtx")]
@@ -1191,8 +1158,10 @@ impl ModelRunner {
             }
         } else {
             match &seqs {
-                Seqs::SeqRefs(seqs) => self.decode_inputs(*seqs, true)?,
-                Seqs::DecodeVec(decode_seqs) => self.decode_inputs(decode_seqs.iter(), true)?,
+                Seqs::SeqRefs(seqs) => self.decode_inputs(*seqs, lora.is_none())?,
+                Seqs::DecodeVec(decode_seqs) => {
+                    self.decode_inputs(decode_seqs.iter(), lora.is_none())?
+                }
             }
         };
 
@@ -1202,125 +1171,14 @@ impl ModelRunner {
             }
         }
 
-        // LoRA tenant selection (the per-request adapter, the shared-base +
-        // per-tenant delta). Each sequence in the batch carries its own
-        // `lora_tenant` (the `SamplingParams.lora_tenant`), so one forward pass can
-        // serve rows from different tenants (the batched multi-tenant). The
-        // `LoraExecution` carries the per-row tenant ids; the wrapped linears
-        // consult it via `apply_lora_delta` (the batched delta when set, the
-        // single-tenant `active_tenant` otherwise). The `None` row (no tenant)
-        // uses the base model. Set BEFORE the forward so the decode path applies
-        // the active tenant's delta.
-        let (row_tenants, row_stacks): (Vec<Option<String>>, Vec<Vec<String>>) = match &seqs {
-            Seqs::SeqRefs(seqs) => (
-                seqs.iter().map(|s| s.sampling_params.lora_tenant.clone()).collect(),
-                seqs.iter().map(|s| s.sampling_params.lora_tenants.clone()).collect(),
-            ),
-            Seqs::DecodeVec(seqs) => (
-                seqs.iter().map(|s| s.sampling_params.lora_tenant.clone()).collect(),
-                seqs.iter().map(|s| s.sampling_params.lora_tenants.clone()).collect(),
-            ),
-        };
-        let mut distinct_tenants: Vec<String> = row_tenants
-            .iter()
-            .filter_map(|t| t.clone())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-        for stack in &row_stacks {
-            for t in stack {
-                if !distinct_tenants.contains(t) {
-                    distinct_tenants.push(t.clone());
-                }
-            }
-        }
-        for tenant in &distinct_tenants {
-            ensure_tenant_loaded(tenant);
-        }
-        for tenant in &distinct_tenants {
-            activate_tenant(tenant);
-        }
-        // The concise residency proof (the count + the distinct layer count, not the
-        // full module dump). Logged ONCE per (seq_id, tenant) pair, process-wide
-        // (the static proven set, not the thread_local which re-proves per thread).
-        // So the per-decode-step tenant activation does not spam the log. The full
-        // module list is logged once at startup (the init_lora_registry). Gated to
-        // rank-0 only (not the 4x per-rank spam in a TP run).
-        if self.is_first_rank {
-            static PROVEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(usize, String)>>> =
-                std::sync::OnceLock::new();
-            let proven = PROVEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-            let seq_ids: Vec<usize> = match &seqs {
-                Seqs::SeqRefs(seqs) => seqs.iter().map(|s| s.id()).collect(),
-                Seqs::DecodeVec(seqs) => seqs.iter().map(|s| s.id).collect(),
-            };
-            for &seq_id in &seq_ids {
-                let tenant = match &seqs {
-                    Seqs::SeqRefs(seqs) => seqs.iter().find(|s| s.id() == seq_id).and_then(|s| s.sampling_params.lora_tenant.clone()),
-                    Seqs::DecodeVec(seqs) => seqs.iter().find(|s| s.id == seq_id).and_then(|s| s.sampling_params.lora_tenant.clone()),
-                };
-                let Some(tenant) = tenant else { continue };
-                let first_proof = proven.lock().unwrap().insert((seq_id, tenant.clone()));
-                if first_proof {
-                    let count = global_adapter_count(&tenant);
-                    let modules = global_adapter_modules(&tenant);
-                    let layer_count = modules
-                        .iter()
-                        .filter_map(|m| m.strip_prefix("layers.").and_then(|rest| rest.split('.').next()))
-                        .collect::<std::collections::HashSet<_>>()
-                        .len();
-                    crate::log_info!(
-                        "[LoRA] seq {seq_id} tenant '{tenant}' active: {count} adapter module(s) across {layer_count} layer(s), delta will be applied"
-                    );
-                }
-            }
-        }
-        let any_stack = row_stacks.iter().any(|s| !s.is_empty());
-        let all_same_tenant = row_tenants.windows(2).all(|w| w[0] == w[1]);
-        if all_same_tenant && !any_stack {
-            // All rows carry the same tenant (or all rows carry none): the
-            // single-tenant fast path. A mixed batch (some None, some Some)
-            // must NOT take this path: it would apply the tenant's delta to
-            // every row, contaminating the base-model rows.
-            set_active_tenant(distinct_tenants.first().cloned());
-            set_lora_execution(None);
-        } else {
-            // The multi-tenant batch OR the stacked (additive multi-adapter) case:
-            // the per-row mapping (the LoraExecution).
-            set_active_tenant(None);
-            set_lora_execution(Some(LoraExecution {
-                row_tenants,
-                row_stacks,
-            }));
-        }
-
         #[cfg(all(feature = "cuda", feature = "graph"))]
         {
-            let input_batch = input_ids.dim(0)?;
-            let require_exact_graph = input_metadata.mamba_slot_mapping.is_some();
-            // The active tenant's captured decode graph (the LoRA delta baked in at
-            // capture time), if present. The base `decode_capturer` is the fallback
-            // (the no-tenant / the un-captured-tenant case, the delta applied via the
-            // `apply_lora_delta` in the wrapped linears).
-            // Hold the tenant-capturer guard across the replay (the reference is only
-            // valid while the guard is held). The base `decode_capturer` is the
-            // fallback (the no-tenant / the un-captured-tenant case, the delta
-            // applied via the `apply_lora_delta` in the wrapped linears).
-            let tenant_guard = self
-                .tenant_decode_capturers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let tenant_capturer = active_tenant()
-                .as_ref()
-                .and_then(|t| tenant_guard.get(t));
-            let capturer = tenant_capturer.unwrap_or(&self.decode_capturer);
-            let can_replay = if require_exact_graph {
-                capturer.is_exact_captured(input_batch)
-            } else {
-                capturer.is_captured(input_batch)
-            };
-            if !is_prefill && can_replay {
-                let _graph_guard = self.lock_graph_state();
+            if lora.is_none()
+                && !is_prefill
+                && self.can_replay_decode(input_ids.dim(0)?, &input_metadata)
+            {
+                // Protect recurrent state through the token readback.
+                let _cache_guard = self.lock_graph_state();
                 let logits = self.decode_capturer.replay_for_sampling(
                     &input_ids,
                     &positions,
@@ -1401,6 +1259,20 @@ impl ModelRunner {
         // Keep the packed batch path intact, including per-sequence offsets.
         let mut skip = 0;
         let collect = self.dflash_drafter.as_ref().filter(|drafter| {
+            // A base row in a mixed batch may later decode alone with DFlash.
+            // Preserve its draft context across the eager steps.
+            if lora.is_some()
+                && match seqs {
+                    Seqs::SeqRefs(rows) => rows
+                        .iter()
+                        .all(|r| !r.sampling_params.lora_adapters.is_empty()),
+                    Seqs::DecodeVec(rows) => rows
+                        .iter()
+                        .all(|r| !r.sampling_params.lora_adapters.is_empty()),
+                }
+            {
+                return false;
+            }
             if !self.device.is_metal() {
                 return true;
             }
@@ -1545,12 +1417,6 @@ impl ModelRunner {
         }
         #[cfg(feature = "nvtx")]
         nvtx::range_pop!();
-        // Release the bank slots (the two-tier LRU, the deactivate after the forward).
-        // The weights stay registered (the on-demand load); only the active bank slot
-        // is freed, so the next batch can activate a different tenant.
-        for tenant in &distinct_tenants {
-            deactivate_tenant(tenant);
-        }
         Ok(output_ids)
     }
 
@@ -1926,11 +1792,12 @@ impl ModelRunner {
         let max_context_len = lengths.iter().copied().max().unwrap() as usize;
         let mamba_slots = self.mamba_slots(&ids, false)?;
         #[cfg(feature = "cuda")]
-        let use_cuda_graph = if mamba_slots.is_some() {
-            self.decode_capturer.is_exact_captured(length)
-        } else {
-            self.decode_capturer.is_captured(length)
-        };
+        let use_cuda_graph = (self.lora.is_none() || !crate::core::lora::active())
+            && if mamba_slots.is_some() {
+                self.decode_capturer.is_exact_captured(length)
+            } else {
+                self.decode_capturer.is_captured(length)
+            };
         #[cfg(not(feature = "cuda"))]
         let use_cuda_graph = false;
         let packed = regular_decode && use_cuda_graph;
@@ -2386,76 +2253,6 @@ impl ModelRunner {
         }
 
         self.capture_qwen4_draft()?;
-        // The per-tenant decode graphs (the LoRA + the CUDA graph): each loaded
-        // tenant gets its own captured decode graph (the base model + that
-        // tenant's delta baked in at capture time). The tenant is set active
-        // before the capture (the thread-local), so the graph bakes in the
-        // tenant's delta. The empty registry (no LoRA) is a no-op (the prior
-        // single-graph behavior).
-        #[cfg(all(feature = "cuda", feature = "graph"))]
-        {
-            let tenants = self
-                .lora_registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .tenant_names();
-            if !tenants.is_empty() {
-                let is_mla = matches!(
-                    self.model_type,
-                    ModelType::GLM4MoeLite | ModelType::DeepSeek | ModelType::GLM5
-                );
-                for tenant in &tenants {
-                    set_active_tenant(Some(tenant.clone()));
-                    let tenant_wrapper = crate::graph_wrapper!(
-                        &self.model,
-                        &self.device,
-                        {
-                            Qwen3 => EmbedInputs,
-                            Qwen3MoE => EmbedInputs,
-                            Qwen3_5 => EmbedInputs,
-                            Qwen3_5MoE => EmbedInputs,
-                            Qwen4 => EmbedInputs,
-                            LLaMa => EmbedInputs,
-                            LLaMa4 => NoneArg,
-                            Phi4 => EmbedInputs,
-                            GLM4 => EmbedInputs,
-                            GLM4MoE => EmbedInputs,
-                            GLM4MoeLite => EmbedInputs,
-                            DeepSeek => EmbedInputs,
-                            DeepSeekV4 => EmbedInputs,
-                            GLM5 => EmbedInputs,
-                            Mistral3VL => NoneArg,
-                            Gemma3 => NoneArg,
-                            Gemma4 => EmbedInputs,
-                            Qwen3VL => NoneArg,
-                            MiniMax => EmbedInputs,
-                            HyV4Flash => NoneArg,
-                            MuseGlimmer => NoneArg,
-                        }
-                    );
-                    let mut tenant_capturer = GraphCapturer::new(
-                        tenant_wrapper,
-                        self.graph_capture_max_num_seqs,
-                        self.config.max_model_len.unwrap_or(32768),
-                        self.config.block_size,
-                        self.graph_hidden_size,
-                        #[cfg(feature = "flashinfer")]
-                        &self.flashinfer_kv_params,
-                        is_mla,
-                    );
-                    tenant_capturer.capture(&self.device, kv_pairs)?;
-                    self.tenant_decode_capturers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(tenant.clone(), tenant_capturer);
-                }
-                set_active_tenant(None);
-                crate::log_info!(
-                    "Captured per-tenant decode graphs for {} LoRA tenant(s)",
-                    tenants.len()
-                );
-            }
-        }
         if self.mtp_num_speculative > 0 {
             // self.decode_capturer.model.sync()?;
             if let Some(mtp_cap) = &mut self.mtp_capturer {
