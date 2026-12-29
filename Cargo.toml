@@ -24,10 +24,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio-util = "0.7"
 libc = "0.2"
 subtle = "2"
-candle-core = { git = "https://github.com/guoqingbao/candle.git", version = "0.8.3", rev = "6c0e866" }
-candle-nn = { git = "https://github.com/guoqingbao/candle.git", version = "0.8.3", rev = "6c0e866" }
+candle-core = { git = "https://github.com/guoqingbao/candle.git", version = "0.8.3", rev = "e92c704" }
+candle-nn = { git = "https://github.com/guoqingbao/candle.git", version = "0.8.3", rev = "e92c704" }
 serde = { version = "1.0.190", features = ["serde_derive"] }
-tokenizers = {version = "0.21.2", features = ["http"] }
 hf-hub = "0.4.1"
 anyhow = "1.0.75"
 itertools = "0.13.0"
@@ -59,7 +58,7 @@ ahash = "0.8.11"
 reedline = "0.40.0"
 pyo3 = { version = "0.25.1", features = ["extension-module", "abi3-py38"], optional = true }
 parking_lot = "0.12.4"
-attention-rs = { git = "https://github.com/guoqingbao/attention.rs.git", version="0.7.1", rev = "b69d2e0" }
+attention-rs = { git = "https://github.com/guoqingbao/attention.rs.git", version="0.7.1", rev = "1303270" }
 once_cell = "1.21.3"
 memmap2 = "0.9"
 tqdm = "0.8.0"
@@ -106,6 +105,14 @@ metal-kernels = ["metal", "attention-rs/metal-paged-bf16"]
 metal-graph = ["metal-kernels", "attention-rs/metal-graph"]
 python = ["pyo3"]
 nvtx = ["dep:nvtx"]
+
+# esaxx-rs forces /MT in its optional C++ unigram trainer. Use its Rust
+# implementation on MSVC so the trainer does not conflict with the /MD CUDA objects.
+[target.'cfg(target_env = "msvc")'.dependencies]
+tokenizers = { version = "0.21.2", default-features = false, features = ["http", "onig", "progressbar"] }
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tokenizers = { version = "0.21.2", features = ["http"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 openssl-sys = { version = "0.9", features = ["vendored"] }

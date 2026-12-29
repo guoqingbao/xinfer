@@ -30,6 +30,16 @@
 
 ### 📦 安装
 
+**Windows x64（PowerShell）**
+
+```powershell
+irm https://guoqingbao.github.io/xinfer/install.ps1 | iex
+```
+
+[Windows 安装脚本](docs/windows.md) 根据 GPU 0 的计算能力选择对应的 GeForce 版本，校验 ZIP 后安装命令行程序和 CUDA 运行库。请先安装兼容 CUDA 13 的 NVIDIA 驱动和 x64 Visual C++ 可再发行组件。
+
+**Linux 和 macOS**
+
 **方式 1 — 安装 DEB 或 Python包**
 ```bash
 curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash
@@ -397,6 +407,9 @@ xinfer --m mistralai/Ministral-3-3B --agent
 
 ---
 ## 📘 从源码编译安装
+
+在原生 Windows x64 上，请参阅 [CUDA 单卡编译指南](docs/windows.md)，使用 MSVC 工具链并按 GeForce 显卡型号选择编译选项。
+
 **方式 1 — Cargo**
 ```bash
 # 依赖项: Rust 编译器、CUDA 工具链（可选）、Metal 需安装 Xcode 命令行工具（可选）

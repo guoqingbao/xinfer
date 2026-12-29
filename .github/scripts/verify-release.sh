@@ -42,8 +42,19 @@ for wheel in wheels/*.whl; do
   unzip -Z1 "$wheel" xinfer/server.py >/dev/null
 done
 
-packages=(*.tar.gz *.deb wheels/*.whl)
-if (( ${#packages[@]} != 26 )); then
+for sm in 75 86 89 120; do
+  zip="xinfer-$VERSION-windows-x64-sm$sm.zip"
+  require_package "Windows SM $sm" "$zip"
+  unzip -tq "$zip"
+  for file in xinfer.exe LICENSE.txt CUDA-LICENSE.txt cudart64_13.dll cublas64_13.dll \
+              cublasLt64_13.dll curand64_10.dll nvJitLink_130_0.dll nvrtc64_130_0.dll nvrtc-builtins64_130.dll; do
+    unzip -Z1 "$zip" "$file" >/dev/null
+  done
+  unzip -p "$zip" build.txt | grep -Fq "SM $sm,"
+done
+
+packages=(*.tar.gz *.deb *.zip wheels/*.whl)
+if (( ${#packages[@]} != 30 )); then
   echo "Unexpected release files: ${packages[*]}" >&2
   exit 1
 fi
