@@ -3,7 +3,7 @@ pub(crate) mod decode;
 pub mod engine;
 pub(crate) mod lora;
 #[cfg(test)]
-mod lora_tests;
+pub(crate) mod lora_tests;
 pub mod prefix_cache;
 pub mod runner;
 pub mod scheduler;

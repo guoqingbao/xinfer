@@ -443,4 +443,93 @@ mod tests {
         assert!(crate::utils::config_from_gguf(&content, &mut reader).is_err());
         Ok(())
     }
+
+    // Muse alternates full and sliding layers over the same block table.
+    // A zero query makes the expected result the mean of the visible values.
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "requires Metal"]
+    fn metal_fp8_long_prefix_uses_each_layers_window() -> Result<()> {
+        use attention_rs::metal_flash::{
+            flash_decode_metal, flash_prefill_metal, flash_reshape_and_cache_metal,
+        };
+        let dev = Device::new_metal(0)?;
+        let n = 53001usize;
+        let blocks = n.div_ceil(32);
+        let k = Tensor::zeros((blocks, 32, 2, 128), DType::U8, &dev)?;
+        let v = k.zeros_like()?;
+        let scale = Tensor::ones(2, DType::F32, &dev)?;
+        let pages = (0..blocks as u32).rev().collect::<Vec<_>>();
+        let slots = (0..n)
+            .map(|i| i64::from(pages[i / 32]) * 32 + (i % 32) as i64)
+            .collect::<Vec<_>>();
+        let table = Tensor::from_vec(pages, (1, blocks), &dev)?;
+        let lens = Tensor::new(&[n as u32], &dev)?;
+        let keys = Tensor::zeros((n, 2, 128), DType::BF16, &dev)?;
+        let values = Tensor::cat(
+            &[
+                Tensor::zeros((n - 2048, 2, 128), DType::BF16, &dev)?,
+                Tensor::ones((2048, 2, 128), DType::BF16, &dev)?,
+            ],
+            0,
+        )?;
+        flash_reshape_and_cache_metal(
+            &keys,
+            &values,
+            &k,
+            &v,
+            Some(&scale),
+            Some(&scale),
+            &Tensor::from_vec(slots, n, &dev)?,
+        )?;
+        for window in [Some(2048), None, Some(2048)] {
+            let q = Tensor::zeros((8, 32, 128), DType::BF16, &dev)?;
+            let suffix = flash_prefill_metal(
+                &q,
+                &k,
+                &v,
+                &table,
+                &lens,
+                32,
+                2,
+                128,
+                1.,
+                0.,
+                window,
+                Some(&scale),
+                Some(&scale),
+                None,
+                8,
+            )?;
+            let q = q.narrow(0, 0, 1)?;
+            let decoded = flash_decode_metal(
+                &q,
+                &k,
+                &v,
+                &table,
+                &lens,
+                &q.zeros_like()?,
+                n,
+                32,
+                2,
+                128,
+                1.,
+                0.,
+                window,
+                Some(&scale),
+                Some(&scale),
+            )?;
+            let expected = 2048. / window.unwrap_or(n) as f64;
+            for y in [suffix.get(7)?, decoded.get(0)?] {
+                let diff = y
+                    .to_dtype(DType::F32)?
+                    .affine(1., -expected)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                assert!(diff < 0.003, "window {window:?} error {diff}");
+            }
+        }
+        Ok(())
+    }
 }

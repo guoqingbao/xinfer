@@ -2,11 +2,22 @@
 
 Powered by Neutrino, Fermion Research
 
-xInfer runs the native **FERMV510 server checkpoint** on a single CUDA GPU. Inference requires BF16 support. The KV cache can use BF16 or Q8_0.
+xInfer runs the native **FERMV510 server checkpoint** on one CUDA or Apple Silicon Metal GPU with BF16 support. The KV cache can use BF16 or Q8_0.
 
-Metal, the Mac checkpoint, the draft head and LoRA adapters are unsupported.
+Use the **server** file on both backends. The separate Mac checkpoint, draft head and LoRA adapters for this native format remain unsupported.
 
 ## Running locally
+
+On Apple Silicon, start with a small context to leave room for the weights and prefill buffers in unified memory. The Metal backend uses eager execution.
+
+```bash
+cargo build --release --features metal
+./target/release/xinfer --m /data/Neutrino-2 --kvcache-dtype q8_0 \
+  --max-model-len 2048 --max-num-seqs 1 --temperature 0 \
+  --disable-reasoning --max-tokens 64 --prompts 'What is the capital of France?'
+```
+
+On CUDA, use the same model directory.
 
 ```bash
 cargo build --release --features cuda --bin xinfer
@@ -16,7 +27,7 @@ CUDA_VISIBLE_DEVICES=0 ./target/release/xinfer --m /data/Neutrino-2 \
 ```
 
 * Place the server weights, `config.json`, `tokenizer.json` and `chat_template.jinja` together. A directory is searched for the FERMV510 magic. Pass the file itself to `--m` to select among several matches. Names and extensions are arbitrary. For a Hugging Face ID, the downloader intersects files in the repository with NVIDIA entries in its [release manifest](https://huggingface.co/FermionResearch/Neutrino-2/blob/main/WEIGHTS_MANIFEST.json).
-* The server file omits the rotation factors and normal-float centroids. xInfer reads `XINFER_NEUTRINO2_TABLES`, then the optional `neutrino2-ferm-v51.tables` beside the weights. Without these it invokes `python3` (override with `XINFER_NEUTRINO2_PYTHON`) using [fermion-research 0.3.26](https://pypi.org/project/fermion-research/0.3.26/) and PyTorch. This helper generates constants on CPU. Weights and inference stay in Rust and CUDA. The helper uses a private vendor API, so use the tested version. To prepare a local copy once, run the following in that environment.
+* The server file omits the rotation factors and normal-float centroids. xInfer reads `XINFER_NEUTRINO2_TABLES`, then the optional `neutrino2-ferm-v51.tables` beside the weights. Without these it invokes `python3` (override with `XINFER_NEUTRINO2_PYTHON`) using [fermion-research 0.3.26](https://pypi.org/project/fermion-research/0.3.26/) and PyTorch. This helper generates constants on CPU. The Rust loader and GPU kernels handle the weights and inference. The helper uses a private vendor API, so use the tested version. To prepare a local copy once, run the following in that environment.
 
 ```bash
 CUDA_VISIBLE_DEVICES='' python3 scripts/neutrino2_tables.py > /tmp/ferm-v51.tables &&
@@ -42,7 +53,7 @@ The 24 physical layers share parameters across 48 visits. Each core pass starts 
 
 The hidden width is 2,304. Each attention block uses 24 query heads and 8 KV heads of width 128. It uses learned relative bias, a query-dependent sink with zero value, Q/K clipping, value RMS normalization and gated output. There is no RoPE. Every sixth layer uses full attention with logarithmic scaling above 8,192 positions. The remaining 40 visits attend to at most 1,024 positions. Dynamic K/V taps are used on full layers. Four short convolutions per visit need three previous inputs each, about 3.66 MiB of FP32 state per sequence. Histories are keyed by sequence ID and validated against the next absolute position. A fresh prefill resets state and completion or cancellation releases it.
 
-The scheduler assigns ordinary paged block IDs. All visits currently reserve full-length pages, even where reads are windowed. A token uses `48 × 2 × 8 × 128 × 2 = 196608` bytes in BF16. Q8_0 stores one FP16 scale and 32 signed bytes per 32 values, or 104,448 bytes per token. At 10,240 tokens the pools are 1,920 MiB and 1,020 MiB respectively. CUDA quantizes during append and reads the packed cache directly. This path uses symmetric per-group rounding, without the extra rotations in some llama.cpp forks. It is independent of Fermion-KV. The 131,072-token model limit would require 24 GiB of BF16 KV alone with this allocation policy. A bounded sliding-window pool is a useful next step.
+The scheduler assigns ordinary paged block IDs. All visits currently reserve full-length pages, even where reads are windowed. A token uses `48 × 2 × 8 × 128 × 2 = 196608` bytes in BF16. Q8_0 stores one FP16 scale and 32 signed bytes per 32 values, or 104,448 bytes per token. At 10,240 tokens the pools are 1,920 MiB and 1,020 MiB respectively. Both backends quantize during append and read the packed cache directly. This path uses symmetric per-group rounding, without the extra rotations in some llama.cpp forks. It is independent of Fermion-KV. The 131,072-token model limit would require 24 GiB of BF16 KV alone with this allocation policy. A bounded sliding-window pool is a useful next step.
 
 ## What gets compressed and what runs on the GPU
 
@@ -51,14 +62,14 @@ The scheduler assigns ordinary paged block IDs. All visits currently reserve ful
 * The loader memory-maps the checkpoint, verifies the compressed manifest SHA-256, decompresses bounded JSON, and validates offsets, lengths and per-entry digests. The embedded metadata defines the file size. For provenance also verify the external release digest when acquiring the file.
 * Experts account for roughly 24.46B weights. The packed code streams occupy 4.09 GB, about 1.34 bits per weight before scales. Each expert selects a rate of 4–8 bits per four weights. A circular 16-bit state over each 576-weight tile indexes four signed codebook values. The GPU rotates activations using signed Hadamard and small orthogonal transforms, then reads codes and applies row scales directly. No dense expert cache is required.
 * The other large matrices have different encodings. Attention uses NF4 in groups of 128 and NF5 in groups of 64 for core K/V. Core Q/O have rank-32 corrections. Vocabulary rows are tiered across NF4, NF3, trellis and 58 BF16 rows. xInfer undoes the rotations and folds corrections once at load, storing BF16 matrices for the attention projections, embeddings and output head. Smaller parameters are native or groupwise Q8 and run in FP32. Expect more device memory than the file size.
-* The model selects 8 of 128 experts per token with bias-corrected sigmoid routing. The score normalization and clipped SiTU gate are fused. Small batches perform direct FP32 trellis products. From 64 rows, the GPU groups routes by expert. At 128 or more rows on SM80+, the fast path computes 16×16 tiles with signed INT8 tensor cores. It retains the signed codebook and approximates rotated activations with two signed byte planes and a per-row scale. The two INT32 products combine in FP32. Set `XINFER_NEUTRINO2_EXACT_EXPERTS=1` to use the FP32 grouped implementation. The loader also falls back if a codebook component can overflow a signed byte.
+* The model selects 8 of 128 experts per token with bias-corrected sigmoid routing. The score normalization and clipped SiTU gate are fused. Small batches perform direct FP32 trellis products. From 64 rows, the GPU groups routes by expert. Metal shares each decoded weight across up to four routed inputs and accumulates in FP32. On CUDA at 128 or more rows on SM80+, the fast path computes 16×16 tiles with signed INT8 tensor cores. It retains the signed codebook and approximates rotated activations with two signed byte planes and a per-row scale. The two INT32 products combine in FP32. Set `XINFER_NEUTRINO2_EXACT_EXPERTS=1` to use the FP32 grouped implementation. The loader also falls back if a codebook component can overflow a signed byte.
 * Other fusions include depth mixing, controller gates and normalization, convolution and residual addition, a combined Q/relative/gate projection, head normalization, and paged attention with output gating. Single-token decode splits the history into 128-token partitions and merges their softmax statistics with the sink counted once. Prefill is internally tiled at 512 tokens to bound temporary storage.
 
 ## Decode graph
 
 The CUDA build captures single-request decode by default. Prefill and larger batches run eagerly. Use `--disable-cuda-graph` for comparison. The runner stages the new token, sequence length and physical page IDs at the same addresses on every replay. The captured grid is sized for the configured context. Excess partitions return early and the reduction only reads valid partitions. The sequence's convolution history is staged into a persistent buffer, then copied back on the same stream. The model checks the sequence ID and next position before enqueue. No request shares a history with a padded graph row.
 
-The K and V convolution share one launch that reads BF16 projections directly. During decode the same kernel computes the four dynamic coefficients for each head. Prefill uses GEMMs for these coefficients to reuse weights across input rows. Post-MLP convolution directly consumes eight expert rows and adds the residual. Post-attention convolution accepts BF16 output directly. A final kernel converts BF16 vocabulary logits to FP32 and applies the tanh softcap.
+On CUDA the K and V convolutions share one launch that reads BF16 projections directly. During decode the same kernel computes the four dynamic coefficients for each head. Prefill uses GEMMs for these coefficients to reuse weights across input rows. Post-MLP convolution directly consumes eight expert rows and adds the residual. Post-attention convolution accepts BF16 output directly. A final kernel converts BF16 vocabulary logits to FP32 and applies the tanh softcap.
 
 ## Performance and format choice
 
@@ -100,6 +111,15 @@ python3 bench/bench_neutrino2.py /data/Neutrino-2 --gpu 0 --eager
 
 ## Correctness and remaining work
 
+Run the Metal tests without downloading a checkpoint. They cover all 48 visits with shared synthetic weights, interleaved sequences, BF16 and Q8_0 cache pages, full and local attention, biased routing and all five trellis rates against the scalar decoder. These tests do not establish generation quality with the published weights.
+
+```bash
+cargo test --release --features metal --lib neutrino2 -- \
+  --include-ignored --skip server_reference --test-threads=1
+```
+
+For the real checkpoint reference test, substitute `metal` for `cuda` in the last command below.
+
 ```bash
 cargo test --release --features cuda --lib neutrino2 -- --include-ignored --skip server_reference --test-threads=1
 
@@ -112,5 +132,5 @@ cargo test --release --features cuda --lib server_reference -- --ignored --nocap
 ```
 
 * The synthetic model shares dummy weights while exercising the full 48-visit schedule, interleaved requests, noncontiguous pages and chunked prefill. A CUDA graph test alternates between two sequences across a page boundary and compares their logits to eager execution. Independent tests cover message boundaries, manifest corruption, discovery after renaming, fused math, split attention, and grouped experts. The two-plane MMA path had relative L2 error below 0.000034 against grouped FP32 in the synthetic all-rate test.
-* Against Fermion's compact BF16 CPU implementation, the single-token probe and France prompt selected the same top tokens. The turn ended with token 3967 (Paris), 200010 (end of message), then 200006 (end of sampling). Cosine similarities over the full logits were 0.99968–0.999997 including cached decode and chunked prefill. These short inputs exercise the FP32 expert path. Arithmetic and rounding differ across implementations.
-* This version serves sequences serially within a batch. Prefix reuse is disabled. Prefix reuse and speculative rollback would need snapshots of the convolution state paired with the correct KV pages. Tensor parallelism, disaggregated serving, draft decoding, in-place requantization, vision, and other KV formats are unsupported. Metal, the full 131K window, tool calling and broad reasoning quality remain unvalidated. Future throughput work includes grouped-query KV reuse, packed head kernels and joint scheduling across requests.
+* On CUDA, against Fermion's compact BF16 CPU implementation, the single-token probe and France prompt selected the same top tokens. The turn ended with token 3967 (Paris), 200010 (end of message), then 200006 (end of sampling). Cosine similarities over the full logits were 0.99968–0.999997 including cached decode and chunked prefill. These short inputs exercise the FP32 expert path. Arithmetic and rounding differ across implementations.
+* This version serves sequences serially within a batch. Prefix reuse is disabled. Prefix reuse and speculative rollback would need snapshots of the convolution state paired with the correct KV pages. Tensor parallelism, disaggregated serving, draft decoding, in-place requantization, vision, and other KV formats are unsupported. The real checkpoint on Metal, the full 131K window, tool calling and broad reasoning quality remain unvalidated. Future throughput work includes grouped-query KV reuse, packed head kernels and joint scheduling across requests.

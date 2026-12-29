@@ -50,6 +50,39 @@ fn select(names: &[&str]) -> SamplingParams {
 }
 
 #[test]
+fn gguf_blocks_match_only_corresponding_peft_projections() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let a = Tensor::new(&[[1f32]], &Device::Cpu)?;
+    let b = Tensor::new(&[[2f32]], &Device::Cpu)?;
+    let targets = [
+        ("0.linear_attn.out_proj", &a, &b),
+        ("0.mlp.down_proj", &a, &b),
+        ("3.self_attn.o_proj", &a, &b),
+    ];
+    let mut cfg = EngineConfig::default();
+    cfg.lora
+        .adapters
+        .push(("test".into(), fixture.save("test", 1, &targets)?));
+    let capture = Capture::start();
+    let register = |path, leaf| Site::new(path, leaf, 1, 1, shard(1, 0, 1));
+    let sites = [
+        register("blk.0", "out_proj").unwrap(),
+        register("blk.0", "down_proj").unwrap(),
+        register("blk.3", "o_proj").unwrap(),
+    ];
+    let other = register("blk.1", "down_proj").unwrap();
+    assert!(register("blk.0.expert", "down_proj").is_none());
+    let catalog = capture.finish(&cfg, &Device::Cpu, DType::F32)?;
+    let params = select(&["test"]);
+    let _guard = catalog.enter([(&params, 1)].into_iter())?.unwrap();
+    for site in sites {
+        assert_eq!(site.apply(&a, a.clone())?.to_vec2::<f32>()?, [[3.]]);
+    }
+    assert_eq!(other.apply(&a, a.clone())?.id(), a.id());
+    Ok(())
+}
+
+#[test]
 fn mixed_chunks_and_stacks_preserve_base_rows() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut cfg = EngineConfig::default();
@@ -209,4 +242,21 @@ fn validate_checkpoint_before_publication() -> Result<()> {
         assert!(admin_source(&fixture.0, "outside").is_none());
     }
     Ok(())
+}
+
+/// Exercise graph eligibility with a real rank-one PEFT selection.
+#[cfg(feature = "metal-graph")]
+pub(crate) fn mixed_batch(dev: &Device) -> Result<super::lora::Guard> {
+    let fixture = Fixture::new()?;
+    let mut cfg = EngineConfig::default();
+    let a = Tensor::ones((1, 768), DType::F32, &Device::Cpu)?;
+    let b = Tensor::ones((512, 1), DType::F32, &Device::Cpu)?;
+    let source = fixture.save("a", 1, &[("0.mlp.down_proj", &a, &b)])?;
+    cfg.lora.adapters.push(("a".into(), source));
+    let capture = Capture::start();
+    Site::new("model.layers.0.mlp", "down_proj", 768, 512, shard(1, 0, 1)).unwrap();
+    let catalog = capture.finish(&cfg, dev, DType::BF16)?;
+    Ok(catalog
+        .enter([(&select(&[]), 7), (&select(&["a"]), 1)].into_iter())?
+        .unwrap())
 }

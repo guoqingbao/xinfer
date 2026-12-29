@@ -502,7 +502,8 @@ pub(super) fn load(
     let book = codebook(raw);
     // Negating -128 can produce +128. Retain the FP32 path if any word
     // would be lossy in the signed-byte codebook.
-    let int_lut = if !raw.contains(&128)
+    let int_lut = if dev.is_cuda()
+        && !raw.contains(&128)
         && std::env::var_os("XINFER_NEUTRINO2_EXACT_EXPERTS").is_none()
     {
         let packed = book
@@ -604,6 +605,7 @@ pub(super) fn load(
         embed_norm: w.side("embed_tokens.embed_norm.weight")?,
         out_norm: w.side("norm.weight")?,
         final_query: w.side("final_input.query")?.reshape((1, WIDTH))?,
+        #[cfg(feature = "cuda")]
         graph_history: Tensor::zeros((VISITS, 3 * CONV), DType::F32, dev)?,
         state: Default::default(),
     })

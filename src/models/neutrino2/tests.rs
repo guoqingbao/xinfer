@@ -35,7 +35,7 @@ fn schedule_has_distinct_histories() {
     );
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 mod gpu {
     use super::*;
     use attention_rs::neutrino2::{Rotation, Trellis};
@@ -164,11 +164,13 @@ mod gpu {
             embed_norm: norm.clone(),
             out_norm: norm,
             final_query: map["ff"].clone(),
+            #[cfg(feature = "cuda")]
             graph_history: Tensor::zeros((VISITS, 3 * CONV), DType::F32, dev)?,
             state: Default::default(),
         })
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA SM80+"]
     fn captured_decode_switches_sequence_and_page() -> Result<()> {
@@ -240,46 +242,50 @@ mod gpu {
     }
 
     #[test]
-    #[ignore = "requires CUDA SM80+"]
+    #[ignore = "requires Metal or CUDA SM80+"]
     fn synthetic_chunked_decode() -> Result<()> {
-        let d = Device::new_cuda(0)?;
+        let d = crate::utils::new_device(0)?;
         let model = fake(&d)?;
-        let cache = (0..48)
-            .map(|_| {
-                Ok((
-                    Tensor::zeros((256, 4, 8, 128), DType::BF16, &d)?,
-                    Tensor::zeros((256, 4, 8, 128), DType::BF16, &d)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let run = |id, start, ids: &[u32], pages: &[u32]| {
-            model.sequence(
-                &Tensor::from_slice(ids, ids.len(), &d)?,
-                &cache,
-                id,
-                start,
-                pages,
-                false,
-            )
-        };
-        let all = run(1, 0, &[3, 4, 5, 6, 7], &[2, 0])?;
-        model.release_sequence_state(1);
-        run(2, 0, &[3, 4], &[2])?;
-        run(3, 0, &[1, 2, 0], &[3])?;
-        run(2, 2, &[5, 6], &[2])?;
-        let last = run(2, 4, &[7], &[2, 0])?;
-        assert!(all.abs()?.max_all()?.to_scalar::<f32>()? > 1e-4);
-        let diff = (&all - &last)?.abs()?.max_all()?.to_scalar::<f32>()?;
-        assert!(diff < 0.05, "chunked forward diverged by {diff}");
-        assert!(run(2, 7, &[2], &[2, 0]).is_err());
+        for (dt, width) in [(DType::BF16, 128), (DType::U8, 136)] {
+            let cache = (0..VISITS)
+                .map(|_| {
+                    Ok((
+                        Tensor::zeros((4, 4, 8, width), dt, &d)?,
+                        Tensor::zeros((4, 4, 8, width), dt, &d)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let run = |id, start, ids: &[u32], pages: &[u32]| {
+                model.sequence(
+                    &Tensor::from_slice(ids, ids.len(), &d)?,
+                    &cache,
+                    id,
+                    start,
+                    pages,
+                    false,
+                )
+            };
+            let all = run(1, 0, &[3, 4, 5, 6, 7], &[2, 0])?;
+            model.release_sequence_state(1);
+            run(2, 0, &[3, 4], &[2])?;
+            run(3, 0, &[1, 2, 0], &[3])?;
+            run(2, 2, &[5, 6], &[2])?;
+            let last = run(2, 4, &[7], &[2, 0])?;
+            assert!(all.abs()?.max_all()?.to_scalar::<f32>()? > 1e-4);
+            let diff = (&all - &last)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(diff < 0.05, "chunked forward diverged by {diff}");
+            assert!(run(2, 7, &[2], &[2, 0]).is_err());
+            model.release_sequence_state(3);
+            assert!(run(3, 3, &[4], &[3]).is_err());
+        }
         Ok(())
     }
 
     #[test]
-    #[ignore = "requires CUDA SM80+ and XINFER_NEUTRINO2_WEIGHTS"]
+    #[ignore = "requires Metal or CUDA SM80+ and XINFER_NEUTRINO2_WEIGHTS"]
     fn server_reference() -> Result<()> {
         use crate::utils::progress::ProgressReporter;
-        let d = Device::new_cuda(0)?;
+        let d = crate::utils::new_device(0)?;
         let path = std::env::var("XINFER_NEUTRINO2_WEIGHTS").expect("path to server weights");
         let model = weights::load(
             std::path::Path::new(&path),
@@ -364,9 +370,9 @@ mod gpu {
     }
 
     #[test]
-    #[ignore = "requires CUDA SM80+"]
+    #[ignore = "requires Metal or CUDA SM80+"]
     fn fused_math() -> Result<()> {
-        let dev = Device::new_cuda(0)?;
+        let dev = crate::utils::new_device(0)?;
         let ones = |shape| Tensor::ones(shape, DType::F32, &dev);
         let x = ones((3, WIDTH))?;
         let negative = (&x * -2.0)?;
@@ -489,11 +495,11 @@ fn grouped_mma_matches_fp32() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 #[test]
-#[ignore = "requires CUDA SM80+"]
+#[ignore = "requires Metal or CUDA SM80+"]
 fn paged_split_decode() -> Result<()> {
-    let dev = Device::new_cuda(0)?;
+    let dev = crate::utils::new_device(0)?;
     // One sink with score zero and 256 stored values of one give 256/257.
     // The output gate is sigmoid(0). Nonzero relative biases would change this.
     for (dt, width) in [(DType::BF16, 128), (DType::U8, 136)] {
@@ -525,5 +531,70 @@ fn paged_split_decode() -> Result<()> {
             .to_scalar::<f32>()?;
         assert!(diff < 0.001, "{dt:?}: {diff}");
     }
+    Ok(())
+}
+
+#[cfg(any(feature = "metal", feature = "cuda"))]
+#[test]
+#[ignore = "requires Metal or CUDA SM80+"]
+fn attention_window_relative_bias_and_sink() -> Result<()> {
+    let dev = crate::utils::new_device(0)?;
+    let scalar = |width, x| Tensor::full(x, (1, width), &dev)?.contiguous();
+    let mut bias = vec![0f32; 16 * 1024];
+    bias[0] = 1024f32.ln();
+    let bias = Tensor::from_vec(bias, (16, 1024), &dev)?;
+    let gate = scalar(6528, 0f32)?.to_dtype(DType::BF16)?;
+    let pages = (0..17).rev().collect::<Vec<u32>>();
+    for (dt, width) in [(DType::BF16, 128), (DType::U8, 136)] {
+        let cache = (
+            Tensor::zeros((17, 64, 8, width), dt, &dev)?,
+            Tensor::zeros((17, 64, 8, width), dt, &dev)?,
+        );
+        // Position zero gets weight 1024 from QK, position 1024 gets the
+        // same weight from relative bias. Their values have opposite signs.
+        // The other 1023 positions and the sink each have weight one.
+        let call = |start, key, value, full| -> Result<Tensor> {
+            Pages::new(&cache.0, &pages, start, 1)?
+                .attention(
+                    &scalar(3072, 1024f32.ln() / 128f32.sqrt())?,
+                    &scalar(1024, key)?,
+                    &scalar(1024, value)?,
+                    &scalar(384, 1f32)?,
+                    &bias,
+                    &scalar(24, 0f32)?,
+                    &gate,
+                    &cache,
+                    full,
+                )?
+                .to_dtype(DType::F32)
+        };
+        call(0, 1., 1., true)?;
+        for (full, expected) in [(false, -0.25), (true, 0.)] {
+            let out = call(1024, 0., -1., full)?;
+            let err = out
+                .affine(1., -expected)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(err < 0.002, "{dt:?} full={full}: {err}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "metal", feature = "cuda"))]
+#[test]
+#[ignore = "requires Metal or CUDA SM80+"]
+fn routing_bias_selects_without_rescaling() -> Result<()> {
+    let dev = crate::utils::new_device(0)?;
+    let x = Tensor::zeros((2, 128), DType::F32, &dev)?;
+    let winners = [112, 31, 72, 1, 0, 64, 32, 127];
+    let mut bias = [0f32; 128];
+    for (i, &id) in winners.iter().enumerate() {
+        bias[id as usize] = (8 - i) as f32;
+    }
+    let (prob, ids) = ops::fused_sigmoid_topk(&x, Some(&Tensor::new(&bias, &dev)?), 8)?;
+    assert_eq!(ids.to_vec2::<u32>()?, [winners; 2]);
+    assert_eq!(prob.to_vec2::<f32>()?, [[0.5; 8]; 2]);
     Ok(())
 }
