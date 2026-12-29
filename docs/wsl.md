@@ -9,7 +9,7 @@ Install the [NVIDIA Windows driver for WSL](https://docs.nvidia.com/cuda/wsl-use
 ```bash
 nvidia-smi
 ls -l /usr/lib/wsl/lib/libcuda.so.1
-ldconfig -p | grep libnccl
+ldconfig -p | grep -E 'libnccl|libcurand'
 ```
 
 - If the GPU is missing in WSL, check the host driver and WSL installation first. Avoid installing a Linux display driver in WSL. A toolkit stub or a Linux compatibility driver ahead of the projected driver can cause `CUDA_ERROR_NO_DEVICE`.
@@ -19,6 +19,17 @@ ldconfig -p | grep libnccl
 ```bash
 export LD_LIBRARY_PATH="/usr/lib/wsl/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
+
+## Check the Python wheel and its runner
+
+Use the same Python interpreter for installation and launch. The runner uses the wheel’s cuBLAS, cuBLASLt and CUDA Runtime libraries. The NVIDIA driver, cuRAND and NCCL runtime must also be available in the Linux environment.
+
+```bash
+python -c 'import sys, xinfer; print(sys.executable, xinfer.__file__)'
+python -m xinfer.server --m /path/to/local/model --d 0 --host 127.0.0.1 --port 8000
+```
+
+Once the model loads, check `curl http://127.0.0.1:8000/v1/models` in another Linux shell. If startup fails, compare the logged runner path with the package directory printed above. A successful Python import alone does not exercise the GPU runner.
 
 ## Model downloads
 
