@@ -58,6 +58,7 @@ use tokenizers::Tokenizer;
 #[cfg(feature = "flashinfer")]
 #[derive(Clone, Copy, Debug)]
 pub struct FlashInferKvParams {
+    pub sliding_window: Option<usize>,
     pub kv_dtype: DType,
     pub out_dtype: DType,
     pub page_size: usize,
