@@ -397,6 +397,9 @@ xinfer --m mistralai/Ministral-3-3B --agent
 
 ---
 ## 📘 从源码编译安装
+
+在原生 Windows x64 上，请参阅 [CUDA 单卡编译指南](docs/windows.md)，使用 MSVC 工具链和 `--features cuda`。
+
 **方式 1 — Cargo**
 ```bash
 # 依赖项: Rust 编译器、CUDA 工具链（可选）、Metal 需安装 Xcode 命令行工具（可选）

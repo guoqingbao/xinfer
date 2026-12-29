@@ -403,6 +403,8 @@ xinfer --m mistralai/Ministral-3-3B --agent
 
 ## 📘 Build from source code
 
+For native Windows x64, follow the [single-GPU CUDA build guide](docs/windows.md). Use the MSVC toolchain and `--features cuda`.
+
 **Option 1 — Cargo**
 ```bash
 # Prerequisites: Rust compiler, CUDA Toolkit (optional) or Metal Xcode command line tool
