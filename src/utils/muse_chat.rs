@@ -57,8 +57,7 @@ pub(crate) fn decode(tokenizer: &Tokenizer, ids: &[u32]) -> candle_core::Result<
         && tokenizer.token_to_id("<|eom|>").is_some()
         && tokenizer.token_to_id("<|patch|>").is_some();
     if !is_recipient_message {
-        return tokenizer
-            .decode(ids, true)
+        return super::chat_template::decode_chat_output(tokenizer, ids)
             .map_err(|e| candle_core::Error::msg(e.to_string()));
     }
     let mut decoder = RecipientDecoder::default();
