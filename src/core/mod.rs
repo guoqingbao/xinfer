@@ -1,6 +1,7 @@
 pub mod block_manager;
 pub(crate) mod decode;
 pub mod engine;
+pub mod kv_swap;
 pub mod prefix_cache;
 pub mod runner;
 pub mod scheduler;
