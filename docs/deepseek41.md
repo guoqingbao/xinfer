@@ -73,6 +73,8 @@ Run from a trusted project directory or select one with `--agent-root`. Open the
 
 ## Engram cache
 
+With `--max-num-seqs 1` (the default), xInfer reserves **500 MiB of VRAM** for Engram within the model budget, including on 80 GB GPUs. To use 1 GiB, set `export XINFER_V4_NGRAM_GPU_CACHE_MIB=1024` before launch. Set it to `0` to disable the GPU cache or unset it to restore the default. Restart to apply changes. Larger values leave less VRAM for experts and KV. Multi-sequence configurations use the host cache only.
+
 `--ngram-cache-mib` sets the total **host RAM** budget for Engram per runner. With the 8 GiB example, xInfer reads GGUF rows as prompts need them. A cold prompt may spend most of prefill waiting for storage, especially over a network. Use local SSD storage when possible. No manual warmup or file copying is required.
 
 The cache persists across requests until the runner exits. Repeated words and phrases can reuse rows even when the full prompt prefix changes. A larger cache retains more rows between turns, reducing evictions and repeat reads. It cannot eliminate the first read of unseen rows unless the entire table fits.

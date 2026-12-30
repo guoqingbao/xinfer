@@ -65,6 +65,7 @@ impl Settings {
             cpu_expert_threads: self.cpu_expert_threads,
             cpu_draft_threads: self.cpu_draft_threads,
             vram_mib: self.vram_mib,
+            engram_cache_mib: self.ngram_gpu_cache_mib,
         }
     }
 }
@@ -395,6 +396,7 @@ mod tests {
             layers: 40,
             engram_ram: false,
             ngram_cache_mib: Some(0),
+            ngram_gpu_cache_mib: None,
             demand_experts: false,
             uncached_single: true,
             skip_unused_rows: true,
@@ -465,6 +467,7 @@ mod tests {
                 layers: 40,
                 engram_ram: false,
                 ngram_cache_mib: Some(64),
+                ngram_gpu_cache_mib: None,
                 demand_experts: false,
                 uncached_single: false,
                 skip_unused_rows: false,

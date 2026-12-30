@@ -143,6 +143,7 @@ XINFER_V4_VRAM_MIB=30720 xinfer --m "$GG" \
 | `--ngram-cache-mib` | Engram 占用的主机内存预算。`8192` 为 8 GiB，默认 `2048`，`0` 关闭主机行缓存。 |
 | `--draft-model` | 可选。指定匹配的 DSpark-3 GGUF 文件或官方模型目录，默认每步最多提议 5 个 token。 |
 | `XINFER_V4_VRAM_MIB` | 模型显存预算，单位为 MiB。`30720` 为 30 GiB，需另留 CUDA 开销。省略时自动分配。 |
+| `XINFER_V4_NGRAM_GPU_CACHE_MIB` | 单序列时的 Engram 显存缓存。默认 `500` MiB，设为 `0` 可关闭。计入模型显存预算。 |
 
 **xInfer 会自动预热 Engram 缓存。** 首次预填充会按需从磁盘读取数据。增大 CPU 缓存可减少后续请求的重复读取，尤其适合多轮对话。详见[缓存大小选择](docs/deepseek41.md#engram-cache)、[低显存设置](docs/deepseek41.md#memory-budgets)和[官方 MXFP4 用法](docs/deepseek41.md#official-model)。
 
@@ -682,6 +683,7 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 |---|---|
 | `XINFER_NVFP4_FORCE_LUT=1` | 强制 NVFP4 软件解码使用 LUT（查找表）路径替代 Blackwell (SM100+) 硬件 FP4 指令。精度更高，适用于对解码精度有要求的场景。 |
 | `XINFER_V4_VRAM_MIB` | [DeepSeek V4.1 模型显存预算](docs/deepseek41.md#memory-budgets)，单位为 MiB，默认自动分配。 |
+| `XINFER_V4_NGRAM_GPU_CACHE_MIB` | [Engram 显存缓存](docs/deepseek41.md#engram-cache)，单序列默认 `500` MiB。 |
 | `XINFER_V4_DEMAND_EXPERTS` | 设为 `1` 时，按需从磁盘读取未命中的 V4.1 专家权重。 |
 | `XINFER_SSE_BUFFER_SIZE=256` | 每个客户端连接的 SSE 流式缓冲区大小（默认：256）。对于慢速网络代理或高吞吐模型，可适当增大。 |
 | `XINFER_QWEN4_PLE_STORAGE=ram` | Qwen4 PLE 存储方式。默认 `ram` 会在启动时将 19.07 GiB FP8 表读入主机 RAM；设置为 `mmap` 可改用 safetensors 文件的按需映射读取。 |

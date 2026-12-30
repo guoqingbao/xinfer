@@ -143,6 +143,7 @@ Open the **Agent UI** link printed in the terminal. Keep the link private.
 | `--ngram-cache-mib` | Host RAM for Engram. `8192` gives 8 GiB, `2048` is the default and `0` disables the host row cache. |
 | `--draft-model` | Optional. Pass a matching DSpark-3 GGUF file or the official directory. The default is up to 5 proposals per step. |
 | `XINFER_V4_VRAM_MIB` | GPU memory budget for the model in MiB. `30720` gives 30 GiB, leaving room for CUDA on a 32 GiB GPU. Omit for automatic sizing. |
+| `XINFER_V4_NGRAM_GPU_CACHE_MIB` | GPU memory for Engram with one sequence. Defaults to `500` MiB within the model budget. Set to `0` to disable. |
 
 **Engram warms up automatically.** The first prompt can be slow while xInfer reads from disk. A larger CPU cache can reduce repeat reads across turns. See [cache sizing](docs/deepseek41.md#engram-cache), [low-VRAM settings](docs/deepseek41.md#memory-budgets) and [official MXFP4 usage](docs/deepseek41.md#official-model).
 
@@ -685,6 +686,7 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 |---|---|
 | `XINFER_NVFP4_FORCE_LUT=1` | Force software NVFP4 decode to use the LUT-based dequantization path (higher precision) instead of hardware FP4 intrinsics on Blackwell (SM100+). Useful when decode precision matters more than peak throughput. |
 | `XINFER_V4_VRAM_MIB` | [DeepSeek V4.1 model VRAM budget](docs/deepseek41.md#memory-budgets) in MiB. Defaults to automatic sizing. |
+| `XINFER_V4_NGRAM_GPU_CACHE_MIB` | [Engram GPU cache](docs/deepseek41.md#engram-cache) in MiB. Defaults to `500` for one sequence. |
 | `XINFER_V4_DEMAND_EXPERTS` | Set to `1` to read missing V4.1 expert banks from storage on demand. |
 | `XINFER_SSE_BUFFER_SIZE=256` | Size of the bounded SSE streaming buffer per client connection (default: 256). Increase for slow network proxies or high-throughput models. |
 | `XINFER_QWEN4_PLE_STORAGE=ram` | Qwen4 PLE storage mode. Default `ram` eagerly loads the 19.07 GiB FP8 table into host RAM; set to `mmap` to use demand-paged safetensors-backed storage instead. |

@@ -37,6 +37,8 @@ struct Settings {
     engram_ram: bool,
     #[serde(default)]
     ngram_cache_mib: Option<usize>,
+    #[serde(default)]
+    ngram_gpu_cache_mib: Option<usize>,
     demand_experts: bool,
     #[serde(default)]
     uncached_single: bool,
@@ -118,6 +120,7 @@ impl Settings {
             layers,
             engram_ram: enabled("XINFER_V4_NGRAM_RAM"),
             ngram_cache_mib: number("XINFER_V4_NGRAM_CACHE_MIB")?,
+            ngram_gpu_cache_mib: number("XINFER_V4_NGRAM_GPU_CACHE_MIB")?,
             demand_experts: enabled("XINFER_V4_DEMAND_EXPERTS"),
             prefill_rows: number("XINFER_V4_PREFILL_ROWS")?,
             cpu_expert_threads: number("XINFER_V4_CPU_EXPERT_THREADS")?,
@@ -464,6 +467,35 @@ mod tests {
         assert!(Settings::read_with_skip(&cfg, true)?.skip_unused_rows);
         cfg.prefix_cache = Some(true);
         assert!(!Settings::read_with_skip(&cfg, true)?.skip_unused_rows);
+        Ok(())
+    }
+
+    #[test]
+    fn engram_gpu_budget_is_independent_of_kv_layout() -> anyhow::Result<()> {
+        let cfg = EngineConfig {
+            max_num_seqs: 1,
+            max_model_len: Some(131072),
+            ..Default::default()
+        };
+        let mut settings = Settings::read(&cfg)?;
+        settings.prefill_rows = None;
+        settings.ngram_gpu_cache_mib = None;
+        let mut plan = settings.plan(0..40);
+        for (budget, compact) in [(12400, true), (30720, true), (80000, false)] {
+            plan.vram_mib = Some(budget);
+            assert_eq!(plan.compact(true, true, budget << 20), compact);
+            assert_eq!(plan.engram_cache_bytes()?, 500 << 20);
+        }
+        settings.ngram_gpu_cache_mib = Some(1024);
+        let settings: Settings = serde_json::from_str(&serde_json::to_string(&settings)?)?;
+        assert_eq!(settings.plan(0..40).engram_cache_bytes()?, 1024 << 20);
+        assert_eq!(settings.plan(20..40).engram_cache_bytes()?, 0);
+        plan.engram_cache_mib = Some(0);
+        assert_eq!(plan.engram_cache_bytes()?, 0);
+        plan.engram_cache_mib = Some(usize::MAX);
+        assert!(plan.engram_cache_bytes().is_err());
+        plan.parallelism = 2;
+        assert_eq!(plan.engram_cache_bytes()?, 0);
         Ok(())
     }
 
