@@ -77,7 +77,8 @@ def xinfer(proc, log, port, limit):
         if proc.poll() is not None:
             raise RuntimeError("xInfer stopped during initialization")
         try:
-            model = json.load(http.open(url + "models", timeout=2))["data"][0]["id"]
+            info = json.load(http.open(url + "models", timeout=2))["data"][0]
+            model = info["id"]
             break
         except OSError:
             time.sleep(.5)
@@ -106,7 +107,8 @@ def xinfer(proc, log, port, limit):
         prefill = rate("Prompt", len(ids))
         decode = rate("Decoded", usage["completion_tokens"])
         drafts = re.findall(r"DSpark-3 accepted (\d+)/(\d+) drafts", lines)
-        return dict(generated=usage["completion_tokens"], total_prompt_tps=prefill,
+        return dict(generated=usage["completion_tokens"], max_model_len=info.get("max_model_len"),
+                    total_prompt_tps=prefill,
                     prefill_ms=round(1000 * len(ids) / prefill),
                     decode_ms=round(1000 * usage["completion_tokens"] / decode), decode_tps=decode,
                     reused=(usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
@@ -134,8 +136,10 @@ def run(args):
     if xi:
         cmd = [args.xinfer, "--m", args.m, "--ngram", args.ngram, "--d", "0",
                "--server", f"127.0.0.1:{args.port}", "--max-num-seqs", "1", "--temperature", "0",
-               "--max-model-len", str(CTX), "--prefill-chunk-size", "8192",
+               "--prefill-chunk-size", "8192", "--mmproj", "none",
                "--disable-prefix-cache", "--ngram-cache-mib", str(args.ngram_cache_mib)]
+        if not args.auto_context:
+            cmd += ["--max-model-len", str(CTX)]
         env["XINFER_V4_EXPERT_STATS"] = "1"
         if args.model_mib:
             env["XINFER_V4_VRAM_MIB"] = str(args.model_mib)
@@ -245,9 +249,13 @@ if __name__ == "__main__":
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--draft-model")
     parser.add_argument("--model-mib", type=int)
+    parser.add_argument("--auto-context", action="store_true",
+                        help="Let xInfer size KV automatically for the standard benchmark prompts")
     parser.add_argument("--reserve-mib", type=int)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.auto_context and args.engine != "xinfer":
+        parser.error("--auto-context is only available with xInfer")
     if args.repeats < 1 or args.max_tokens < 2:
         parser.error("Need at least one measured trial and two generated tokens")
     if not args.sustained and not all(128 <= n <= CTX - args.max_tokens for n in args.lengths):

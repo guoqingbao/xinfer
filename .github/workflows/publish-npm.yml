@@ -2,15 +2,21 @@ name: Publish npm wrapper
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: read
 
-concurrency: publish-npm
+# A pending release must not be replaced by a newer patch tag.
+concurrency: publish-npm-${{ github.ref }}
 
 jobs:
   stage:
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: >-
+      (github.event_name == 'push' && github.event.created) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-latest
     environment: xInfer
     permissions:
@@ -28,6 +34,15 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - run: npm install -g npm@12
+      - name: Set wrapper version from the release tag
+        if: github.event_name == 'push'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' ../Cargo.toml | head -n 1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "Tag $GITHUB_REF_NAME must match Cargo version v$version" >&2
+            exit 1
+          fi
+          npm version "$version" --no-git-tag-version --allow-same-version --ignore-scripts
       - run: npm test
       - name: Check published wrapper versions
         id: check

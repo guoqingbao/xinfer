@@ -584,7 +584,7 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 | `--mcp-config` | MCP 服务器 JSON 配置 |
 | `--mcp-command` / `--mcp-args` | 单个 MCP 服务器命令及参数 |
 | `--ngram` | [DeepSeek V4.1](docs/deepseek41.md#gguf-setup) 的 Engram GGUF 文件或原始权重目录。 |
-| `--ngram-cache-mib` | Engram 主机缓存大小，单位为 MiB，默认 `2048`。 |
+| `--ngram-cache-mib` | Engram 主机缓存大小，单位为 MiB，默认使用可用内存的 20%。设为 `-1` 全量预加载，设为 `0` 禁用缓存。 |
 | `--num-speculative-tokens` | 每步最多提议的 token 数。支持内置 MTP、DFlash2 和 DSpark-3（1–5）。 |
 | [`--lora NAME=SOURCE`](docs/lora.md) | 注册 PEFT 适配器。可重复指定多个适配器，每个请求通过 `基础模型ID:适配器名` 选择。 |
 | `--draft-model` | DeepSeek V4.1 的 DSpark-3 GGUF 文件名、本地路径或官方模型目录。其他支持的模型可指定 DFlash2 的 Hugging Face ID 或本地目录。 |

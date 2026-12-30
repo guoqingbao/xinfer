@@ -196,7 +196,7 @@ pub(super) fn tools(write: bool, commands: bool, web: bool) -> Vec<Value> {
                 "limit" => {
                     json!({"type":"integer","minimum":1,"maximum":match name {"read_file"=>500,"web_search"=>8,_=>100},"description":d})
                 }
-                "context" => json!({"type":"integer","minimum":0,"maximum":5,"description":d}),
+                "context" => json!({"type":"integer","minimum":0,"maximum":12,"description":d}),
                 "mode" => json!({"type":"string","enum":["literal","regex"],"description":d}),
                 _ => json!({"type":"string","description":d}),
             };
@@ -228,7 +228,7 @@ pub(super) fn tools(write: bool, commands: bool, web: bool) -> Vec<Value> {
         spec(
             "search",
             "Find text in a file or directory recursively. Returns path:line: text. Use context for nearby code and mode=regex for alternatives.",
-            &[path, ("query", "Text or pattern to find"), ("mode", "literal (default) or regex (Rust syntax)"), ("context", "Surrounding lines per match, 0-5, default 0"), ("limit", "Maximum matches, 1-100, default 30")],
+            &[path, ("query", "Text or pattern to find"), ("mode", "literal (default) or regex (Rust syntax)"), ("context", "Surrounding lines per match, 0-12, default 0"), ("limit", "Maximum matches, 1-100, default 30")],
             &["query"],
         ),
         spec(
@@ -409,13 +409,13 @@ impl Search {
                 .size_limit(1024 * 1024)
                 .build()?,
             remaining: call.number("limit", 30, 1, 100)?,
-            context: call.number("context", 0, 0, 5)?,
+            context: call.number("context", 0, 0, 12)?,
             only_match: None,
             output: String::new(),
         })
     }
 
-    // Retain at most five preceding lines. Overlapping matches share context.
+    // Retain up to the requested number of preceding lines. Overlapping matches share context.
     fn scan(&mut self, file: &Path, text: &str) -> bool {
         fn snippet(line: &str) -> &str {
             let mut end = line.len().min(240);

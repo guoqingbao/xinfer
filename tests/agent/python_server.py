@@ -281,8 +281,12 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(argv, original)
         self.assertEqual(worker(b'ready\n"stop"\n'), (login, None))
 
+    def test_engram_host_budget(self):
+        for mib in (-1, 0, 8192):
+            self.assertEqual(server.parse_args(["--m", str(self.model), "--ngram-cache-mib", str(mib)]).ngram_cache_mib, mib)
+
     def test_invalid_options(self):
-        for flags in (["--ngram-cache-mib", "-1"], ["--agent", "--pd-server"], ["--agent-root", "/project"],
+        for flags in (["--ngram-cache-mib", "-2"], ["--agent", "--pd-server"], ["--agent-root", "/project"],
                       ["--agent", "--port", "65534"], ["--agent", "--agent-bind", "bad"]):
             with self.subTest(flags=flags), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
                 self.launch(*flags)

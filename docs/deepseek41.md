@@ -110,12 +110,12 @@ Run from a trusted project directory or select one with `--agent-root`. Open the
 | Setting | How to use it |
 |---|---|
 | `--ngram` | Specify an Engram GGUF filename, a local path or the original checkpoint directory. xInfer selects a single matching Engram GGUF automatically. |
-| `--ngram-cache-mib` | Set the host RAM budget for Engram. The default is `2048` MiB. Use `8192` for 8 GiB or `0` to disable the host row cache. |
+| `--ngram-cache-mib` | Use 20% of available host RAM by default, `-1` to preload all Engram weights, `0` to disable the host row cache or a positive budget in MiB. |
 | `--draft-model` | Select a matching DSpark-3 GGUF or the official checkpoint directory. DSpark proposes up to five tokens per step by default. |
 | `XINFER_V4_VRAM_MIB` | Set the model memory budget in MiB or omit it for automatic sizing. On a 32 GiB CUDA GPU, `30720` reserves 30 GiB for the model. |
 | `XINFER_V4_NGRAM_GPU_CACHE_MIB` | On CUDA with one active sequence, the Engram GPU cache defaults to `500` MiB within the model budget. Set it to `0` to disable it. |
 
-Engram warms up automatically as xInfer reads rows from disk. A larger host cache can reduce repeated reads across turns. See [cache sizing](#engram-cache), [memory budgets](#memory-budgets) and [official MXFP4 usage](#official-model).
+In cache mode, xInfer reads Engram rows from disk on demand. A larger host cache can reduce repeated reads across turns. See [cache sizing](#engram-cache), [memory budgets](#memory-budgets) and [official MXFP4 usage](#official-model).
 
 The [README benchmark tables](../ReadMe.md#deepseek41) report a greedy counting task on one H800 with IQ1_M, six experts per layer, 512 output tokens and prefix caching off. The benchmark used the original FP8 Engram. The 1214 GGUF examples use IQ4_NL.
 
@@ -125,14 +125,17 @@ Percentages in parentheses show the change in xInfer throughput relative to Stra
 
 On CUDA with `--max-num-seqs 1` (the default), xInfer reserves **500 MiB of VRAM** for Engram within the model budget, including on 80 GB GPUs. To use 1 GiB, set `export XINFER_V4_NGRAM_GPU_CACHE_MIB=1024` before launch. Set it to `0` to disable the GPU cache or unset it to restore the default. Restart to apply changes. Larger values leave less VRAM for experts and KV. Multi-sequence configurations use the host cache only.
 
-`--ngram-cache-mib` sets the total **host RAM** budget for Engram per runner. With the 8 GiB example, xInfer reads GGUF rows as prompts need them. A cold prompt may spend most of prefill waiting for storage, especially over a network. Use local SSD storage when possible. No manual warmup or file copying is required.
+`--ngram-cache-mib` sets the total **host RAM** budget for Engram per runner. When you omit the option, interactive launches offer a choice between caching rows with 20% of available RAM and loading all weights at startup. Unattended launches use the suggested budget. On Linux, a smaller cgroup memory limit also bounds the estimate. A budget at least as large as the packed codes and scales loads all weights into RAM. In the agent, change this under **Settings → Inference server → Engram host memory** and confirm the restart.
+
+With the 8 GiB example, xInfer reads GGUF rows as prompts need them. A cold prompt may spend most of prefill waiting for storage, especially over a network. Use local SSD storage when possible. No manual warmup or file copying is required.
 
 The cache persists across requests until the runner exits. Repeated words and phrases can reuse rows even when the full prompt prefix changes. A larger cache retains more rows between turns, reducing evictions and repeat reads. It cannot eliminate the first read of unseen rows unless the entire table fits.
 
 | MiB | When to use it |
 |---:|---|
 | `0` | Disable the xInfer host row cache. The OS may still cache file reads. |
-| `2048` (default) | Start here when host RAM is limited. |
+| `-1` | Load the entire table at startup. |
+| `2048` | Limit the host cache to 2 GiB. |
 | `8192` | Try 8 GiB for multi-turn GGUF use. With original FP8 Engram, startup loads about 5.72 GiB of scales within this budget and leaves the rest for rows. |
 | `16384` or `32768` | Try 16 or 32 GiB when evictions and repeated reads are slowing later prompts. |
 | `106496` | Preload all IQ4_NL Engram weights at startup (104 GiB budget). |
@@ -145,6 +148,8 @@ Check the CLI logs or the agent’s **Logs → N-gram** and session status for m
 
 ## Memory budgets
 
+The single-sequence CUDA GGUF runner uses packed KV by default for long contexts with all 40 layers on one device. It keeps recent rows in BF16 and stores shared long-range keys in the model’s native four-bit E2M1 format with scales. This storage is independent of the Engram caches.
+
 `XINFER_V4_VRAM_MIB` sets the model’s GPU memory budget in MiB. Omit it to size automatically from available memory. CUDA and other process allocations can push `nvidia-smi` above the model budget. Leave headroom and check startup logs for the actual context length.
 
 | GPU memory target | Suggested starting value |
@@ -153,9 +158,9 @@ Check the CLI logs or the agent’s **Logs → N-gram** and session status for m
 | 30 GB | `XINFER_V4_VRAM_MIB=26624` |
 | 32 GiB | `XINFER_V4_VRAM_MIB=30720` |
 
-Start with one sequence (the default). On one GPU, xInfer sizes KV automatically. Use `--max-model-len` to request a specific context including output, up to 131,072 tokens. Larger contexts leave less room for cached experts. A smaller context can help if startup runs out of GPU memory.
+Start with one sequence (the default). Use `--max-model-len` to set a limit including input and output. Check `max_model_len` in `GET /v1/models` for the active limit. A smaller limit leaves more room for cached experts.
 
-Expert offloading is automatic. For the tested IQ1_M model, allow about 107 GiB of host RAM for expert weights **in addition to** the Engram budget, runtime and OS. Prefix caching also uses host RAM. If RAM is limited, `XINFER_V4_DEMAND_EXPERTS=1` reads missing experts from storage on demand, which can slow generation.
+Expert offloading is automatic. For the tested IQ1_M model, allow about 107 GiB of host RAM for expert weights **in addition to** the Engram budget, runtime and OS. Prefix caching can use up to 59.44 GiB of additional host RAM at 1M tokens with DSpark. Use `--disable-prefix-cache` to avoid this allocation. If RAM is limited, `XINFER_V4_DEMAND_EXPERTS=1` reads missing experts from storage on demand, which can slow generation.
 
 On Apple silicon, the Metal working set includes dense projections, paged KV and as many full layers of packed experts as fit. The decoder loads selected experts for other layers from memory-mapped files. Leave enough unified memory outside the model budget for the Engram host cache and the OS.
 
@@ -192,9 +197,9 @@ The Engram helper links the source shards. Keep them in place or add `--copy` fo
 
 These benchmarks were run with DeepSeek V4.1 Flash 1017.
 
-The [xInfer and Strata comparison](../ReadMe.md#deepseek41) used one H800 PCIe, all 40 layers, the same IQ1_M weights, **original FP8 Engram**, six routed experts and 512 generated tokens. Both engines used warm weights, a 16K context, 8K prefill chunks and no prefix caching. The counting prompt favors speculative decoding. These runs predate automatic context sizing and the Engram caches. They measure steady-state throughput and exclude startup and cold storage latency.
+The [xInfer and Strata comparison](../ReadMe.md#deepseek41) used one H800 PCIe, all 40 layers, the same IQ1_M weights, **original FP8 Engram**, six routed experts and 512 generated tokens. Both engines used warm weights, a 16K context, 8K prefill chunks and no prefix caching. The counting prompt favors speculative decoding. These runs predate the Engram caches. They measure steady-state throughput and exclude startup and cold storage latency.
 
-The [44 measurements](../bench/deepseek41-h800.csv) include the peak GPU memory in MiB for each server run. The 15 GB and 30 GB results used memory caps on the H800. Capped and DSpark results use the median of three requests per input length. Other results use one request after warmup. Rates come from xInfer’s server log and Strata’s phase timers. With DSpark enabled, xInfer counts target expert hits and Strata includes draft experts, so these percentages are not directly comparable.
+The 15 GB and 30 GB results used memory caps on the H800. Capped and DSpark results use the median of three requests per input length. Other results use one request after warmup. Rates come from xInfer’s server log and Strata’s phase timers. With DSpark enabled, xInfer counts target expert hits and Strata includes draft experts, so these percentages are not directly comparable.
 
 To repeat the comparison, use the original FP8 paths above, set `GG` to the IQ1_M directory and point `ST` to Strata `60ae5d102`. Use fresh output directories for each run.
 

@@ -269,6 +269,7 @@ async fn run(cli: Option<Args>) -> Result<()> {
         args.draft_model.clone(),
     );
     econfig.gguf_paths = gguf_paths;
+    econfig.prompt_ngram_cache = true;
     for spec in &args.lora {
         let Some((name, source)) = spec.split_once('=') else {
             candle_core::bail!("Expected --lora NAME=SOURCE");

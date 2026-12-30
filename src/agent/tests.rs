@@ -854,10 +854,18 @@ async fn search_context_is_not_repeated_and_legacy_byte_offsets_resume() -> Resu
         args["path"] = json!("src.rs");
         assert!(p.run("read_file", args).await.is_err());
     }
+    // A DeepSeek agent commonly asks for six lines around a match.
+    let around = p
+        .run(
+            "search",
+            json!({"path":"src.rs","query":"fn stop","context":6}),
+        )
+        .await?;
+    assert!(around.output.contains("src.rs-1-"));
     for args in [
         json!({"query":"[","mode":"regex"}),
         json!({"query":"fn","limit":101}),
-        json!({"query":"fn","context":6}),
+        json!({"query":"fn","context":13}),
     ] {
         assert!(p.run("search", args).await.is_err());
     }

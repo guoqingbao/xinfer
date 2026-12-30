@@ -199,6 +199,7 @@ export function ServerSettings({ db, notify }) {
   const t = useT(),
     [data, setData] = useState(),
     [query, filter] = useState(''),
+    [source, setSource] = useState(null),
     [adding, add] = useState(false),
     [path, setPath] = useState(''),
     [busy, setBusy] = useState(false),
@@ -224,18 +225,34 @@ export function ServerSettings({ db, notify }) {
     setStatus('')
     ask(null)
     setData(null)
+    setSource(null)
     scan()
   }, [db.instance])
   const action = pending?.action,
     model = pending?.model,
     draft = pending?.draft,
     current = data?.models.find((m) => m.current)
+  const tabs = [
+    ['huggingface', 'Hugging Face', [data?.hub]],
+    ['modelscope', 'ModelScope', [data?.modelscope]],
+    ['custom', t('Folders', '自定义目录'), data?.folders],
+  ]
+  const active = source ?? current?.source ?? data?.models[0]?.source ?? 'huggingface'
+  const paths = tabs.find(([id]) => id === active)[2]
+  function selectSource(id) {
+    setSource(id)
+    filter('')
+    add(false)
+  }
   const cache = db.fp8 ? 'FP8' : 'Q8_0'
   const cacheAction = db.fp8 ? 'set_fp8' : 'set_q8_0'
   const cacheEnabled = db.fp8?.enabled ?? db.q8_0
   const labels = {
     stop: t('Stop server', '停止服务'),
     restart: t('Restart server', '重启服务'),
+    set_engram: pending?.enabled
+      ? t('Load all Engram weights into RAM', '将全部 Engram 权重载入内存')
+      : t('Use the suggested Engram cache', '使用建议的 Engram 缓存'),
     [cacheAction]: pending?.enabled
       ? t('Restart with ' + cache, '重启并启用 ' + cache)
       : t('Restart without ' + cache, '重启并关闭 ' + cache),
@@ -267,6 +284,7 @@ export function ServerSettings({ db, notify }) {
   }
   const list = data?.models.filter(
     (m) =>
+      m.source === active &&
       (!eligible || m.devices.length || m.drafts?.some((d) => d.devices.length)) &&
       [
         m.name,
@@ -343,6 +361,25 @@ export function ServerSettings({ db, notify }) {
             </button>
           </div>
         )}
+        {data?.engram_suggested_mib != null && (
+          <div className="draftOptions">
+            <strong><Cpu />{t('Engram host memory', 'Engram 主机内存')}</strong>
+            <small>
+              {t('Cache rows on demand using 20% of available RAM, or load all weights at startup. Both options restart the server.',
+                 '按需缓存，使用 20% 的可用内存，或在启动时载入全部权重。两种操作均会重启服务。')}
+            </small>
+            <div className="modelLine">
+              <button className="secondary" disabled={disabled || busy || !!pending}
+                onClick={() => ask({ action: 'set_engram', enabled: false })}>
+                {t('Cache', '缓存')} · {memory(data.engram_suggested_mib * 1048576)}
+              </button>
+              <button className="secondary" disabled={disabled || busy || !!pending}
+                onClick={() => ask({ action: 'set_engram', enabled: true })}>
+                {t('Load all into RAM', '全部载入内存')}
+              </button>
+            </div>
+          </div>
+        )}
         {data?.active_draft ? (
           <div className="draftOptions">
             <strong>
@@ -403,7 +440,7 @@ export function ServerSettings({ db, notify }) {
           >
             <RefreshCw className={busy && !status ? 'spin' : ''} />
           </IconButton>
-          <button className="secondary" disabled={busy} onClick={() => add(!adding)}>
+          <button className="secondary" disabled={busy} onClick={() => { selectSource('custom'); add(!adding) }}>
             <FolderPlus />
             {t('Add model cache folder', '添加模型缓存目录')}
           </button>
@@ -412,13 +449,29 @@ export function ServerSettings({ db, notify }) {
       <section className="card library">
         {data && (
           <>
-            {[data.hub, ...data.folders].map((dir, i) => (
-              <div key={dir + i} className="modelPath">
+            <div className="modelTabs" role="tablist" aria-label={t('Model sources', '模型来源')}>
+              {tabs.map(([id, label], i) => (
+                <button key={id} type="button" role="tab" id={'source-' + id}
+                  aria-selected={active === id} tabIndex={active === id ? 0 : -1}
+                  aria-controls="model-list"
+                  onClick={() => selectSource(id)}
+                  onKeyDown={(e) => {
+                    const next = { ArrowLeft: (i + 2) % 3, ArrowRight: (i + 1) % 3, Home: 0, End: 2 }[e.key]
+                    if (next == null) return
+                    e.preventDefault()
+                    selectSource(tabs[next][0])
+                    e.currentTarget.parentElement.children[next].focus()
+                  }}>
+                  {label}
+                  <span>{data.models.filter((m) => m.source === id).length}</span>
+                </button>
+              ))}
+            </div>
+            {paths.map((dir) => (
+              <div key={dir} className="modelPath">
                 <Folder />
                 <code>{dir}</code>
-                {i === 0 ? (
-                  <small>Hugging Face</small>
-                ) : (
+                {active === 'custom' && (
                   <IconButton
                     disabled={busy}
                     title={t('Remove from discovery', '从扫描列表移除')}
@@ -500,7 +553,7 @@ export function ServerSettings({ db, notify }) {
                 )}
               </div>
             )}
-            <div className="modelResults">
+            <div className="modelResults" role="tabpanel" id="model-list" aria-labelledby={'source-' + active}>
               {list.map((m) => (
                 <Entry key={m.id} model={m} busy={busy || disabled} choose={ask} />
               ))}
@@ -531,6 +584,12 @@ export function ServerSettings({ db, notify }) {
                   'Stop inference, chat and the agent workspace? You’ll need to start xInfer again from the terminal.',
                   '确定停止推理、聊天和智能体工作区吗？需要在终端中重新启动 xInfer。',
                 )
+              : action === 'set_engram'
+                ? pending.enabled
+                  ? t('Restart and preload the complete Engram tables? Startup may take several minutes and requires enough available RAM.',
+                      '重启并预载全部 Engram 表？需要足够的可用内存，启动可能需要几分钟。')
+                  : t('Restart and use 20% of available RAM for Engram? The cache size is recalculated on confirmation.',
+                      '重启并使用 20% 可用内存作为 Engram 缓存？确认时将重新计算缓存大小。')
               : action === cacheAction
                 ? t(
                     'Restart this model to change the KV cache? All other launch settings will stay the same.',

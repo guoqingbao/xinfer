@@ -583,7 +583,7 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 | `--mcp-config` | MCP servers JSON config |
 | `--mcp-command` / `--mcp-args` | Single MCP server command + args |
 | `--ngram` | Engram GGUF file or original weights directory for [DeepSeek V4.1](docs/deepseek41.md#gguf-setup). |
-| `--ngram-cache-mib` | Host RAM for Engram in MiB. Defaults to `2048`. |
+| `--ngram-cache-mib` | Engram host cache in MiB. Defaults to 20% of available RAM. Use `-1` to preload all weights or `0` to disable the cache. |
 | `--num-speculative-tokens` | Maximum draft tokens per step for built-in MTP, DFlash2 or DSpark-3 (1–5). |
 | [`--lora NAME=SOURCE`](docs/lora.md) | Register a named PEFT adapter. Repeat for multiple adapters and select each request with `BASE:NAME`. |
 | `--draft-model` | DSpark-3 GGUF filename, local path or official directory for DeepSeek V4.1. Other supported models accept a DFlash2 Hugging Face ID or local directory. |

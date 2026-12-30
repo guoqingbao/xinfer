@@ -70,7 +70,7 @@ so its rates can differ from the table.
 
 ### DeepSeek V4.1 Flash
 
-The [DeepSeek measurements](../bench/deepseek41-h800.csv) used a 4,096-token counting prompt for the two rows above. The baseline is one request and the DSpark-3 result is the median of three requests. See the [full-model comparison with Strata](../ReadMe.md#deepseek41) for separate prefill and decode rates with DSpark-3 on and off. The [benchmark guide](deepseek41.md#benchmarks) covers the 512-token workload and GPU memory limits.
+Both DeepSeek rows above used a 4,096-token counting prompt. The baseline is one request and the DSpark-3 result is the median of three requests. See the [full-model comparison with Strata](../ReadMe.md#deepseek41) for separate prefill and decode rates with DSpark-3 on and off. The [benchmark guide](deepseek41.md#benchmarks) covers the 512-token workload and GPU memory limits.
 
 ### Qwen4 FP8 batch throughput
 

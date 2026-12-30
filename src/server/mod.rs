@@ -206,6 +206,24 @@ pub fn resolve_engine_model_id(econfig: &EngineConfig) -> Option<String> {
     if let Some(weight_path) = &econfig.weight_path {
         let trimmed = weight_path.trim_end_matches(['/', '\\']);
         let path = Path::new(trimmed);
+        // For paired DeepSeek GGUFs the loader uses weight_path for Engram.
+        // Advertise the backbone family while preserving explicit IDs.
+        if path.extension().is_some_and(|ext| ext == "gguf")
+            && econfig
+                .gguf_paths
+                .as_ref()
+                .is_some_and(|p| p.deepseek_engram.is_some())
+        {
+            if let Some(file) = econfig
+                .weight_file
+                .as_deref()
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|s| s.to_str())
+            {
+                let family = crate::utils::downloader::selection::family_name(file);
+                return Some(family.strip_suffix(".gguf").unwrap_or(family).to_owned());
+            }
+        }
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
             if !name.is_empty() {
                 return Some(name.to_string());
@@ -229,6 +247,25 @@ pub fn resolve_engine_model_id(econfig: &EngineConfig) -> Option<String> {
     }
 
     None
+}
+
+#[test]
+fn paired_gguf_advertises_backbone() {
+    let mut config = EngineConfig {
+        gguf_paths: Some(crate::utils::downloader::ModelPaths {
+            deepseek_engram: Some("engram.gguf".into()),
+            ..Default::default()
+        }),
+        weight_path: Some("/aux/engram.gguf".into()),
+        weight_file: Some("/models/DeepSeek-IQ1_M-00001-of-00003.gguf".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_engine_model_id(&config).as_deref(),
+        Some("DeepSeek-IQ1_M")
+    );
+    config.model_id = Some("alias".into());
+    assert_eq!(resolve_engine_model_id(&config).as_deref(), Some("alias"));
 }
 
 /// Only interpret a suffix when the operator enabled LoRA. An exact match
@@ -763,9 +800,9 @@ pub struct Args {
     #[arg(long, value_name = "PATH")]
     pub ngram: Option<String>,
 
-    /// Host RAM budget for the Engram cache in MiB (default 2048, 0 disables the row cache).
-    #[arg(long, value_name = "MIB")]
-    pub ngram_cache_mib: Option<usize>,
+    /// Engram host MiB (default 20% of available RAM, -1 preloads all, 0 disables caching).
+    #[arg(long, value_name = "MIB", allow_negative_numbers = true, value_parser = clap::value_parser!(i64).range(-1..))]
+    pub ngram_cache_mib: Option<i64>,
 
     /// Legacy local directory containing safetensor weights and json files.
     /// Prefer --m <local_dir> for new commands.
@@ -1061,6 +1098,7 @@ pub(crate) fn prepare_server_model(
     #[cfg(unix)]
     if agent {
         crate::agent::control::GgufSelection {
+            ngram_cache_mib: None,
             file: (!single && !Path::new(source).is_file()).then_some(selected.selector),
             engram: selected.engram.clone(),
             draft: selected.draft.clone(),
@@ -2681,4 +2719,21 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+}
+
+#[test]
+fn engram_budget_cli() {
+    for flag in [
+        "--ngram-cache-mib=-1",
+        "--ngram-cache-mib -1",
+        "--ngram-cache-mib 0",
+    ] {
+        let args =
+            Args::try_parse_from(std::iter::once("xinfer").chain(flag.split_whitespace())).unwrap();
+        assert_eq!(
+            args.ngram_cache_mib,
+            Some(if flag.ends_with('0') { 0 } else { -1 })
+        );
+    }
+    assert!(Args::try_parse_from(["xinfer", "--ngram-cache-mib", "-2"]).is_err());
 }

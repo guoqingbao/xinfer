@@ -104,6 +104,8 @@ impl Settings {
         } else {
             None
         };
+        let ngram_cache_mib = host_cache::resolve(engine.prompt_ngram_cache)
+            .map_err(|e| candle_core::Error::msg(e.to_string()))?;
         Ok(Self {
             // A reusable prefix may later end at any page boundary.
             uncached_single: engine.prefix_cache == Some(false) && engine.max_num_seqs == 1,
@@ -115,8 +117,8 @@ impl Settings {
             max_context: context_len(engine),
             parallelism: parallelism(engine),
             layers,
-            engram_ram: enabled("XINFER_V4_NGRAM_RAM"),
-            ngram_cache_mib: number("XINFER_V4_NGRAM_CACHE_MIB")?,
+            engram_ram: ngram_cache_mib.is_none(),
+            ngram_cache_mib,
             ngram_gpu_cache_mib: number("XINFER_V4_NGRAM_GPU_CACHE_MIB")?,
             demand_experts: enabled("XINFER_V4_DEMAND_EXPERTS"),
             prefill_rows: number("XINFER_V4_PREFILL_ROWS")?,
@@ -153,6 +155,7 @@ pub(crate) fn is_checkpoint(path: &std::path::Path) -> bool {
 mod batch;
 mod dspark;
 mod engram;
+pub(crate) mod host_cache;
 mod weights;
 pub(crate) use weights::gguf_files;
 
@@ -503,8 +506,15 @@ mod tests {
         settings.prefill_rows = None;
         settings.ngram_gpu_cache_mib = None;
         let mut plan = settings.plan(0..40);
-        for (budget, compact) in [(12400, true), (30720, true), (80000, false)] {
+        for (tokens, budget, compact) in [
+            (131072, 12400, true),
+            (131072, 30720, true),
+            (MAX_CONTEXT, 80000, true),
+            (1024, 80000, false),
+        ] {
             plan.vram_mib = Some(budget);
+            plan.max_context = tokens;
+            plan.num_blocks = tokens / 64;
             assert_eq!(plan.compact(true, true, budget << 20), compact);
             assert_eq!(plan.engram_cache_bytes()?, 500 << 20);
         }
@@ -536,13 +546,25 @@ mod tests {
         assert!(plan.compact(true, true, 27744 << 20));
         assert!(plan.compact(true, false, 27744 << 20));
         let mib = 1 << 20;
-        assert_eq!(plan.kv_bytes(true, true), (1484 * mib, 12 * mib));
-        assert_eq!(plan.kv_bytes(false, true), (13056 * mib, 768 * mib));
-        assert!(plan.fit_context(1024 * mib, true, true).is_err());
+        let (target, draft) = plan.kv_bytes(true, true);
+        // Three pair sources and one per-token source. Each packed
+        // 512-value key plus its 128-value index occupies 368 bytes.
+        assert_eq!(page_bytes(), 64 * 54720);
+        assert_eq!(target, 1152 * 54720 + 131072 * 920);
+        assert_eq!(draft, 1152 * 3 * 512 * 4);
+        assert_eq!(plan.kv_bytes(false, true), (2048 * page_bytes(), 768 * mib));
+        let mut half = plan.clone();
+        half.num_blocks /= 2;
+        half.max_context /= 2;
+        let (half_target, half_draft) = half.kv_bytes(true, true);
+        assert_eq!(draft, half_draft);
+        assert!(half_target < target);
+        let budget = half_target + half_draft;
+        assert!(plan.fit_context(budget, true, true).is_err());
         plan.auto_context = true;
-        plan.fit_context(856 * mib, true, true).unwrap();
+        plan.fit_context(budget, true, true).unwrap();
         assert_eq!(plan.max_context, 65536);
-        assert_eq!(plan.kv_bytes(true, true), (844 * mib, 12 * mib));
+        assert_eq!(plan.kv_bytes(true, true), (half_target, half_draft));
         plan.uncached_single = false;
         assert!(plan.compact(true, true, 27744 << 20));
     }
@@ -582,6 +604,8 @@ mod tests {
             (8, Some(32768)),
             (1, Some(131072)),
             (1, Some(131073)),
+            (1, Some(MAX_CONTEXT)),
+            (1, Some(MAX_CONTEXT + 1)),
         ] {
             let mut cfg = EngineConfig {
                 max_num_seqs: requests,

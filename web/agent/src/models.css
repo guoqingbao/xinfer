@@ -337,3 +337,41 @@
     width: 100%;
   }
 }
+
+.modelTabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 12px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--soft);
+}
+.modelTabs button {
+  flex: 1;
+  justify-content: center;
+  padding: 8px 4px;
+  font-weight: 500;
+  color: var(--muted);
+  min-width: 0;
+}
+.modelTabs button[aria-selected='true'] {
+  color: var(--accent);
+  background: var(--light);
+  font-weight: 600;
+}
+.modelTabs span {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.modelPath code {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 540px) {
+  .modelTabs button {
+    flex-direction: column;
+    font-size: 12px;
+    gap: 3px;
+    white-space: normal;
+    text-align: center;
+  }
+}

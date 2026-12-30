@@ -15,13 +15,13 @@ use std::{
 static SHARD: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$").unwrap());
 
-fn family_name(path: &str) -> &str {
+pub(crate) fn family_name(path: &str) -> &str {
     SHARD
         .captures(path)
         .map_or(path, |c| c.get(1).unwrap().as_str())
 }
 
-fn menu_style() -> RenderConfig<'static> {
+pub(crate) fn menu_style() -> RenderConfig<'static> {
     let mut style = RenderConfig::default();
     if env::var_os("NO_COLOR").is_none() {
         style.prompt = style

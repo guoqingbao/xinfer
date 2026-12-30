@@ -1,5 +1,5 @@
 use crate::tools::Tool;
-use minijinja::{context, Environment, Value};
+use minijinja::{context, Environment};
 #[cfg(feature = "python")]
 use pyo3::pyclass;
 use regex::Regex;
@@ -158,8 +158,7 @@ pub struct ChatTemplate {
     add_generation_prompt: bool,
     enable_thinking: bool,
     /// Optional per-request reasoning effort exposed to Jinja templates.
-    /// When unset, rendering passes `"medium"` so Qwen3.8's shipped
-    /// `reasoning_effort|default('xhigh')` does not take effect.
+    /// The renderer adapts the default and aliases to the template's vocabulary.
     reasoning_effort: Option<String>,
 }
 
@@ -448,6 +447,19 @@ impl ChatTemplate {
         env.set_trim_blocks(true);
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         let template = normalize_template_source(self.chat_template.as_ref().unwrap());
+        // V4.1 GGUF templates validate effort even in chat mode. Their middle
+        // level is "high" (75), and their highest level is "max" (100).
+        // Other templates, including Qwen3.8, expect "medium" by default.
+        let effort = self.reasoning_effort.as_deref().unwrap_or("medium");
+        let effort = if template.contains("｜DSML｜") && template.contains("reasoning_effort") {
+            match effort {
+                "medium" => "high",
+                "xhigh" => "max",
+                other => other,
+            }
+        } else {
+            effort
+        };
         let mut template = template.replace("[::-1]", "|reverse");
         if template.find("{{ meta }}").is_some() {
             template = template.replace("{%- set meta = message.get(\"metadata\", \"\") %}", "");
@@ -482,11 +494,7 @@ impl ChatTemplate {
               bos_token => self.bos_token,
               eos_token => self.eos_token,
               enable_thinking => self.enable_thinking,
-              reasoning_effort => self
-                  .reasoning_effort
-                  .as_deref()
-                  .map(Value::from)
-                  .unwrap_or(Value::from("medium")),
+              reasoning_effort => effort,
               tools => tools,
             })
             .map_err(ApplyChatTemplateError::RenderTemplateError)?;
@@ -774,6 +782,32 @@ You are MiniMax.
             .render(context! { value => "hello" })
             .unwrap();
         assert_eq!(rendered, "\"hello\"");
+    }
+
+    #[test]
+    fn deepseek_v41_effort_preserves_system_and_tools_in_chat_and_thinking_modes() {
+        let source = r#"{%- set DSML = "｜DSML｜" -%}
+            {%- set levels = {"low": 50, "high": 75, "max": 100} -%}
+            {%- set budget = levels[reasoning_effort] if reasoning_effort in levels else reasoning_effort | int -%}
+            {{- budget }}:{{ messages[0].content }}:{{ tools[0].function.name }}"#;
+        let tools = vec![crate::tools::function_tool("lookup", "Look up entries").build()];
+        for thinking in [false, true] {
+            let mut template = build_template(source, thinking);
+            template.append_message("system".into(), "Use tools".into(), 0);
+            for (effort, budget) in [
+                (None, 75),
+                (Some("low"), 50),
+                (Some("medium"), 75),
+                (Some("xhigh"), 100),
+                (Some("42"), 42),
+            ] {
+                template.set_reasoning_effort(effort.map(str::to_owned));
+                assert_eq!(
+                    template.apply_chat_template(&tools, false).unwrap(),
+                    format!("{budget}:Use tools:lookup")
+                );
+            }
+        }
     }
 
     #[test]

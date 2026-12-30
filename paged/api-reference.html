@@ -61,7 +61,7 @@
               <tr><td><code>--m</code></td><td data-zh="Hugging Face 模型 ID、本地目录或 GGUF 文件" data-en="Hugging Face model ID, local directory or GGUF file">Hugging Face 模型 ID、本地目录或 GGUF 文件</td><td>—</td></tr>
               <tr><td><code>--f</code></td><td data-zh="GGUF 量化版本、文件名或子目录" data-en="GGUF quantization, filename or subfolder">GGUF 量化版本、文件名或子目录</td><td>—</td></tr>
               <tr><td><code>--ngram</code></td><td data-zh="DeepSeek V4.1 Engram 文件名、本地路径或原始权重目录" data-en="DeepSeek V4.1 Engram filename, local path or checkpoint directory">DeepSeek V4.1 Engram 文件名、本地路径或原始权重目录</td><td>—</td></tr>
-              <tr><td><code>--ngram-cache-mib</code></td><td data-zh="Engram 主机缓存大小（MiB），设为 0 可关闭" data-en="Engram host cache in MiB. Set to 0 to disable.">Engram 主机缓存大小（MiB），设为 0 可关闭</td><td>2048</td></tr>
+              <tr><td><code>--ngram-cache-mib</code></td><td data-zh="Engram 主机缓存大小（MiB），设为 -1 全量预加载，设为 0 关闭" data-en="Engram host cache in MiB. Use -1 to preload all weights or 0 to disable.">Engram 主机缓存大小（MiB），设为 -1 全量预加载，设为 0 关闭</td><td data-zh="可用内存的 20%" data-en="20% of available RAM">可用内存的 20%</td></tr>
               <tr><td><code>--draft-model</code></td><td data-zh="DeepSeek V4.1 的 DSpark 文件名或本地路径。其他支持的模型可指定 DFlash2。" data-en="DSpark filename or local path for DeepSeek V4.1. Other supported models can use DFlash2.">DeepSeek V4.1 的 DSpark 文件名或本地路径。其他支持的模型可指定 DFlash2。</td><td>—</td></tr>
               <tr><td><code>--mmproj</code></td><td data-zh="视觉投影文件名或路径。使用 none 跳过。" data-en="Vision projector filename or path. Use none to skip.">视觉投影文件名或路径。使用 none 跳过。</td><td>—</td></tr>
               <tr><td><code>--isq</code></td><td data-zh="ISQ 量化类型 (Q2K–Q8K)" data-en="ISQ quant type (Q2K–Q8K)">ISQ 量化类型</td><td>—</td></tr>

@@ -351,6 +351,7 @@ impl EngineConfig {
         agent: bool,
     ) -> PyResult<()> {
         use crate::utils::downloader::selection::Request;
+        self.prompt_ngram_cache = true;
         self.gguf_paths = py
             .allow_threads(|| {
                 crate::server::prepare_server_model(

@@ -104,7 +104,10 @@ impl Backend {
         }
         let mut engram = if rank == 0 {
             // Fully preloaded tables already have every row in CPU RAM.
-            let budget = (!opts.engram_ram).then_some(opts.ngram_cache_mib.unwrap_or(2048));
+            let budget = (!opts.engram_ram).then(|| {
+                opts.ngram_cache_mib
+                    .unwrap_or_else(super::host_cache::suggested_mib)
+            });
             Some(Engram::new(&w, original, layers, budget)?)
         } else {
             None
@@ -454,8 +457,24 @@ mod tests {
         Ok(())
     }
 
-    // Run with --features cuda and set XINFER_TEST_GGUF and XINFER_TEST_NGRAM.
-    #[cfg(all(feature = "cuda", not(feature = "nccl")))]
+    #[cfg(feature = "cuda")]
+    fn test_comm(device: &Device) -> Result<Comm> {
+        #[cfg(feature = "nccl")]
+        return Ok(Comm::from_rank(
+            device.as_cuda_device()?.cuda_device(),
+            0,
+            1,
+            crate::models::layers::distributed::Id::new().unwrap(),
+        )
+        .unwrap());
+        #[cfg(not(feature = "nccl"))]
+        {
+            let _ = device;
+            Ok(Comm::default())
+        }
+    }
+
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires a V4.1 Flash GGUF, original Engram tables and one GPU"]
     fn uncached_suffix_matches_all_logits() -> Result<()> {
@@ -478,11 +497,12 @@ mod tests {
             vram_mib: None,
             draft: std::env::var_os("XINFER_TEST_DSPARK").map(Into::into),
         };
+        let device = Device::new_cuda(0)?;
         let mut model = Backend::new(
             &opts,
             Path::new(&std::env::var("XINFER_TEST_NGRAM")?),
-            &Device::new_cuda(0)?,
-            Rc::new(Comm::default()),
+            &device,
+            Rc::new(test_comm(&device)?),
             |_| {},
         )?;
         let pages: Vec<_> = (0..64u32).rev().collect();
@@ -530,11 +550,11 @@ mod tests {
     #[ignore = "requires one GPU, GGUF, Engram and DSpark"]
     fn prefix_window_roundtrip() -> Result<()> {
         let device = Device::new_cuda(0)?;
-        let run = |cap| -> Result<_> {
+        let run = |max_context, compact| -> Result<_> {
             let opts = Settings {
                 gguf: Some(std::env::var("XINFER_TEST_GGUF")?.into()),
                 auto_context: false,
-                max_context: 4096,
+                max_context,
                 parallelism: 1,
                 layers: 40,
                 engram_ram: false,
@@ -543,22 +563,13 @@ mod tests {
                 demand_experts: false,
                 uncached_single: false,
                 skip_unused_rows: false,
-                prefill_rows: Some(64),
-                cpu_expert_threads: None,
-                cpu_draft_threads: None,
-                vram_mib: Some(cap),
+                prefill_rows: Some(256),
+                cpu_expert_threads: Some(0),
+                cpu_draft_threads: Some(0),
+                vram_mib: Some(60000),
                 draft: Some(std::env::var("XINFER_TEST_DSPARK")?.into()),
             };
-            #[cfg(feature = "nccl")]
-            let comm = Comm::from_rank(
-                device.as_cuda_device()?.cuda_device(),
-                0,
-                1,
-                crate::models::layers::distributed::Id::new().unwrap(),
-            )
-            .unwrap();
-            #[cfg(not(feature = "nccl"))]
-            let comm = Comm::default();
+            let comm = test_comm(&device)?;
             let mut model = Backend::new(
                 &opts,
                 Path::new(&std::env::var("XINFER_TEST_NGRAM")?),
@@ -566,7 +577,8 @@ mod tests {
                 Rc::new(comm),
                 |_| {},
             )?;
-            let pages: Vec<_> = (0..64u32).rev().collect();
+            assert_eq!(opts.plan(0..40).compact(true, true, 60000 << 20), compact);
+            let pages: Vec<_> = (0..(max_context / BLOCK_SIZE) as u32).rev().collect();
             let mut query = |start: usize, n: usize, base: u32| -> Result<_> {
                 let ids = (0..n).map(|i| base + (i % 31) as u32).collect::<Vec<_>>();
                 let positions = (start..start + n).map(|i| i as i64).collect::<Vec<_>>();
@@ -584,8 +596,9 @@ mod tests {
             };
             query(0, 192, 1000)?;
             let first = query(192, 7, 2000)?;
-            if cap < 20000 {
-                query(192, 2176, 3000)?;
+            if compact {
+                // Overwrite the rolling window repeatedly before restoring.
+                query(192, 8448, 3000)?;
                 let restored = query(192, 7, 2000)?;
                 ensure!(
                     first == restored,
@@ -595,8 +608,9 @@ mod tests {
             ensure!(first.0.len() == V && first.0.iter().all(|x| x.is_finite()));
             Ok(first)
         };
-        let paged = run(33000)?;
-        let ring = run(18000)?;
+        // Keep expert placement and draft execution identical across layouts.
+        let paged = run(1024, false)?;
+        let ring = run(12288, true)?;
         ensure!(
             paged == ring,
             "paged and compact logits or DSpark scores differ"

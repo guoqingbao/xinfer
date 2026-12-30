@@ -206,16 +206,56 @@ struct Table {
     cache: RowCache,
 }
 impl Table {
+    fn raw_row(&self, r: usize) -> Row {
+        let mut buf = [0; 272];
+        let start = r * self.stride;
+        buf[..self.stride].copy_from_slice(&self.codes.bytes()[start..start + self.stride]);
+        if let Some(scales) = &self.scales {
+            buf[256..264].copy_from_slice(&scales.bytes()[r * 8..r * 8 + 8]);
+        }
+        buf
+    }
+
     fn read(&self, r: usize, counts: &Counts) -> Row {
-        self.cache.read_counted(r as u32, counts, || {
-            let mut buf = [0; 272];
-            let start = r * self.stride;
-            buf[..self.stride].copy_from_slice(&self.codes.bytes()[start..start + self.stride]);
-            if let Some(scales) = &self.scales {
-                buf[256..264].copy_from_slice(&scales.bytes()[r * 8..r * 8 + 8]);
+        self.cache
+            .read_counted(r as u32, counts, || self.raw_row(r))
+    }
+
+    // A prompt packet uses 24 independent, often distant file pages. Schedule
+    // cold pages before waiting on the first fault. The hint can fail without
+    // affecting the ordinary mmap read or the cache's duplicate-miss guard.
+    fn packet(&self, rows: [usize; 24], counts: &Counts) -> Box<EngramPacket> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut out = Box::new([[0; 272]; 24]);
+            let mut pending = 0u32;
+            for (i, &r) in rows.iter().enumerate() {
+                if let Some(row) = self.cache.try_read(r as u32) {
+                    out[i] = row;
+                } else {
+                    pending |= 1 << i;
+                    let offset = self.codes.range.start + r * self.stride;
+                    let _ = self.codes.data.advise_range(
+                        memmap2::Advice::WillNeed,
+                        offset,
+                        self.stride,
+                    );
+                }
             }
-            buf
-        })
+            counts
+                .hits
+                .fetch_add(24 - u64::from(pending.count_ones()), Relaxed);
+            while pending != 0 {
+                let i = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                out[i] = self.read(rows[i], counts);
+            }
+            out
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Box::new(rows.map(|r| self.read(r, counts)))
+        }
     }
 }
 #[derive(Default)]
@@ -406,9 +446,8 @@ impl Engram {
         };
         ensure!(ids.len() == V && ids.iter().all(|&x| x < 99092));
         let mut tables = vec![];
-        let bytes = cache_mib
-            .map(|mib| mib.checked_mul(MIB).context("Engram cache size overflow"))
-            .transpose()?;
+        // Any budget larger than the actual packed tensors means full preload.
+        let bytes = cache_mib.map(|mib| mib.saturating_mul(MIB));
         for (li, i) in [1, 14].into_iter().enumerate() {
             if i >= layers {
                 break;
@@ -469,10 +508,8 @@ impl Engram {
         if bytes == 0 {
             return Ok(());
         }
-        let mut sys = sysinfo::System::new();
-        sys.refresh_memory();
         ensure!(
-            sys.available_memory() > bytes as u64 + (8u64 << 30),
+            super::host_cache::available() > bytes as u64 + (8u64 << 30),
             "not enough available RAM for {} MiB of Engram tables",
             bytes / MIB
         );
@@ -545,7 +582,7 @@ impl Engram {
                 if self.resident {
                     return Lookup::Ready(Some(EngramRows::Host(
                         key,
-                        Box::new(rows.map(|r| table.read(r, counts))),
+                        Box::new(rows.map(|r| table.raw_row(r))),
                     )));
                 }
                 if !short || table.cache.sets.is_empty() {
@@ -555,7 +592,7 @@ impl Engram {
                     let table = table.clone();
                     let counts = counts.clone();
                     self.pool.spawn_fifo(move || {
-                        let _ = tx.send(Box::new(rows.map(|r| table.read(r, &counts))));
+                        let _ = tx.send(table.packet(rows, &counts));
                     });
                     return Lookup::Reading(key, rx);
                 }
@@ -617,6 +654,9 @@ mod tests {
             (codes + scales, 0)
         );
         assert_eq!(cache_plan(codes, scales, None), (codes + scales, 0));
+        for bytes in [codes + scales, codes + scales + 1, usize::MAX] {
+            assert_eq!(cache_plan(codes, scales, Some(bytes)), (codes + scales, 0));
+        }
         assert_eq!(cache_plan(codes, 0, Some(4096 * MIB)), (0, 4096 * MIB));
     }
     #[test]

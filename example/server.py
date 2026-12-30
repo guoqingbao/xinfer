@@ -23,7 +23,7 @@ def parse_args(argv=None):
     parser.add_argument("--w", help="safetensor weight path", type=str, default=None)
     parser.add_argument("--f", help="GGUF filename, subfolder or quantization under --m, or a local GGUF path")
     parser.add_argument("--ngram", help="DeepSeek Engram GGUF filename, local path or checkpoint directory")
-    parser.add_argument("--ngram-cache-mib", type=int, help="Engram cache size in MiB (0 disables the cache)")
+    parser.add_argument("--ngram-cache-mib", type=int, help="Engram host MiB (default 20% of available RAM, -1 preloads all, 0 disables caching)")
     parser.add_argument("--mmproj", help="Vision projector GGUF filename or path, or none to skip")
     parser.add_argument("--refresh-gguf", action="store_true", help="Refresh the cached GGUF file listing")
     parser.add_argument("--dtype", choices=["f16", "bf16", "f32"], default="bf16")
@@ -84,8 +84,8 @@ def parse_args(argv=None):
                         help="Use the base model if any selected adapter is unknown")
 
     args = parser.parse_args(argv)
-    if args.ngram_cache_mib is not None and args.ngram_cache_mib < 0:
-        parser.error("--ngram-cache-mib must be nonnegative")
+    if args.ngram_cache_mib is not None and args.ngram_cache_mib < -1:
+        parser.error("--ngram-cache-mib must be -1 or nonnegative")
     adapters = {}
     for spec in args.lora or ():
         name, _, source = spec.partition("=")

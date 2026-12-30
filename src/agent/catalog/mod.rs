@@ -14,6 +14,7 @@ pub(super) struct Inventory {
     repo: Option<String>,
     draft: Option<String>,
     dspark_tokens: Option<usize>,
+    pub(super) has_engram: bool,
     engram: Option<PathBuf>,
     ranks: Vec<usize>,
     single_node: bool,
@@ -53,6 +54,7 @@ impl Inventory {
             repo: c.model_id.clone(),
             draft: draft.filter(|name| !name.is_empty()),
             dspark_tokens,
+            has_engram: v4,
             engram: if v4 && c.weight_file.is_some() {
                 c.weight_path.as_ref().map(PathBuf::from)
             } else {
@@ -65,8 +67,18 @@ impl Inventory {
     }
 }
 
+#[derive(Serialize, Default, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Source {
+    HuggingFace,
+    ModelScope,
+    #[default]
+    Custom,
+}
+
 #[derive(Serialize, Default)]
 pub(super) struct Model {
+    source: Source,
     pub id: String,
     pub path: PathBuf,
     name: String,
@@ -96,6 +108,8 @@ pub(super) struct Model {
 #[derive(Serialize)]
 pub(super) struct Catalog {
     hub: PathBuf,
+    modelscope: PathBuf,
+    engram_suggested_mib: Option<usize>,
     folders: Vec<PathBuf>,
     gpus: Vec<Gpu>,
     metal: bool,
@@ -132,6 +146,18 @@ fn hub() -> PathBuf {
         })
 }
 
+fn modelscope() -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_default();
+    let root = std::env::var_os("MODELSCOPE_CACHE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".cache/modelscope"));
+    match root.strip_prefix("~") {
+        Ok(path) => home.join(path),
+        Err(_) => root,
+    }
+}
+
 pub(super) async fn catalog(app: &App) -> Result<Catalog> {
     let inv = &app.inventory;
     let _guard = inv.scan.try_lock().context("Scan in progress")?;
@@ -142,13 +168,12 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
         rows.collect::<rusqlite::Result<_>>()?
     };
     let hub = hub();
-    let roots = std::iter::once(hub.clone())
-        .chain(folders.clone())
-        .collect();
+    let modelscope = modelscope();
+    let roots = (hub.clone(), modelscope.clone(), folders.clone());
     let current = inv.current.clone();
     let engram = inv.engram.clone();
     let (mut models, truncated) =
-        tokio::task::spawn_blocking(move || discover::scan_current(roots, current, engram)).await?;
+        tokio::task::spawn_blocking(move || discover::library(roots, current, engram)).await?;
     let gpus = gpu::available(snapshot().await, inv);
     let current = inv
         .current
@@ -156,7 +181,7 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
         .and_then(|p| {
             models
                 .iter()
-                .position(|m| m.path.canonicalize().ok().as_ref() == Some(p))
+                .position(|m| &m.path == p || m.path.canonicalize().ok().as_ref() == Some(p))
         })
         .or_else(|| {
             inv.repo
@@ -191,6 +216,9 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
     });
     Ok(Catalog {
         hub,
+        modelscope,
+        engram_suggested_mib: (inv.has_engram && app.control.engram_actions())
+            .then(crate::models::deepseek4::host_cache::suggested_mib),
         folders,
         models,
         active_draft: inv.draft.clone(),
@@ -241,6 +269,10 @@ pub(super) async fn folder(State(app): State<App>, Json(req): Json<Folder>) -> R
         ensure!(
             hub().canonicalize().as_ref().ok() != Some(&path),
             "Hugging Face cache is already scanned"
+        );
+        ensure!(
+            modelscope().canonicalize().as_ref().ok() != Some(&path),
+            "ModelScope cache is already scanned"
         );
         db.execute(
             "INSERT OR IGNORE INTO model_folders VALUES (?)",

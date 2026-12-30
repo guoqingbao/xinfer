@@ -369,17 +369,79 @@ fn inspect(path: PathBuf, parts: Option<Vec<PathBuf>>) -> Model {
     m
 }
 
-// A directly launched target may live outside the configured library. Include
-// it and only DFlash sibling folders, without registering its entire parent.
+// ModelScope SDKs use both hub/[models/]owner/name and the newer
+// models/owner--name/snapshots/revision format. Keep the path intact for
+// loading, even when the SDK escaped dots in the legacy directory name.
+fn scope_repo(relative: &Path) -> Option<String> {
+    let relative = relative.strip_prefix("hub").unwrap_or(relative);
+    let relative = relative.strip_prefix("models").unwrap_or(relative);
+    let mut parts = relative.iter().map(|v| v.to_str());
+    let owner = parts.next()??;
+    let name = parts.next()??;
+    if name == "snapshots" {
+        parts.next()??;
+        let (owner, name) = owner.split_once("--")?;
+        return Some(format!("{owner}/{name}"));
+    }
+    Some(format!("{owner}/{}", name.replace("___", ".")))
+}
+
+pub(super) fn library(
+    (hub, scope, mut roots): (PathBuf, PathBuf, Vec<PathBuf>),
+    current: Option<PathBuf>,
+    engram: Option<PathBuf>,
+) -> (Vec<Model>, bool) {
+    roots.push(hub.clone());
+    roots.push(scope.clone());
+    let hub = hub.canonicalize().unwrap_or(hub);
+    let scope = scope.canonicalize().unwrap_or(scope);
+    let (mut models, truncated) = include_current(scan_roots(roots, Some(&scope)), current, engram);
+    for m in &mut models {
+        // Resolve only the parent of a GGUF. The file itself can point at a
+        // blob outside the revision directory.
+        let path = if m.path.is_file() {
+            m.path
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .zip(m.path.file_name())
+                .map(|(p, n)| p.join(n))
+        } else {
+            m.path.canonicalize().ok()
+        };
+        let path = path.as_ref().unwrap_or(&m.path);
+        if path.starts_with(&hub) {
+            m.source = Source::HuggingFace;
+        } else if let Ok(relative) = path.strip_prefix(&scope) {
+            m.source = Source::ModelScope;
+            if !path.is_file() {
+                if let Some(name) = scope_repo(relative) {
+                    m.name = name;
+                }
+            }
+        }
+    }
+    (models, truncated)
+}
+
+#[cfg(test)]
 pub(super) fn scan_current(
     roots: Vec<PathBuf>,
     current: Option<PathBuf>,
     engram: Option<PathBuf>,
 ) -> (Vec<Model>, bool) {
+    include_current(scan(roots), current, engram)
+}
+
+// A directly launched target may live outside the configured library. Include
+// it and only DFlash sibling folders, without registering its entire parent.
+fn include_current(
+    (mut models, mut truncated): (Vec<Model>, bool),
+    current: Option<PathBuf>,
+    engram: Option<PathBuf>,
+) -> (Vec<Model>, bool) {
     let Some(path) = current else {
-        return scan(roots);
+        return (models, truncated);
     };
-    let (mut models, mut truncated) = scan(roots);
     // Use the same main shards as the running model. Engram is supplied
     // separately and the first split may carry metadata only.
     if let Some(aux) = engram {
@@ -447,7 +509,12 @@ pub(super) fn scan_current(
     (models, truncated)
 }
 
+#[cfg(test)]
 pub(super) fn scan(roots: Vec<PathBuf>) -> (Vec<Model>, bool) {
+    scan_roots(roots, None)
+}
+
+fn scan_roots(roots: Vec<PathBuf>, scope: Option<&Path>) -> (Vec<Model>, bool) {
     let split = regex::Regex::new(r"^(.+)-\d{5}-of-(\d{5})\.gguf$").unwrap();
     let mut queue: VecDeque<_> = roots
         .into_iter()
@@ -492,9 +559,21 @@ pub(super) fn scan(roots: Vec<PathBuf>) -> (Vec<Model>, bool) {
             if ty.is_dir() {
                 // Scan a user folder and its immediate model directories. HF
                 // caches have an extra models--.../snapshots/revision hierarchy.
-                if depth == 0
-                    || (depth < 5 && (name.starts_with("models--") || repo(&dir).is_some()))
-                {
+                let descend = if let Some(rel) = scope.and_then(|p| dir.strip_prefix(p).ok()) {
+                    let rel = rel.strip_prefix("hub").unwrap_or(rel);
+                    let rel = rel.strip_prefix("models").unwrap_or(rel);
+                    let level = rel.components().count();
+                    match level {
+                        0 => !matches!(name.as_str(), "datasets" | "spaces" | "modules" | "temp"),
+                        1 | 2 => true, // model, revision or GGUF quantization folder
+                        3 => rel.parent().is_some_and(|p| p.ends_with("snapshots")),
+                        _ => false,
+                    }
+                } else {
+                    depth == 0
+                        || (depth < 5 && (name.starts_with("models--") || repo(&dir).is_some()))
+                };
+                if descend {
                     queue.push_back((e.path(), depth + 1))
                 }
                 continue;
@@ -558,6 +637,46 @@ pub(super) fn scan(roots: Vec<PathBuf>) -> (Vec<Model>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_sources_and_modelscope_layouts() -> Result<()> {
+        let root = std::env::temp_dir().join(uuid());
+        let hf = root.join("hf");
+        let ms = root.join("ms");
+        let other = root.join("local");
+        for path in [
+            hf.join("models--org--HF/snapshots/123"),
+            ms.join("models/org--New/snapshots/456"),
+            ms.join("hub/models/org/Model___1"),
+            ms.join("hub/org/Old"),
+            ms.join("org/Flat"),
+            ms.join("datasets/org/Ignore"),
+            ms.join("models/org--New/blobs"),
+            other.join("Local"),
+            other.join("nested/Skipped"),
+        ] {
+            fs::create_dir_all(&path)?;
+            fs::write(path.join("model.safetensors"), b"partial")?;
+        }
+        let (v, truncated) = library((hf, ms.clone(), vec![other, ms.join("hub")]), None, None);
+        assert!(!truncated);
+        assert_eq!(v.len(), 6);
+        for name in ["org/New", "org/Model.1", "org/Old", "org/Flat"] {
+            assert!(
+                v.iter()
+                    .any(|m| m.name == name && m.source == Source::ModelScope),
+                "{name}"
+            );
+        }
+        assert!(v
+            .iter()
+            .any(|m| m.name == "org/HF" && m.source == Source::HuggingFace));
+        assert!(v
+            .iter()
+            .any(|m| m.name == "Local" && m.source == Source::Custom));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn indexed_hf_snapshot_and_partial_downloads() -> Result<()> {

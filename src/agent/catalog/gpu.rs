@@ -350,6 +350,7 @@ mod tests {
             )]),
         };
         let inv = Inventory {
+            has_engram: false,
             draft: None,
             dspark_tokens: None,
             engram: None,
