@@ -1,6 +1,5 @@
 use anyhow::Result;
 use candle_core::quantized::gguf_file::{self, Value};
-use itertools::Itertools;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tokenizers::pre_tokenizers::{
@@ -151,8 +150,18 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
                 accum
             });
 
-        #[allow(clippy::cast_possible_truncation)]
-        if !n_splits.is_empty() && n_splits[0] > 0 && n_readers != n_splits[0] as usize {
+        // Early DeepSeek packs counted the separate Engram file as shard six.
+        let external_engram = n_splits == [6]
+            && n_readers == 5
+            && contents[0]
+                .metadata
+                .get("general.architecture")
+                .is_some_and(|v| v.to_string().is_ok_and(|arch| arch == "deepseek41"));
+        if !external_engram
+            && !n_splits.is_empty()
+            && n_splits[0] > 0
+            && n_readers != n_splits[0] as usize
+        {
             candle_core::bail!(
                 "Number of GGUF files does not match the number of splits, expected {} files.",
                 n_splits[0]
@@ -335,7 +344,7 @@ pub fn get_gguf_chat_template<R: std::io::Seek + std::io::Read>(
 pub fn load_gguf_info_from_files(paths: &[PathBuf]) -> Result<GGUFInfo> {
     let mut readers = paths
         .iter()
-        .map(std::fs::File::open)
+        .map(|p| std::fs::File::open(p).map(std::io::BufReader::new))
         .collect::<std::io::Result<Vec<_>>>()?;
     let mut reader_refs = readers.iter_mut().collect::<Vec<_>>();
     let content = Content::from_readers(&mut reader_refs)?;
@@ -382,7 +391,10 @@ impl TryFrom<ContentMetadata<'_>> for PropsGGUF {
             unk: c.get_value("unknown_token_id").ok(),
             eos: c.get_value("eos_token_id").ok(),
             bos: c.get_value("bos_token_id").ok(),
-            pad: c.get_value("pad_token_id").ok(),
+            pad: c
+                .get_value("pad_token_id")
+                .or_else(|_| c.get_value("padding_token_id"))
+                .ok(),
         };
 
         Ok(props)
@@ -412,32 +424,73 @@ pub fn get_gguf_info<R: std::io::Seek + std::io::Read>(
     let mut token_types = Vec::<i32>::new();
     for key in metadata.metadata.keys() {
         if key.contains(".context_length") {
-            context_length = md_get(key).unwrap().to_u32().unwrap();
+            context_length = md_get(key)?.to_u32()?;
         }
-        if !key.contains("tokenizer.") {
+        if !key.contains("tokenizer.") && key != "deepseek41.engram.token_map" {
             crate::log_info!("{key} : {:?}", parse_gguf_value(&md_get(key).unwrap()));
         }
 
         if key.contains("tokenizer.ggml.token_type") {
-            let vtypes: &Vec<Value> = md_get(key).unwrap().to_vec().unwrap();
-            let v: Vec<i32> = vtypes.iter().map(|v| v.to_i32().unwrap()).collect();
-            token_types.extend(v);
+            for ty in md_get(key)?.to_vec()? {
+                token_types.push(ty.to_i32()?);
+            }
         }
     }
+    let deepseek = md_get("general.architecture")
+        .is_ok_and(|v| v.to_string().is_ok_and(|a| a == "deepseek41"));
     let props = PropsGGUF::try_from(metadata)?;
+    if deepseek {
+        anyhow::ensure!(
+            props.model == "gpt2"
+                && props.tokens.len() == 129_280
+                && props.bos == Some(0)
+                && props.eos == Some(1)
+                && props.tokens.len() == token_types.len(),
+            "Invalid DeepSeek V4.1 GGUF tokenizer"
+        );
+    }
 
+    for id in [props.bos, props.eos, props.pad, props.unk]
+        .into_iter()
+        .flatten()
+    {
+        anyhow::ensure!(
+            (id as usize) < props.tokens.len(),
+            "GGUF tokenizer ID {id} is out of range"
+        );
+    }
     let (mut tokenizer, kind) = match props.model.as_str() {
         "llama" | "replit" => unigram_tokenizer(&props)?,
-        "gpt2" => bpe_tokenizer(&props)?,
+        "gpt2" => bpe_tokenizer(&props, deepseek)?,
         "gemma4" => gemma4_bpe_tokenizer(&props)?,
         other => {
             anyhow::bail!("Tokenizer model `{other}` not supported.");
         }
     };
 
-    //token type other than 1 treated as special token
     let mut num_special_tokens = 0;
-    if token_types.len() == props.tokens.len() {
+    if deepseek {
+        // GGUF marks role, reasoning and DSML markers as control tokens, but
+        // V4.1 must preserve them on decode even when skipping special tokens.
+        let added: Vec<_> = props
+            .tokens
+            .iter()
+            .zip(&token_types)
+            .enumerate()
+            .filter(|(_, (_, ty))| **ty != 1)
+            .map(|(id, (token, _))| {
+                let text = (128_799..=128_845).contains(&id);
+                let special = !text && !(129_264..=129_270).contains(&id);
+                AddedToken::from(token.clone(), special).normalized(text)
+            })
+            .collect();
+        num_special_tokens = added.iter().filter(|t| t.special).count();
+        tokenizer.add_tokens(&added);
+        anyhow::ensure!(
+            tokenizer.get_vocab_size(true) == props.tokens.len(),
+            "Incomplete DeepSeek V4.1 GGUF vocabulary"
+        );
+    } else if token_types.len() == props.tokens.len() {
         let special: Vec<_> = props
             .tokens
             .iter()
@@ -498,7 +551,7 @@ enum TokenizerKind {
     Bpe,
 }
 
-fn bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
+fn bpe_tokenizer(p: &PropsGGUF, deepseek: bool) -> Result<(Tokenizer, TokenizerKind)> {
     // BPE merges have each string item as a space-delimited pair:
     // https://github.com/EricLBuehler/mistral.rs/pull/397#discussion_r1631988370
     let merges = p
@@ -507,16 +560,17 @@ fn bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
         .ok_or(anyhow::Error::msg("BPE tokenizer must include merges"))?
         .iter()
         .map(|merge| {
-            let split: (&str, &str) = merge
-                .splitn(2, ' ')
-                .collect_tuple()
-                .expect("Failed to convert split into 2-tuple");
-            (split.0.to_string(), split.1.to_string())
+            let (a, b) = merge
+                .split_once(' ')
+                .ok_or_else(|| anyhow::anyhow!("Malformed GGUF BPE merge {merge:?}"))?;
+            Ok((a.to_owned(), b.to_owned()))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
 
     let mut vocab = ahash::AHashMap::new();
-    for (i, token) in p.tokens.iter().enumerate() {
+    // The remaining V4.1 tokens are added in ID order after constructing BPE.
+    let base = if deepseek { 128_000 } else { p.tokens.len() };
+    for (i, token) in p.tokens.iter().take(base).enumerate() {
         #[allow(clippy::cast_possible_truncation)]
         vocab.insert(token.clone(), i as u32);
     }
@@ -539,30 +593,36 @@ fn bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
         None,
     )?;
 
-    let split = Split::new(
-        SplitPattern::Regex(bpe_pre_tokenizer_regex(p.pre.as_deref()).to_string()),
-        SplitDelimiterBehavior::Isolated,
-        false,
-    )
-    .unwrap();
-
-    // example:
-    // "type": "ByteLevel",
-    // "add_prefix_space": false,
-    // "trim_offsets": false,
-    // "use_regex": false
-    let pre_tokenizer = Sequence::new(vec![
-        PreTokenizerWrapper::Split(split),
-        PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, false, false)),
-    ]);
-
-    tokenizer.with_pre_tokenizer(Some(pre_tokenizer));
-
+    // V4.1 uses three ordered, isolated splits before byte conversion.
+    // Combining them into one alternation changes boundaries for mixed scripts.
+    let patterns: &[&str] = if deepseek {
+        &[
+            r"\p{N}{1,3}",
+            r"[一-龥\x{3040}-\x{30ff}]+",
+            r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^`_{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##,
+        ]
+    } else {
+        &[bpe_pre_tokenizer_regex(p.pre.as_deref())]
+    };
+    let mut pre = Vec::new();
+    for pattern in patterns {
+        let split = Split::new(
+            SplitPattern::Regex((*pattern).into()),
+            SplitDelimiterBehavior::Isolated,
+            false,
+        )
+        .map_err(anyhow::Error::msg)?;
+        pre.push(PreTokenizerWrapper::Split(split));
+    }
+    pre.push(PreTokenizerWrapper::ByteLevel(ByteLevel::new(
+        false, deepseek, false,
+    )));
+    tokenizer.with_pre_tokenizer(Some(Sequence::new(pre)));
     tokenizer.with_decoder(Some(decoders::byte_level::ByteLevel::new(
-        false, false, false,
+        deepseek, deepseek, deepseek,
     )));
     tokenizer.with_post_processor(Some(processors::byte_level::ByteLevel::new(
-        false, false, false,
+        deepseek, false, deepseek,
     )));
 
     for i in [bos, eos, unk] {

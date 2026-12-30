@@ -8,7 +8,6 @@ use anyhow::{ensure, Context, Result};
 use attention_rs::deepseek_v4::decoder::{Decoder, Plan, Token, BLOCK_SIZE};
 use candle_core::{Device, Tensor};
 use std::{collections::VecDeque, path::Path};
-use tokenizers::Tokenizer;
 
 /// Keep the three preceding Engram tokens accessible across chunk boundaries,
 /// prefix reuse, and reassignment of requests to streams.
@@ -43,6 +42,7 @@ pub(super) struct Backend {
     engram: Option<Engram>,
     pub(super) monitor: super::engram::Monitor,
     exchange: Option<AllReduce>,
+    #[cfg(feature = "cuda")]
     rank: usize,
     history: History,
     pub(super) policy: super::dspark::Policy,
@@ -103,16 +103,9 @@ impl Backend {
             w.draft = Some(Box::new(super::dspark::load(path)?));
         }
         let mut engram = if rank == 0 {
-            let base = if original.is_file() {
-                original.parent().context("missing metadata directory")?
-            } else {
-                original
-            };
-            let tokenizer = Tokenizer::from_file(base.join("tokenizer.json"))
-                .map_err(|e| anyhow::anyhow!("tokenizer in {}: {e}", original.display()))?;
             // Fully preloaded tables already have every row in CPU RAM.
             let budget = (!opts.engram_ram).then_some(opts.ngram_cache_mib.unwrap_or(2048));
-            Some(Engram::new(&w, &tokenizer, layers, budget)?)
+            Some(Engram::new(&w, original, layers, budget)?)
         } else {
             None
         };
@@ -131,6 +124,7 @@ impl Backend {
         Ok(Self {
             decoder,
             exchange: split.then(|| AllReduce::new(comm)),
+            #[cfg(feature = "cuda")]
             rank,
             engram,
             monitor: Default::default(),
@@ -326,28 +320,33 @@ impl Backend {
                     &mut lookup[li],
                 )
             };
-            if let Some(exchange) = &self.exchange {
-                // Only the producing rank writes to each zero-initialized
-                // tensor. Use the runner's existing NCCL collective so both
-                // ranks see identical logits for sampling.
-                let mut state = self.decoder.activations(wave.len())?;
-                if self.rank == 0 {
-                    self.decoder
-                        .forward(&wave, is_prefill, None, &mut state, rows)?;
+            match &self.exchange {
+                None => self
+                    .decoder
+                    .forward(&wave, is_prefill, None, &mut logits, rows)?,
+                #[cfg(feature = "metal")]
+                Some(_) => anyhow::bail!("V4.1 layer sharding requires CUDA"),
+                #[cfg(feature = "cuda")]
+                Some(exchange) => {
+                    // Only the producing rank writes to each zero-initialized
+                    // tensor. Use the runner's existing NCCL collective so both
+                    // ranks see identical logits for sampling.
+                    let mut state = self.decoder.activations(wave.len())?;
+                    if self.rank == 0 {
+                        self.decoder
+                            .forward(&wave, is_prefill, None, &mut state, rows)?;
+                    }
+                    let state = exchange.apply(&state.into_tensor())?;
+                    if self.rank == 1 {
+                        self.decoder.forward(
+                            &wave,
+                            is_prefill,
+                            Some(&state),
+                            &mut logits,
+                            |_, _| anyhow::bail!("unexpected Engram on rank 1"),
+                        )?;
+                    }
                 }
-                let state = exchange.apply(&state.into_tensor())?;
-                if self.rank == 1 {
-                    self.decoder.forward(
-                        &wave,
-                        is_prefill,
-                        Some(&state),
-                        &mut logits,
-                        |_, _| anyhow::bail!("unexpected Engram on rank 1"),
-                    )?;
-                }
-            } else {
-                self.decoder
-                    .forward(&wave, is_prefill, None, &mut logits, rows)?;
             }
             if let Some(e) = &self.engram {
                 for (row, _, range, _, _) in &queries {
@@ -364,12 +363,15 @@ impl Backend {
         }
         if let Some([routes, misses, _]) = before {
             let [total, missed, _] = self.decoder.stats()?;
-            let bytes = attention_rs::workspace::allocated_backend_workspace();
-            crate::log_info!(
-                "worker workspace bytes flashinfer={} cutlass={}",
-                bytes.flashinfer,
-                bytes.cutlass
-            );
+            #[cfg(feature = "cuda")]
+            {
+                let bytes = attention_rs::workspace::allocated_backend_workspace();
+                crate::log_info!(
+                    "worker workspace bytes flashinfer={} cutlass={}",
+                    bytes.flashinfer,
+                    bytes.cutlass
+                );
+            }
             crate::log_info!("expert totals before={routes},{misses} after={total},{missed}");
         }
         let logits = logits.into_tensor();
@@ -383,8 +385,77 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_dspark_keeps_matching_prefix_and_target_continuation() -> Result<()> {
+        let mut scores = vec![0f32; 6 * V];
+        for (row, id) in [11, 12, V - 1, 14, 15, 16].into_iter().enumerate() {
+            scores[row * V + id] = 1.;
+        }
+        let logits = Tensor::from_vec(scores, (6, V), &Device::new_metal(0)?)?;
+        let result = crate::speculative::verify_draft_greedy(&logits, &[11, 12, 13, 14, 15])?;
+        assert_eq!(result.num_proposed, 5);
+        assert_eq!(result.accepted_tokens, [11, 12]);
+        assert_eq!(result.continuation_token, V as u32 - 1);
+        let result =
+            crate::speculative::verify_draft_greedy(&logits, &[11, 12, V as u32 - 1, 14, 15])?;
+        assert_eq!(result.num_accepted, 5);
+        assert_eq!(result.continuation_token, 16);
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "set XINFER_TEST_GGUF and XINFER_TEST_NGRAM to a matching V4.1 pair"]
+    fn metal_gguf_prefill_and_decode() -> Result<()> {
+        let cfg = crate::utils::config::EngineConfig {
+            weight_file: Some(std::env::var("XINFER_TEST_GGUF")?),
+            draft_model: std::env::var("XINFER_TEST_DSPARK").ok(),
+            max_model_len: Some(128),
+            max_num_seqs: 1,
+            ..Default::default()
+        };
+        let mut model = Backend::new(
+            &Settings::read(&cfg)?,
+            Path::new(&std::env::var("XINFER_TEST_NGRAM")?),
+            &Device::new_metal(0)?,
+            Rc::new(Comm::default()),
+            |_| {},
+        )?;
+        let pages = [vec![1, 0]];
+        let mut query = |ids: &[u32], positions: &[i64], prefill: bool| -> Result<Vec<f32>> {
+            let ends = [ids.len() as u32];
+            let logits = model
+                .forward(
+                    ids,
+                    positions,
+                    &pages,
+                    prefill.then_some(&ends),
+                    prefill,
+                    &[0],
+                )?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            ensure!(logits.len() == V && logits.iter().all(|x| x.is_finite()));
+            ensure!(logits.iter().any(|&x| x != logits[0]));
+            Ok(logits)
+        };
+        query(&[0, 1000], &[0, 1], true)?;
+        let decoded = query(&[1001], &[2], false)?;
+        let full = query(&[0, 1000, 1001], &[0, 1, 2], true)?;
+        ensure!(decoded == full, "chunked decode changed Metal logits");
+        if cfg.draft_model.is_some() {
+            let (draft, logits) = model.verify_dspark(0, 1001, 2, &pages[0], 5)?;
+            ensure!(logits.dims() == [draft.len() + 1, V]);
+            ensure!(logits.get(0)?.to_vec1::<f32>()? == full);
+            let verified = crate::speculative::verify_draft_greedy(&logits, &draft)?;
+            ensure!(verified.num_accepted <= draft.len());
+        }
+        Ok(())
+    }
+
     // Run with --features cuda and set XINFER_TEST_GGUF and XINFER_TEST_NGRAM.
-    #[cfg(not(feature = "nccl"))]
+    #[cfg(all(feature = "cuda", not(feature = "nccl")))]
     #[test]
     #[ignore = "requires a V4.1 Flash GGUF, original Engram tables and one GPU"]
     fn uncached_suffix_matches_all_logits() -> Result<()> {
@@ -455,6 +526,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "cuda")]
     #[ignore = "requires one GPU, GGUF, Engram and DSpark"]
     fn prefix_window_roundtrip() -> Result<()> {
         let device = Device::new_cuda(0)?;

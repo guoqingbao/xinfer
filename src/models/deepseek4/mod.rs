@@ -1,5 +1,5 @@
 //! DeepSeek V4.1 Flash. The model owns the sequence history, Engram
-//! lookups and checkpoint layout. attention.rs owns the CUDA execution plan.
+//! lookups and checkpoint layout. attention.rs owns the device execution plan.
 use crate::{
     models::layers::{
         distributed::{Comm, Rc},
@@ -19,10 +19,7 @@ use std::{path::PathBuf, sync::Arc};
 pub(crate) const CHAT_TEMPLATE: &str = include_str!("chat_template.jinja");
 
 const DEFAULT_CONTEXT: usize = 16384;
-#[cfg(feature = "cuda")]
 pub use attention_rs::deepseek_v4::decoder::MAX_CONTEXT;
-#[cfg(not(feature = "cuda"))]
-pub const MAX_CONTEXT: usize = 128 * 1024;
 const V: usize = 129280;
 
 /// The loader resolves these once, before dispatch to any runner. They travel
@@ -153,19 +150,13 @@ pub(crate) fn is_checkpoint(path: &std::path::Path) -> bool {
         .is_some_and(|v| v["model_type"] == "deepseek_v41")
 }
 
-#[cfg(feature = "cuda")]
 mod batch;
-#[cfg(feature = "cuda")]
 mod dspark;
-#[cfg(feature = "cuda")]
 mod engram;
-#[cfg(feature = "cuda")]
 mod weights;
-#[cfg(feature = "cuda")]
 pub(crate) use weights::gguf_files;
 
 pub struct DeepSeekV4ForCausalLM {
-    #[cfg(feature = "cuda")]
     state: parking_lot::Mutex<batch::Backend>,
 }
 
@@ -190,29 +181,21 @@ impl DeepSeekV4ForCausalLM {
                 }
             })
             .ok_or_else(|| candle_core::Error::msg("missing DeepSeek V4.1 weights"))?;
-        #[cfg(feature = "cuda")]
-        {
-            let settings: Settings = serde_json::from_str(
-                model
-                    .extra_config_json
-                    .as_deref()
-                    .ok_or_else(|| candle_core::Error::msg("missing V4.1 model settings"))?,
-            )
-            .map_err(candle_core::Error::wrap)?;
-            let loaded = batch::Backend::new(&settings, original, device, comm, |n| {
-                reporter.write().set_progress(n)
-            });
-            reporter.write().set_progress(model.num_hidden_layers);
-            let state = loaded.map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
-            Ok(Self {
-                state: parking_lot::Mutex::new(state),
-            })
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (original, device, comm, model, reporter);
-            candle_core::bail!("DeepSeek V4.1 requires CUDA")
-        }
+        let settings: Settings = serde_json::from_str(
+            model
+                .extra_config_json
+                .as_deref()
+                .ok_or_else(|| candle_core::Error::msg("missing V4.1 model settings"))?,
+        )
+        .map_err(candle_core::Error::wrap)?;
+        let loaded = batch::Backend::new(&settings, original, device, comm, |n| {
+            reporter.write().set_progress(n)
+        });
+        reporter.write().set_progress(model.num_hidden_layers);
+        let state = loaded.map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
+        Ok(Self {
+            state: parking_lot::Mutex::new(state),
+        })
     }
 
     pub fn forward(
@@ -226,36 +209,27 @@ impl DeepSeekV4ForCausalLM {
         if embedded {
             candle_core::bail!("DeepSeek V4.1 Engram requires token IDs")
         }
-        #[cfg(feature = "cuda")]
-        {
-            let tables = metadata
-                .block_tables_host
-                .as_deref()
-                .ok_or_else(|| candle_core::Error::msg("missing V4.1 block tables"))?;
-            let ids = input_ids.flatten_all()?.to_vec1::<u32>()?;
-            let pos = positions.flatten_all()?.to_vec1::<i64>()?;
-            self.state
-                .lock()
-                .forward(
-                    &ids,
-                    &pos,
-                    tables,
-                    metadata.seqlens.as_deref(),
-                    metadata.is_prefill,
-                    metadata
-                        .sequence_ids
-                        .as_deref()
-                        .ok_or_else(|| candle_core::Error::msg("missing V4.1 sequence IDs"))?,
-                )
-                .map_err(|e| candle_core::Error::Msg(format!("{e:#}")))
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (metadata, input_ids, positions);
-            candle_core::bail!("DeepSeek V4.1 requires CUDA")
-        }
+        let tables = metadata
+            .block_tables_host
+            .as_deref()
+            .ok_or_else(|| candle_core::Error::msg("missing V4.1 block tables"))?;
+        let ids = input_ids.flatten_all()?.to_vec1::<u32>()?;
+        let pos = positions.flatten_all()?.to_vec1::<i64>()?;
+        self.state
+            .lock()
+            .forward(
+                &ids,
+                &pos,
+                tables,
+                metadata.seqlens.as_deref(),
+                metadata.is_prefill,
+                metadata
+                    .sequence_ids
+                    .as_deref()
+                    .ok_or_else(|| candle_core::Error::msg("missing V4.1 sequence IDs"))?,
+            )
+            .map_err(|e| candle_core::Error::Msg(format!("{e:#}")))
     }
-    #[cfg(feature = "cuda")]
     pub(crate) fn verify_dspark(
         &self,
         request: usize,
@@ -283,14 +257,9 @@ impl DeepSeekV4ForCausalLM {
         Ok(result)
     }
     pub(crate) fn clear_blocks(&self, blocks: &[u32]) -> Result<()> {
-        #[cfg(feature = "cuda")]
-        self.state.lock().clear_blocks(blocks)?;
-        #[cfg(not(feature = "cuda"))]
-        let _ = blocks;
-        Ok(())
+        self.state.lock().clear_blocks(blocks)
     }
 
-    #[cfg(feature = "cuda")]
     pub(crate) fn cache_allocation(
         &self,
         cfg: &EngineConfig,
@@ -309,11 +278,9 @@ impl DeepSeekV4ForCausalLM {
         }
     }
 
-    #[cfg(feature = "cuda")]
     pub(crate) fn observe_cache(&self, observer: engram::Observer) {
         self.state.lock().monitor.observer = Some(observer);
     }
-    #[cfg(feature = "cuda")]
     pub(crate) fn release_sequence_state(&self, id: usize) {
         self.state.lock().monitor.finish(id);
     }
@@ -327,6 +294,15 @@ pub(crate) fn text_config(
     architectures: Option<Vec<String>>,
     engine: &EngineConfig,
 ) -> Result<Config> {
+    let mut config: Config =
+        serde_json::from_value(text.ok_or_else(|| candle_core::Error::msg("missing text_config"))?)
+            .map_err(candle_core::Error::wrap)?;
+    config.architectures = architectures;
+    configure(config, engine)
+}
+
+/// Apply the same decoder and cache limits to HF and embedded GGUF settings.
+pub(crate) fn configure(mut config: Config, engine: &EngineConfig) -> Result<Config> {
     use crate::utils::config::{EosTokenId, KvCacheDtype};
     if !matches!(engine.kvcache_dtype, KvCacheDtype::Auto)
         || engine.pd_config.is_some()
@@ -341,6 +317,10 @@ pub(crate) fn text_config(
     if engine.max_model_len == Some(0) || engine.max_num_seqs == 0 {
         candle_core::bail!("empty V4.1 sequence capacity");
     }
+    #[cfg(feature = "metal")]
+    if engine.weight_file.is_none() {
+        candle_core::bail!("DeepSeek V4.1 on Metal requires --m <GGUF backbone> --ngram <Engram GGUF or directory>");
+    }
     let settings = Settings::read(engine)?;
     let devices = engine.device_ids.as_deref().unwrap_or(&[0]);
     if devices.len() > 1
@@ -353,12 +333,8 @@ pub(crate) fn text_config(
             "V4.1 layer sharding requires cuda,nccl, two distinct GPUs and more than 20 layers"
         );
     }
-    let mut config: Config =
-        serde_json::from_value(text.ok_or_else(|| candle_core::Error::msg("missing text_config"))?)
-            .map_err(candle_core::Error::wrap)?;
     config.extra_config_json =
         Some(serde_json::to_string(&settings).map_err(candle_core::Error::wrap)?);
-    config.architectures = architectures;
     config.is_multi_model = Some(false);
     // The kernel owns its rotary coefficients. Generic YaRN scaling would
     // incorrectly advertise the original checkpoint's million-token limit.
@@ -381,14 +357,7 @@ pub(crate) fn text_config(
 }
 
 pub(crate) fn page_bytes() -> usize {
-    #[cfg(feature = "cuda")]
-    {
-        attention_rs::deepseek_v4::decoder::page_bytes()
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        0
-    }
+    attention_rs::deepseek_v4::decoder::page_bytes()
 }
 
 pub(crate) fn plan_cache(engine: &mut EngineConfig) {
@@ -398,10 +367,7 @@ pub(crate) fn plan_cache(engine: &mut EngineConfig) {
         engine.num_speculative_tokens.get_or_insert(5);
     }
     engine.config_model_len = Some(MAX_CONTEXT);
-    #[cfg(feature = "cuda")]
-    {
-        engine.block_size = attention_rs::deepseek_v4::decoder::BLOCK_SIZE;
-    }
+    engine.block_size = attention_rs::deepseek_v4::decoder::BLOCK_SIZE;
     engine.disable_cuda_graph = true;
     engine.cpu_mem_fold = Some(0.);
     let len = context_len(engine);
@@ -416,9 +382,62 @@ pub(crate) fn plan_cache(engine: &mut EngineConfig) {
         .min(engine.max_kv_cache_tokens);
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "compare a cached DeepSeek metadata shard with its reference tokenizer"]
+    fn embedded_gguf_tokenizer_matches_reference() -> anyhow::Result<()> {
+        use crate::utils::downloader::ModelPaths;
+        let shard = PathBuf::from(std::env::var("XINFER_TEST_GGUF")?);
+        let paths = ModelPaths {
+            filenames: gguf_files(&shard)?,
+            deepseek_engram: Some("engram.gguf".into()),
+            ..Default::default()
+        };
+        let cfg = EngineConfig {
+            gguf_paths: Some(paths),
+            weight_file: Some(shard.to_string_lossy().into_owned()),
+            draft_model: Some("dspark.gguf".into()),
+            max_num_seqs: 1,
+            num_nodes: 1,
+            ..Default::default()
+        };
+        let (paths, gguf, config, tokens, actual, _) = crate::utils::init_config_tokenizer(&cfg)?;
+        assert!(gguf && paths.uses_native_loader());
+        assert_eq!(config.architectures.unwrap()[0], "DeepseekV41ForCausalLM");
+        assert_eq!(config.max_position_embeddings, MAX_CONTEXT);
+        assert!(tokens.chat_template.is_some());
+        let settings: Settings =
+            serde_json::from_str(config.extra_config_json.as_deref().unwrap())?;
+        assert_eq!(settings.gguf, Some(shard));
+        assert_eq!(settings.draft, Some("dspark.gguf".into()));
+        let reference = tokenizers::Tokenizer::from_file(std::env::var("XINFER_TEST_TOKENIZER")?)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(actual.get_vocab(true).len(), V);
+        assert!(actual.get_vocab(true) == reference.get_vocab(true));
+        let text = [
+            "Hello, world! 1234567890 中文123abかなカナ\n\t  ",
+            "Let’s test .foo(bar) #abc <think>abc</think> ｜DSML｜ <dsml:invoke",
+            "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜><think>🦀</think><｜end▁of▁sentence｜>",
+            "e\u{301} ↔ naïve 👩‍💻 \r\n  def token(x): return x+1",
+        ];
+        for s in text {
+            let a = actual.encode(s, false).map_err(anyhow::Error::msg)?;
+            let b = reference.encode(s, false).map_err(anyhow::Error::msg)?;
+            assert_eq!(a.get_ids(), b.get_ids(), "{s}");
+        }
+        for skip in [false, true] {
+            let ids: Vec<u32> = (0..V as u32).collect();
+            for chunk in ids.chunks(256) {
+                let a = actual.decode(chunk, skip).map_err(anyhow::Error::msg)?;
+                let b = reference.decode(chunk, skip).map_err(anyhow::Error::msg)?;
+                assert!(a == b, "different decode at {} skip={skip}", chunk[0]);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn dspark_uses_native_scheduler_for_both_weight_sources() -> Result<()> {
         let mut cfg = EngineConfig {
@@ -472,6 +491,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     fn engram_gpu_budget_is_independent_of_kv_layout() -> anyhow::Result<()> {
         let cfg = EngineConfig {
@@ -501,6 +521,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     fn compact_kv_budget_at_128k() {
         let cfg = EngineConfig {
@@ -524,6 +545,33 @@ mod tests {
         assert_eq!(plan.kv_bytes(true, true), (844 * mib, 12 * mib));
         plan.uncached_single = false;
         assert!(plan.compact(true, true, 27744 << 20));
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_uses_native_pages_and_requires_a_draft_source() -> Result<()> {
+        let mut cfg = EngineConfig {
+            weight_file: Some("IQ2_XXS".into()),
+            weight_path: Some("Engram-IQ4_NL.gguf".into()),
+            max_model_len: Some(129),
+            max_num_seqs: 1,
+            ..Default::default()
+        };
+        let settings = Settings::read(&cfg)?;
+        assert_eq!(settings.gguf, Some(PathBuf::from("IQ2_XXS")));
+        plan_cache(&mut cfg);
+        assert_eq!(cfg.block_size, 64);
+        assert_eq!(cfg.num_blocks, 3);
+        assert_eq!(cfg.kvcache_memory_bytes, 3 * page_bytes());
+        assert!(page_bytes() > 0);
+        cfg.num_speculative_tokens = Some(1);
+        assert!(Settings::read(&cfg).is_err());
+        cfg.draft_model = Some("dspark.gguf".into());
+        assert_eq!(Settings::read(&cfg)?.draft, Some("dspark.gguf".into()));
+        plan_cache(&mut cfg);
+        assert!(crate::speculative::uses_builtin_mtp(&cfg));
+        assert!(!crate::speculative::uses_dflash(&cfg));
+        Ok(())
     }
 
     #[test]

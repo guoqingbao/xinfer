@@ -4,15 +4,18 @@
 
 ### Single-request prefill and decode
 
-Each full model ran separately on one 80 GB Hopper PCIe GPU with CUDA 13.0.
-The Muse Glimmer runs used xInfer `d19f09e` and attention.rs `dfa4046`.
-Other runs used xInfer `580e7f5` and attention.rs `e29cf75`.
+Each model ran separately on one 80 GB Hopper GPU. The [DeepSeek results](#deepseek-v41-flash)
+come from a separate counting benchmark. The other models ran on a PCIe GPU
+with CUDA 13.0, xInfer `580e7f5` and attention.rs `e29cf75`, except for Muse
+Glimmer, which used xInfer `d19f09e` and attention.rs `dfa4046`.
 Each request generated **512 tokens** with greedy decoding and prefix caching
 disabled. Input counts vary because each model applies its own chat template
 and tokenizer.
 
 | Model | Weight format | Input tokens | Prefill (tok/s) | Decode (tok/s) |
 |---|---|---:|---:|---:|
+| [DeepSeek V4.1 Flash 1017](#deepseek-v41-flash) | GGUF IQ1_M + FP8 Engram, DSpark-3 off | 4,096 | 1,703.83 | 75.80 |
+| [DeepSeek V4.1 Flash 1017](#deepseek-v41-flash) | GGUF IQ1_M + FP8 Engram, DSpark-3 on | 4,096 | 1,690.47 | 149.49 |
 | Qwen4-35B-A3B | FP8 | 1,024 | 8,982.46 | 119.74 |
 | Qwen4-35B-A3B | GGUF UD-Q4_K_XL | 1,024 | 5,361.26 | 118.24 |
 | Qwen3.8-27B | FP8 | 1,024 | 5,851.43 | 52.37 |
@@ -26,9 +29,8 @@ and tokenizer.
 | Gemma-4-31B-it | ISQ Q4K | 1,029 | 2,715.04 | 41.60 |
 | Ministral-3-3B-Reasoning-2512 | ISQ Q4K | 1,141 | 21,129.63 | 257.93 |
 
-Prefill and decode rates are separate medians over three requests after
-one warmup. The NVFP4 models used software FP4 on Hopper.
-The [per-request CSV](../bench/xinfer-512-server-runs.csv)
+Except for DeepSeek, prefill and decode rates are separate medians over three requests after one warmup. The NVFP4 models used software FP4 on Hopper.
+The [original per-request CSV](../bench/xinfer-512-server-runs.csv)
 contains the prompt lengths and both rates for all 39 runs, including the
 historical 12-layer DeepSeek V4 diagnostic.
 
@@ -68,7 +70,7 @@ so its rates can differ from the table.
 
 ### DeepSeek V4.1 Flash
 
-See the [full-model H800 comparison with Strata](../ReadMe.md#deepseek41) for separate prefill and decode rates with DSpark-3 on and off. The [benchmark guide](deepseek41.md#benchmarks) covers the 512-token workload and GPU memory limits.
+The [DeepSeek measurements](../bench/deepseek41-h800.csv) used a 4,096-token counting prompt for the two rows above. The baseline is one request and the DSpark-3 result is the median of three requests. See the [full-model comparison with Strata](../ReadMe.md#deepseek41) for separate prefill and decode rates with DSpark-3 on and off. The [benchmark guide](deepseek41.md#benchmarks) covers the 512-token workload and GPU memory limits.
 
 ### Qwen4 FP8 batch throughput
 
@@ -114,7 +116,7 @@ To reproduce the streaming measurements, start the server and run
 and `requests` installed.
 
 ```bash
-target/release/xinfer --m /data/Qwen4-35B-A3B-FP8 --server 127.0.0.1:9906 \
+xinfer --m /data/Qwen4-35B-A3B-FP8 --server 127.0.0.1:9906 \
     --d 1 --max-num-seqs 32 --max-model-len 4096 --disable-prefix-cache
 ```
 
@@ -134,7 +136,7 @@ print("|".join(
 ))
 PYTHON
 )
-target/release/xinfer --m /data/Qwen4-35B-A3B-FP8 --d 1 --max-model-len 4096 \
+xinfer --m /data/Qwen4-35B-A3B-FP8 --d 1 --max-model-len 4096 \
     --max-num-seqs 32 --disable-prefix-cache --ignore-eos --prompts "$prompts" \
     --temperature 0 --max-tokens 96
 ```
@@ -221,7 +223,7 @@ The following M4 runs compare the same prompts before and after the Metal change
 With F16 KV, every response matched the corresponding baseline text. The two GGUF prompts were “What is the capital of France?” and “How much is 2 + 2?”. The 32 prompts asked “What is N plus five?” for N from 0 through 31. Repeat the GGUF test with a local file using the following command.
 
 ```sh
-target/release/xinfer --m /path/to/Qwen3-4B-Q8_0.gguf --dtype f16 \
+xinfer --m /path/to/Qwen3-4B-Q8_0.gguf --dtype f16 \
   --prompts 'What is the capital of France?' --prompts 'How much is 2 + 2?' \
   --temperature 0 --seed 42 --ignore-eos --max-model-len 1024 --max-tokens 40
 ```
@@ -291,7 +293,7 @@ To reproduce the tiled run, replace the model path with a local Qwen3-0.6B snaps
 
 ```sh
 prompt=$(python3 -c 'print("Remember the lighthouse code is 7142. " + " star " * 4068 + " What is the lighthouse code? Answer only the number.")')
-XINFER_METAL_TILED_PREFILL=1 target/release/xinfer --m /path/to/Qwen3-0.6B \
+XINFER_METAL_TILED_PREFILL=1 xinfer --m /path/to/Qwen3-0.6B \
   --max-model-len 8704 --prefill-chunk-size 1024 --dtype f16 \
   --max-tokens 48 --temperature 0 --seed 42 --ignore-eos --prompts "$prompt"
 ```

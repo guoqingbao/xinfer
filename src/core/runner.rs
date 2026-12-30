@@ -583,7 +583,6 @@ impl ModelRunner {
         // A model with its own KV pool reports the measured capacity to
         // the scheduler before either side constructs its block tables.
         let cache_plan = match &model {
-            #[cfg(feature = "cuda")]
             Model::DeepSeekV4(m) => Some(m.cache_allocation(econfig)),
             _ => None::<crate::utils::kvcache_allocator::KVCacheAllocation>,
         };
@@ -2070,12 +2069,9 @@ impl ModelRunner {
         &self,
         send: impl FnMut(crate::core::CacheStatus) + Send + Sync + 'static,
     ) {
-        #[cfg(feature = "cuda")]
         if let Model::DeepSeekV4(m) = &self.model {
             m.observe_cache(Box::new(send));
         }
-        #[cfg(not(feature = "cuda"))]
-        let _ = send;
     }
 
     pub fn finished(&self, id: usize) {
@@ -2086,7 +2082,6 @@ impl ModelRunner {
             drafter.clear_seq_hidden(id);
         }
         match &self.model {
-            #[cfg(feature = "cuda")]
             Model::DeepSeekV4(model) => model.release_sequence_state(id),
             Model::Qwen3_5(model) => model.release_sequence_state(id),
             Model::Qwen3_5MoE(model) => model.release_sequence_state(id),

@@ -4,7 +4,7 @@ Use the x64 MSVC Rust toolchain with a single GeForce GPU. xInfer builds Candle 
 
 ## Install from a release
 
-Install an NVIDIA driver compatible with CUDA 13 and the [x64 Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The Windows CLI packages include the CUDA runtime libraries. You can run them without installing the CUDA Toolkit, Visual Studio or Python.
+Install an NVIDIA driver compatible with CUDA 13 and the [x64 Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The installer can supply the CUDA runtime libraries, so you can run xInfer without installing the CUDA Toolkit, Visual Studio or Python.
 
 Run the [installer](../.github/scripts/install.ps1) in x64 PowerShell.
 
@@ -13,9 +13,11 @@ irm https://guoqingbao.github.io/xinfer/install.ps1 | iex
 xinfer --version
 ```
 
-The installer queries GPU 0 with `nvidia-smi`, verifies the ZIP against the release's `SHA256SUMS`, tests the executable and adds `%LOCALAPPDATA%\xInfer\bin` to your user PATH. Stop running xInfer processes before updating. To override detection, set `$env:XINFER_PLATFORM = 'sm89'` for an RTX 4090, for example. Valid values are `sm75`, `sm86`, `sm89` and `sm120`. Use the matching device index with `--d`.
+The installer queries GPU 0 with `nvidia-smi` and downloads the matching CLI. It checks that Windows can load the required CUDA DLLs and that `xinfer.exe --version` runs. If system libraries are unavailable, it reuses matching DLLs from your previous xInfer installation or downloads the shared CUDA ZIP with progress. It checks each download against the release's `SHA256SUMS` and adds `%LOCALAPPDATA%\xInfer\bin` to your user PATH. These checks require no model.
 
-For a portable install, download `xinfer-<version>-windows-x64-sm<capability>.zip` from [Releases](https://github.com/guoqingbao/xinfer/releases), compare `Get-FileHash <file.zip> -Algorithm SHA256` with `SHA256SUMS` and extract the whole ZIP. Keep the DLLs next to `xinfer.exe`.
+Stop running xInfer processes before updating. To override detection, set `$env:XINFER_PLATFORM = 'sm89'` for an RTX 4090, for example. Valid values are `sm75`, `sm86`, `sm89` and `sm120`. Use the matching device index with `--d`.
+
+For a portable install, download `xinfer-<version>-windows-x64-sm<capability>.zip` from [Releases](https://github.com/guoqingbao/xinfer/releases). If you need the CUDA libraries, also download `xinfer-cuda-13.0.2-windows-x64.zip` from the same release. Compare `Get-FileHash <file.zip> -Algorithm SHA256` with `SHA256SUMS` for each archive and extract them into the same folder so the DLLs sit next to `xinfer.exe`.
 
 ## Choose a GeForce target
 
@@ -30,7 +32,7 @@ These are the native Windows x64 build targets for CUDA 13. Check your model in 
 
 ## Build in GitHub Actions
 
-Open [Windows CUDA](https://github.com/guoqingbao/xinfer/actions/workflows/windows.yml), select **Run workflow**, then choose a branch and one capability or **all**. Each Actions artifact contains a release ZIP. Manual Windows builds leave GitHub Releases unchanged. The release workflow runs all four targets before publishing packages and updating the Pages installers.
+Open [Windows CUDA](https://github.com/guoqingbao/xinfer/actions/workflows/windows.yml), select **Run workflow**, then choose a branch and one capability or **all**. Each target produces a CLI ZIP. The workflow also produces one shared `xinfer-build-windows-cuda` artifact, including for single-target builds. Manual Windows builds leave GitHub Releases unchanged.
 
 ## Build from source
 
@@ -81,5 +83,5 @@ Check the server from a second PowerShell window with `Invoke-RestMethod http://
 ## Troubleshooting
 
 - If the linker cannot find `cuda.lib`, `cudart.lib` or `cublas.lib`, verify that `$env:CUDA_PATH` points to the toolkit root containing `include\cuda.h` and `lib\x64`. Use a matching x64 compiler.
-- For missing runtime DLLs, use `dumpbin /dependents .\target\release\xinfer.exe` to check the exact filenames. CUDA 13 puts runtime DLLs in `bin\x64` on Windows. The NVIDIA driver supplies `nvcuda.dll`. Keep the toolkit and driver versions compatible.
+- For missing runtime DLLs, run `dumpbin /dependents xinfer.exe` from the directory containing the executable to check the exact filenames. CUDA 13 puts runtime DLLs in `bin\x64` on Windows. The NVIDIA driver supplies `nvcuda.dll`. Keep the toolkit and driver versions compatible.
 - If compilation runs out of memory, set `$env:CUDAFORGE_THREADS = '2'` and `$env:CARGO_BUILD_JOBS = '2'` before building again.

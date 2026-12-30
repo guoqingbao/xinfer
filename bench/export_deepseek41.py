@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import shutil
 import struct
 from tempfile import TemporaryDirectory
 
@@ -126,8 +125,6 @@ def export(model, output, kind, workers):
     table = f"engram-{kind}.gguf"
     with TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp)
-        for name in ("config.json", "tokenizer.json", "tokenizer_config.json"):
-            shutil.copyfile(model / name, stage / name)
         with ThreadPoolExecutor(1) as pool:
             draft = pool.submit(export_dspark.export, model, stage / DRAFT)
             engram(model, stage / table, kind, workers)
@@ -139,7 +136,7 @@ def export(model, output, kind, workers):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path, help="official checkpoint directory")
-    parser.add_argument("output", type=Path, help="new directory for both GGUFs and tokenizer")
+    parser.add_argument("output", type=Path, help="new directory for both GGUFs")
     parser.add_argument("--engram-type", choices=FORMATS, default="IQ4_NL")
     parser.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 1))
     args = parser.parse_args()

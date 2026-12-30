@@ -1,3 +1,4 @@
+pub(crate) mod selection;
 use candle_core::Result;
 use hf_hub::{api::sync::ApiBuilder, Repo, RepoType};
 use serde::{Deserialize, Serialize};
@@ -71,13 +72,17 @@ pub struct Downloader {
     weight_file: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct ModelPaths {
     pub tokenizer_filename: PathBuf,
     pub tokenizer_config_filename: PathBuf,
     pub config_filename: PathBuf,
     pub generation_config_filename: PathBuf,
     pub filenames: Vec<PathBuf>,
+    /// Native V4.1 loader reads the backbone from the selected shards and
+    /// opens this separate Engram GGUF or original checkpoint index.
+    #[serde(default)]
+    pub deepseek_engram: Option<PathBuf>,
     pub auxiliary_filenames: Vec<PathBuf>,
     pub chat_template_filename: Option<PathBuf>,
 }
@@ -113,7 +118,8 @@ impl ModelPaths {
     }
 
     pub(crate) fn uses_native_loader(&self) -> bool {
-        self.is_neutrino2()
+        self.deepseek_engram.is_some()
+            || self.is_neutrino2()
             || self
                 .config_filename
                 .parent()
@@ -143,15 +149,18 @@ impl Downloader {
     }
 
     fn is_mmproj_filename(name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
+        let lower = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
         lower.ends_with(".gguf") && lower.starts_with("mmproj")
     }
 
     fn mmproj_rank(name: &str, main_filename: Option<&str>) -> i32 {
-        let lower = name.to_ascii_lowercase();
+        let lower = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
         let mut score = 0;
         if let Some(main) = main_filename {
-            let exact = format!("mmproj-{}", main.to_ascii_lowercase());
+            let exact = format!(
+                "mmproj-{}",
+                main.rsplit('/').next().unwrap_or(main).to_ascii_lowercase()
+            );
             if lower == exact {
                 score += 100;
             }
@@ -183,37 +192,6 @@ impl Downloader {
             .map(ToString::to_string)
     }
 
-    fn find_local_mmproj_file(main_file: &Path) -> Option<PathBuf> {
-        let dir = main_file.parent()?;
-        let main_name = main_file.file_name()?.to_str()?;
-        let mut candidates = Vec::new();
-        for entry in std::fs::read_dir(dir).ok()? {
-            let path = entry.ok()?.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if Self::is_mmproj_filename(name) {
-                candidates.push(path);
-            }
-        }
-        candidates.into_iter().max_by(|left, right| {
-            let lname = left
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            let rname = right
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            let lrank = Self::mmproj_rank(lname, Some(main_name));
-            let rrank = Self::mmproj_rank(rname, Some(main_name));
-            lrank.cmp(&rrank).then_with(|| lname.cmp(rname))
-        })
-    }
-
     pub fn new(
         model_id: Option<String>,
         weight_path: Option<String>,
@@ -228,25 +206,18 @@ impl Downloader {
 
     fn local_model(path: &str) -> Result<(ModelPaths, bool)> {
         let p = Path::new(path);
-        if p.is_file() {
-            if is_ferm_v51(p) {
-                let dir = p
-                    .parent()
-                    .and_then(Path::to_str)
-                    .filter(|d| !d.is_empty())
-                    .unwrap_or(".");
-                return Ok((Self::local_model_dir(dir, Some(p.to_path_buf()))?, false));
-            }
-            return Ok((Self::local_gguf_model(p)?, true));
+        if is_ferm_v51(p) {
+            let dir = p
+                .parent()
+                .and_then(Path::to_str)
+                .filter(|d| !d.is_empty())
+                .unwrap_or(".");
+            return Ok((Self::local_model_dir(dir, Some(p.to_path_buf()))?, false));
         }
-        let native = server_weights(p)?;
+        let native = if p.is_dir() { server_weights(p)? } else { None };
         if native.is_none() {
-            if let Some(main) = Self::find_main_gguf_in_dir(p) {
-                crate::log_info!(
-                    "Auto-detected main GGUF file in directory: {}",
-                    main.display()
-                );
-                return Ok((Self::local_gguf_model(&main)?, true));
+            if let Some(paths) = Self::local_gguf(path, None)? {
+                return Ok((paths, true));
             }
             if neutrino_config(&p.join("config.json")) {
                 candle_core::bail!("No FERMV510 server checkpoint found in {}", p.display())
@@ -295,6 +266,7 @@ impl Downloader {
             } else {
                 "".into()
             },
+            deepseek_engram: None,
             auxiliary_filenames: Vec::new(),
             chat_template_filename: if Path::new(path).join("chat_template.jinja").exists() {
                 Some(Path::new(path).join("chat_template.jinja"))
@@ -306,92 +278,18 @@ impl Downloader {
         })
     }
 
-    fn find_split_gguf_shards(main_file: &Path) -> Vec<PathBuf> {
-        let file_name = main_file.file_name().and_then(|f| f.to_str()).unwrap_or("");
-        let re = regex::Regex::new(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$").unwrap();
-        let Some(caps) = re.captures(file_name) else {
-            return vec![main_file.to_path_buf()];
-        };
-        let prefix = &caps[1];
-        let total: usize = caps[3].parse().unwrap_or(1);
-        let dir = main_file.parent().unwrap_or(Path::new("."));
-
-        let mut shards: Vec<PathBuf> = (1..=total)
-            .map(|i| dir.join(format!("{}-{:05}-of-{:05}.gguf", prefix, i, total)))
-            .filter(|p| p.exists())
-            .collect();
-
-        if shards.len() != total {
-            crate::log_warn!(
-                "Expected {} GGUF shards but found {}; using only the main file",
-                total,
-                shards.len()
-            );
-            return vec![main_file.to_path_buf()];
+    fn local_gguf(source: &str, selector: Option<&str>) -> Result<Option<ModelPaths>> {
+        if !Path::new(source).exists() {
+            candle_core::bail!("Local model not found: {source}");
         }
-
-        shards.sort();
-        crate::log_info!("Found {} split GGUF shards for {}", shards.len(), prefix);
-        shards
-    }
-
-    /// Scan a directory for the main GGUF file (excludes mmproj auxiliary files).
-    /// Returns the path to the best candidate, preferring the largest non-mmproj
-    /// `.gguf` file (or the first split shard alphabetically).
-    fn find_main_gguf_in_dir(dir: &Path) -> Option<PathBuf> {
-        let entries = std::fs::read_dir(dir).ok()?;
-        let mut candidates: Vec<(PathBuf, u64)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || !Self::has_gguf_extension(&path) {
-                continue;
-            }
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if Self::is_mmproj_filename(name) {
-                continue;
-            }
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            candidates.push((path, size));
+        selection::Request {
+            source,
+            selector,
+            ..Default::default()
         }
-        if candidates.is_empty() {
-            return None;
-        }
-        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        Some(candidates[0].0.clone())
-    }
-
-    fn local_gguf_model(main_file: &Path) -> Result<ModelPaths> {
-        if !main_file.exists() {
-            candle_core::bail!("Model file not found: {}", main_file.display());
-        }
-        if !main_file.is_file() || !Self::has_gguf_extension(main_file) {
-            candle_core::bail!(
-                "GGUF model source must be a .gguf file, got {}",
-                main_file.display()
-            );
-        }
-
-        let filenames = Self::find_split_gguf_shards(main_file);
-
-        let auxiliary_filenames = Self::find_local_mmproj_file(main_file)
-            .map(|path| {
-                crate::log_info!(
-                    "Found auxiliary GGUF file for multimodal model: {}",
-                    path.display()
-                );
-                vec![path]
-            })
-            .unwrap_or_default();
-
-        Ok(ModelPaths {
-            tokenizer_filename: PathBuf::new(),
-            tokenizer_config_filename: PathBuf::new(),
-            config_filename: PathBuf::new(),
-            filenames,
-            auxiliary_filenames,
-            generation_config_filename: "".into(),
-            chat_template_filename: None,
-        })
+        .resolve()
+        .map(|selected| selected.map(|s| s.paths))
+        .map_err(|e| candle_core::Error::Msg(format!("{e:#}")))
     }
 }
 
@@ -516,26 +414,36 @@ impl Downloader {
             &self.weight_file,
         ) {
             (None, Some(path), None) => Self::local_model(path)?,
-            // A paired local source can provide its own tokenizer, config and
-            // auxiliary weights alongside a separately selected GGUF file.
+            // An explicitly paired local GGUF must use its embedded tokenizer
+            // even if the Engram source is an original checkpoint directory.
             (None, Some(dir), Some(file))
                 if Path::new(file).is_absolute()
-                    && crate::models::deepseek4::is_checkpoint(Path::new(dir)) =>
+                    && (Self::has_gguf_extension(Path::new(dir))
+                        || crate::models::deepseek4::is_checkpoint(Path::new(dir))) =>
             {
-                let aux = Path::new(dir);
-                let paths = if aux.is_file() {
-                    let base = aux.parent().unwrap_or(Path::new("."));
-                    Self::local_model_dir(&base.to_string_lossy(), Some(aux.to_owned()))?
-                } else {
-                    Self::local_model_dir(dir, None)?
-                };
-                (paths, false)
+                let selected = selection::Request {
+                    source: file,
+                    engram: Some(dir),
+                    native_loader: true,
+                    ..Default::default()
+                }
+                .resolve()
+                .map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?
+                .ok_or_else(|| candle_core::Error::msg("Missing GGUF backbone"))?;
+                (selected.paths, true)
             }
             //model in a quantized file (gguf/ggml format)
             (None, path, Some(file)) => {
-                let path = path.clone().unwrap_or_default();
-                let main_file = Path::new(&path).join(file);
-                (Self::local_gguf_model(&main_file)?, true)
+                let paths = match path {
+                    Some(dir) if !Path::new(file).is_absolute() => {
+                        Self::local_gguf(dir, Some(file))?
+                    }
+                    _ => Self::local_gguf(file, None)?,
+                };
+                (
+                    paths.ok_or_else(|| candle_core::Error::msg("Missing GGUF file"))?,
+                    true,
+                )
             }
             (Some(_), None, Some(_)) => (
                 self.download_gguf_with_token(None, hf_token, hf_token_path)?,
@@ -543,11 +451,15 @@ impl Downloader {
             ),
             (Some(model), None, None) if Path::new(model).exists() => Self::local_model(model)?,
             (Some(_), None, None) => {
-                //try download model anonymously
                 let loaded = self.download_model(None, hf_token.clone(), hf_token_path.clone());
-                // crate::log_warn!("Model pathes {:?}", loaded);
-                if loaded.is_ok() || env::var("HF_ENDPOINT").is_ok_and(|s| !s.trim().is_empty()) {
-                    (loaded?, false)
+                let auth_failure = loaded.as_ref().is_err_and(|e| {
+                    let message = e.to_string();
+                    message.contains("status code 401") || message.contains("status code 403")
+                });
+                let paths = if !auth_failure
+                    || env::var("HF_ENDPOINT").is_ok_and(|s| !s.trim().is_empty())
+                {
+                    loaded?
                 } else {
                     //if it's failed, try using huggingface token
                     crate::log_info!("Try request model using cached huggingface token...");
@@ -569,11 +481,13 @@ impl Downloader {
                                 .expect("Failed to save token!");
                         }
                     }
-                    (
-                        self.download_model(None, hf_token.clone(), hf_token_path.clone())?,
-                        false,
-                    )
-                }
+                    self.download_model(None, hf_token, hf_token_path)?
+                };
+                let gguf = paths
+                    .filenames
+                    .first()
+                    .is_some_and(|p| Self::has_gguf_extension(p));
+                (paths, gguf)
             }
             _ => {
                 candle_core::bail!("No model source provided!\n***Tips***: \n \t Use `--m <model_id>` for remote safetensors models.\n \
@@ -617,6 +531,7 @@ impl Downloader {
                         config_filename: config_path,
                         generation_config_filename: PathBuf::new(),
                         filenames,
+                        deepseek_engram: None,
                         auxiliary_filenames: Vec::new(),
                         chat_template_filename: None,
                     },
@@ -662,6 +577,7 @@ impl Downloader {
                         config_filename,
                         generation_config_filename: PathBuf::new(),
                         filenames,
+                        deepseek_engram: None,
                         auxiliary_filenames: Vec::new(),
                         chat_template_filename: None,
                     });
@@ -677,18 +593,24 @@ impl Downloader {
             revision,
         ));
 
+        let info = api.info().map_err(candle_core::Error::wrap)?;
+        if !info
+            .siblings
+            .iter()
+            .any(|s| s.rfilename.ends_with(".safetensors"))
+        {
+            candle_core::bail!("This draft repository has no safetensors weights. Select a DSpark GGUF by filename or local path.");
+        }
         let config_filename = api.get("config.json").map_err(candle_core::Error::wrap)?;
 
-        for rfilename in api
-            .info()
-            .map_err(candle_core::Error::wrap)?
+        for rfilename in info
             .siblings
             .iter()
             .map(|x| x.rfilename.clone())
             .filter(|x| x.ends_with(".safetensors"))
         {
             let filename =
-                self.hf_get_with_retry(&api, &rfilename, 5, std::time::Duration::from_secs(5))?;
+                Self::hf_get_with_retry(&api, &rfilename, 5, std::time::Duration::from_secs(5))?;
             filenames.push(filename);
         }
 
@@ -698,6 +620,7 @@ impl Downloader {
             config_filename,
             generation_config_filename: PathBuf::new(),
             filenames,
+            deepseek_engram: None,
             auxiliary_filenames: Vec::new(),
             chat_template_filename: None,
         })
@@ -705,24 +628,7 @@ impl Downloader {
 
     pub fn check_cache(&self) -> Option<PathBuf> {
         use crate::utils::{contains_gguf, has_complete_safetensors};
-        let sanitized_id = std::path::Path::new(self.model_id.as_ref().unwrap())
-            .display()
-            .to_string()
-            .replace("/", "--");
-
-        let cache_dir = env::var_os("HF_HUB_CACHE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| hf_hub::Cache::from_env().path().clone());
-        let cache_path = cache_dir.join(format!("models--{sanitized_id}/"));
-        if !cache_path.join("refs/main").exists() {
-            return None;
-        }
-        let cache_id = std::fs::read_to_string(&cache_path.join("refs/main")).ok()?;
-        let cache_path = cache_path.join(format!("snapshots/{}/", cache_id));
-
-        if !cache_path.exists() {
-            return None;
-        }
+        let cache_path = selection::snapshot(self.model_id.as_deref()?, "main")?;
         if server_weights(&cache_path).ok().flatten().is_some() || contains_gguf(&cache_path) {
             crate::log_warn!("Cache found {:?}", cache_path);
             return Some(cache_path);
@@ -743,7 +649,6 @@ impl Downloader {
     /// - `retries`: total attempts (e.g., 5 means try up to 5 times)
     /// - `base_delay`: delay between attempts; with exponential backoff below it grows each attempt
     fn hf_get_with_retry(
-        &self,
         api: &hf_hub::api::sync::ApiRepo,
         rfilename: &str,
         retries: u32,
@@ -796,6 +701,9 @@ impl Downloader {
             if let Some(native) = server_weights(&cache_path)? {
                 return Self::local_model_dir(&cache_path.to_string_lossy(), Some(native));
             }
+            if super::contains_gguf(&cache_path) && !super::has_complete_safetensors(&cache_path)? {
+                return self.download_gguf_with_token(revision, hf_token, hf_token_path);
+            }
             let root_tokenizer_filename = cache_path.join("tokenizer.json");
             let tokenizer_filename = if root_tokenizer_filename.is_file() {
                 root_tokenizer_filename
@@ -811,6 +719,8 @@ impl Downloader {
             }
             let chat_template_filename = if chat_template_filename.exists() {
                 Some(chat_template_filename)
+            } else if selection::offline() {
+                None
             } else {
                 let api = hub_api(false, hf_token.clone(), hf_token_path.clone())
                     .ok()
@@ -861,19 +771,38 @@ impl Downloader {
                 tokenizer_config_filename,
                 config_filename,
                 filenames,
+                deepseek_engram: None,
                 auxiliary_filenames: Vec::new(),
                 generation_config_filename,
                 chat_template_filename,
             });
         }
 
-        let api = hub_api(true, hf_token, hf_token_path)?;
+        let api = hub_api(true, hf_token.clone(), hf_token_path.clone())?;
         let revision = revision.unwrap_or("main".to_string());
         let api = api.repo(Repo::with_revision(
             self.model_id.clone().unwrap(),
             RepoType::Model,
             revision.clone(),
         ));
+
+        // Direct Engine callers may supply only a repository ID. Inspect the
+        // listing before making any request for safetensors metadata.
+        let repo_info = api.info().map_err(candle_core::Error::wrap)?;
+        let remote_files: std::collections::HashSet<String> = repo_info
+            .siblings
+            .iter()
+            .map(|x| x.rfilename.clone())
+            .collect();
+
+        if remote_files.iter().any(|name| name.ends_with(".gguf"))
+            && !remote_files
+                .iter()
+                .any(|name| name.ends_with(".safetensors"))
+            && !remote_files.contains("WEIGHTS_MANIFEST.json")
+        {
+            return self.download_gguf_with_token(Some(revision), hf_token, hf_token_path);
+        }
 
         let tokenizer_filename = api
             .get("tokenizer.json")
@@ -891,13 +820,6 @@ impl Downloader {
             Ok(f) => f,
             _ => "".into(),
         };
-
-        let repo_info = api.info().map_err(candle_core::Error::wrap)?;
-        let remote_files: std::collections::HashSet<String> = repo_info
-            .siblings
-            .iter()
-            .map(|x| x.rfilename.clone())
-            .collect();
 
         let chat_template_filename = if remote_files.contains("chat_template.jinja") {
             match api.get("chat_template.jinja") {
@@ -918,7 +840,7 @@ impl Downloader {
                 .get("WEIGHTS_MANIFEST.json")
                 .map_err(candle_core::Error::wrap)?;
             let name = remote_server_file(&fs::read(manifest)?, &remote_files)?;
-            let path = self.hf_get_with_retry(&api, &name, 5, std::time::Duration::from_secs(5))?;
+            let path = Self::hf_get_with_retry(&api, &name, 5, std::time::Duration::from_secs(5))?;
             if !is_ferm_v51(&path) {
                 candle_core::bail!("Expected FERMV510 weights in {}", path.display())
             }
@@ -926,7 +848,7 @@ impl Downloader {
         } else {
             for rfilename in remote_files.iter().filter(|x| x.ends_with(".safetensors")) {
                 let filename =
-                    self.hf_get_with_retry(&api, rfilename, 5, std::time::Duration::from_secs(5))?;
+                    Self::hf_get_with_retry(&api, rfilename, 5, std::time::Duration::from_secs(5))?;
                 filenames.push(filename);
             }
         }
@@ -936,42 +858,11 @@ impl Downloader {
             tokenizer_config_filename,
             config_filename,
             filenames,
+            deepseek_engram: None,
             auxiliary_filenames: Vec::new(),
             generation_config_filename,
             chat_template_filename,
         })
-    }
-
-    fn discover_remote_gguf_shards(
-        filename: &str,
-        remote_files: &std::collections::HashSet<String>,
-    ) -> Vec<String> {
-        let re = regex::Regex::new(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$").unwrap();
-        let Some(caps) = re.captures(filename) else {
-            return vec![filename.to_string()];
-        };
-        let prefix = &caps[1];
-        let total: usize = caps[3].parse().unwrap_or(1);
-
-        let mut shards: Vec<String> = (1..=total)
-            .map(|i| format!("{}-{:05}-of-{:05}.gguf", prefix, i, total))
-            .filter(|name| remote_files.contains(name))
-            .collect();
-
-        if shards.len() != total {
-            crate::log_warn!(
-                "Expected {} remote GGUF shards but found {} in repo; using only the main file",
-                total,
-                shards.len()
-            );
-            return vec![filename.to_string()];
-        }
-        shards.sort();
-        crate::log_info!(
-            "Discovered {} split GGUF shards in remote repo",
-            shards.len()
-        );
-        shards
     }
 
     pub fn download_gguf_model(&self, revision: Option<String>) -> Result<ModelPaths> {
@@ -984,133 +875,20 @@ impl Downloader {
         hf_token: Option<String>,
         hf_token_path: Option<String>,
     ) -> Result<ModelPaths> {
-        assert!(self.model_id.is_some(), "No model id provided!");
-        crate::log_info!(
-            "Downloading GGUF file {} from repo {}",
-            self.weight_file.as_ref().unwrap(),
-            self.model_id.as_ref().unwrap(),
-        );
-        let mut filename = self.weight_file.clone().unwrap();
-        let mut filenames = vec![];
-        let api = hub_api(true, hf_token, hf_token_path)?;
-        let revision = revision.unwrap_or("main".to_string());
-        let repo = api.repo(hf_hub::Repo::with_revision(
-            self.model_id.clone().unwrap(),
-            hf_hub::RepoType::Model,
-            revision.to_string(),
-        ));
-        let repo_info = repo.info().map_err(candle_core::Error::wrap)?;
-        let remote_files: std::collections::HashSet<String> = repo_info
-            .siblings
-            .iter()
-            .map(|s| s.rfilename.clone())
-            .collect();
-
-        // If --f is a subfolder (no .gguf extension), discover GGUF files in it
-        if !filename.ends_with(".gguf") {
-            let subfolder = filename.trim_end_matches('/').to_string();
-            let prefix = format!("{}/", subfolder);
-            let mut gguf_files: Vec<String> = remote_files
-                .iter()
-                .filter(|f| f.starts_with(&prefix) && f.ends_with(".gguf"))
-                .cloned()
-                .collect();
-            gguf_files.sort();
-            if gguf_files.is_empty() {
-                candle_core::bail!(
-                    "No GGUF files found in subfolder '{}' of repo {}. \
-                     Available files: {:?}",
-                    subfolder,
-                    self.model_id.as_ref().unwrap(),
-                    remote_files.iter().take(20).collect::<Vec<_>>()
-                );
-            }
-            crate::log_info!(
-                "Subfolder '{}' contains {} GGUF file(s); using '{}' as primary",
-                subfolder,
-                gguf_files.len(),
-                gguf_files[0]
-            );
-            filename = gguf_files[0].clone();
+        let selected = selection::Request {
+            source: self
+                .model_id
+                .as_deref()
+                .ok_or_else(|| candle_core::Error::msg("Missing model ID"))?,
+            selector: self.weight_file.as_deref(),
+            token: hf_token,
+            token_path: hf_token_path,
+            revision,
+            ..Default::default()
         }
-
-        let mmproj_name =
-            Self::pick_mmproj_filename(remote_files.iter().map(|s| s.as_str()), Some(&filename));
-
-        let shard_names = Self::discover_remote_gguf_shards(&filename, &remote_files);
-
-        let mut auxiliary_filenames = Vec::new();
-        if let Some(cache_path) = self.check_cache() {
-            let mut all_cached = true;
-            for shard_name in &shard_names {
-                let cached_file = cache_path.join(shard_name);
-                if cached_file.exists() {
-                    crate::log_warn!("Found cache: {}", cached_file.display());
-                    filenames.push(cached_file);
-                } else {
-                    all_cached = false;
-                    break;
-                }
-            }
-            if !all_cached {
-                filenames.clear();
-            }
-
-            if let Some(mmproj_name) = &mmproj_name {
-                let cached_mmproj_file = cache_path.join(mmproj_name);
-                if cached_mmproj_file.exists() {
-                    crate::log_warn!("Found auxiliary cache: {}", cached_mmproj_file.display());
-                    auxiliary_filenames.push(cached_mmproj_file);
-                }
-            }
-
-            if !filenames.is_empty() && (mmproj_name.is_none() || !auxiliary_filenames.is_empty()) {
-                return Ok(ModelPaths {
-                    tokenizer_filename: "".into(),
-                    tokenizer_config_filename: "".into(),
-                    config_filename: "".into(),
-                    filenames,
-                    auxiliary_filenames,
-                    generation_config_filename: "".into(),
-                    chat_template_filename: None,
-                });
-            }
-        }
-
-        if filenames.is_empty() {
-            for shard_name in &shard_names {
-                let downloaded = self.hf_get_with_retry(
-                    &repo,
-                    shard_name,
-                    5,
-                    std::time::Duration::from_secs(5),
-                )?;
-                filenames.push(downloaded);
-            }
-        }
-
-        if auxiliary_filenames.is_empty() {
-            if let Some(mmproj_name) = mmproj_name {
-                crate::log_info!(
-                    "Downloading auxiliary GGUF file {} from repo {}",
-                    mmproj_name,
-                    self.model_id.as_ref().unwrap(),
-                );
-                let mmproj_path = repo
-                    .get(mmproj_name.as_str())
-                    .map_err(candle_core::Error::wrap)?;
-                auxiliary_filenames.push(mmproj_path);
-            }
-        }
-
-        Ok(ModelPaths {
-            tokenizer_filename: "".into(),
-            tokenizer_config_filename: "".into(),
-            config_filename: "".into(),
-            filenames,
-            auxiliary_filenames,
-            generation_config_filename: "".into(),
-            chat_template_filename: None,
-        })
+        .resolve()
+        .map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?
+        .ok_or_else(|| candle_core::Error::msg("No GGUF found"))?;
+        Ok(selected.paths)
     }
 }

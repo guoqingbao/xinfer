@@ -390,7 +390,7 @@ fn resident_copy(src: &[u8]) -> Result<memmap2::Mmap> {
 impl Engram {
     pub fn new(
         w: &Weights,
-        t: &Tokenizer,
+        checkpoint: &std::path::Path,
         layers: usize,
         cache_mib: Option<usize>,
     ) -> Result<Self> {
@@ -400,7 +400,9 @@ impl Engram {
             ensure!(array(w, "deepseek41.ple.head_vocab_sizes")? == sizes);
             array(w, "deepseek41.engram.token_map")?
         } else {
-            token_map(t)?
+            let tokenizer = Tokenizer::from_file(checkpoint.join("tokenizer.json"))
+                .map_err(|e| anyhow::anyhow!("tokenizer in {}: {e}", checkpoint.display()))?;
+            token_map(&tokenizer)?
         };
         ensure!(ids.len() == V && ids.iter().all(|&x| x < 99092));
         let mut tables = vec![];

@@ -123,9 +123,13 @@ impl VarBuilderX<'_> {
             "No weight files found!"
         );
         let weight_files = model_pathes.get_weight_filenames();
-        if !is_gguf && model_pathes.uses_native_loader() {
+        if model_pathes.uses_native_loader() {
             // The native loader owns the mmap. Keep the usual builder for
             // device selection and optional-key probes without parsing it as safetensors.
+            let weight_files = match &model_pathes.deepseek_engram {
+                Some(engram) => vec![engram.clone()],
+                None => weight_files,
+            };
             let empty: &[PathBuf] = &[];
             let vb = unsafe {
                 candle_nn::var_builder::ShardedSafeTensors::var_builder(empty, dtype, device)?

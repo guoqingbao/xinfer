@@ -777,6 +777,33 @@ You are MiniMax.
     }
 
     #[test]
+    #[ignore = "set XINFER_TEST_JINJA to the V4.1 repository chat_template.jinja"]
+    fn deepseek_v41_repository_template() {
+        let source = std::fs::read_to_string(std::env::var("XINFER_TEST_JINJA").unwrap()).unwrap();
+        let tool = crate::tools::function_tool("lookup", "Look up entries").build();
+        for thinking in [false, true] {
+            let mut template = build_template(&source, thinking);
+            template.set_messages(
+                &serde_json::from_value(serde_json::json!([
+                    {"role":"user","content":"Search","num_images":0},
+                    {"role":"assistant","content":"","num_images":0,"tool_calls":[
+                        {"function":{"name":"lookup","arguments":{"query":"test"}}}
+                    ]},
+                    {"role":"tool","content":"result","num_images":0},
+                    {"role":"user","content":"Continue","num_images":0}
+                ]))
+                .unwrap(),
+            );
+            let rendered = template
+                .apply_chat_template(&vec![tool.clone()], false)
+                .unwrap();
+            assert!(rendered.contains("Look up entries") && rendered.contains("result"));
+            assert!(rendered.contains("<｜DSML｜ invoke name=\"lookup\""));
+            assert!(rendered.ends_with(if thinking { "<think>" } else { "</think>" }));
+        }
+    }
+
+    #[test]
     fn deepseek_v41_schema_calls_and_results() {
         let tool = crate::tools::function_tool("lookup", "Look up entries").build();
         let mut template = build_template(crate::models::deepseek4::CHAT_TEMPLATE, false);

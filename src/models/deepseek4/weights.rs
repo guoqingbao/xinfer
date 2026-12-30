@@ -128,19 +128,15 @@ pub(super) fn load_weights(
                 == "deepseek41",
             "expected deepseek41 GGUF"
         );
-    }
-    let root = if hf.is_file() {
-        hf.parent().context("missing Engram parent")?
     } else {
-        hf
-    };
-    let cfg: serde_json::Value = serde_json::from_reader(File::open(root.join("config.json"))?)?;
-    ensure!(
-        cfg["model_type"] == "deepseek_v41"
-            && cfg["text_config"]["hidden_size"] == D
-            && cfg["text_config"]["num_hidden_layers"] == 40,
-        "expected DeepSeek V4.1 Flash"
-    );
+        let cfg: serde_json::Value = serde_json::from_reader(File::open(hf.join("config.json"))?)?;
+        ensure!(
+            cfg["model_type"] == "deepseek_v41"
+                && cfg["text_config"]["hidden_size"] == D
+                && cfg["text_config"]["num_hidden_layers"] == 40,
+            "expected DeepSeek V4.1 Flash"
+        );
+    }
     if hf.is_file() {
         ensure!(w.gguf, "a standalone Engram file requires a GGUF backbone");
         if layers.start == 0 {
@@ -206,7 +202,10 @@ pub(super) fn read_shard(w: &mut Weights, path: &Path, draft: bool) -> Result<()
 // IQ4_NL and Q8_0 keep a block scale per 32 values. Split the mmap by
 // whole rows, with no repacking or conversion of the full vocabulary.
 fn read_engram(w: &mut Weights, path: &Path) -> Result<()> {
-    use super::engram::ROWS;
+    read_engram_tables(w, path, super::engram::ROWS)
+}
+
+fn read_engram_tables(w: &mut Weights, path: &Path, rows: [usize; 2]) -> Result<()> {
     use candle_core::quantized::GgmlDType;
     let data = map(path)?;
     let h =
@@ -218,9 +217,9 @@ fn read_engram(w: &mut Weights, path: &Path) -> Result<()> {
             .or_else(|| h.tensor_infos.get(&key))
             .with_context(|| format!("missing {key} in {}", path.display()))?;
         let n = if joined.is_some() {
-            ROWS[0] + ROWS[1]
+            rows[0] + rows[1]
         } else {
-            ROWS[li]
+            rows[li]
         };
         ensure!(
             info.shape.dims() == [n, 256],
@@ -232,7 +231,7 @@ fn read_engram(w: &mut Weights, path: &Path) -> Result<()> {
             other => anyhow::bail!("expected IQ4_NL or Q8_0 Engram, got {other:?}"),
         };
         let delta = if li == 1 && joined.is_some() {
-            ROWS[0] * stride
+            rows[0] * stride
         } else {
             0
         };
@@ -247,7 +246,7 @@ fn read_engram(w: &mut Weights, path: &Path) -> Result<()> {
             key,
             data.clone(),
             start,
-            vec![ROWS[li], 256],
+            vec![rows[li], 256],
             info.ggml_dtype,
         )?;
     }
@@ -257,6 +256,52 @@ fn read_engram(w: &mut Weights, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_iq4_nl_tables_use_packed_row_offsets() -> Result<()> {
+        use candle_core::quantized::{ggml_file::qtensor_from_ggml, gguf_file, GgmlDType};
+        let path = std::env::temp_dir().join(format!("{}.gguf", uuid::Uuid::new_v4()));
+        let mut bytes = vec![1u8; 5 * 144];
+        bytes[2 * 144..].fill(14);
+        let table = qtensor_from_ggml(
+            GgmlDType::IQ4_NL,
+            &bytes,
+            vec![5, 256],
+            &candle_core::Device::Cpu,
+        )?;
+        gguf_file::write(
+            &mut File::create(&path)?,
+            &[],
+            &[("per_layer_token_embd.weight", &table)],
+        )?;
+        let mut w = Weights::default();
+        let result = read_engram_tables(&mut w, &path, [2, 3]);
+        std::fs::remove_file(&path)?;
+        result?;
+        assert_eq!(w.packed_table(1, 2)?.unwrap().bytes(), &[1; 288]);
+        assert_eq!(w.packed_table(14, 3)?.unwrap().bytes(), &[14; 432]);
+        Ok(())
+    }
+
+    #[test]
+    fn numbered_shard_selects_only_its_quantization() -> Result<()> {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir)?;
+        for q in ["IQ1_M", "IQ2_XXS"] {
+            for i in 1..=5 {
+                File::create(dir.join(format!("Coder-{q}-{i:05}-of-00006.gguf")))?;
+            }
+        }
+        File::create(dir.join("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"))?;
+        for q in ["IQ1_M", "IQ2_XXS"] {
+            let parts = gguf_files(&dir.join(format!("Coder-{q}-00003-of-00006.gguf")))?;
+            assert_eq!(parts.len(), 5);
+            assert_eq!(parts[0], dir.join(format!("Coder-{q}-00001-of-00006.gguf")));
+            assert_eq!(parts[4], dir.join(format!("Coder-{q}-00005-of-00006.gguf")));
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     #[ignore = "set XINFER_TEST_NGRAM and XINFER_TEST_DSPARK to GGUF files"]

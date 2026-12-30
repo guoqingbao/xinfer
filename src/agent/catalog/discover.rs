@@ -382,10 +382,22 @@ pub(super) fn scan_current(
     let (mut models, mut truncated) = scan(roots);
     // Use the same main shards as the running model. Engram is supplied
     // separately and the first split may carry metadata only.
-    #[cfg(feature = "cuda")]
     if let Some(aux) = engram {
         if let Ok(parts) = crate::models::deepseek4::gguf_files(&path) {
+            #[cfg(feature = "cuda")]
             models.retain(|m| m.path != path && !parts.contains(&m.path));
+            #[cfg(feature = "metal")]
+            {
+                // scan() resolves root aliases (e.g. /var -> /private/var on
+                // macOS). Keep the original shard names for loading HF symlinks.
+                let canonical = |p: &PathBuf| p.canonicalize().unwrap_or_else(|_| p.clone());
+                let mut paired: HashSet<_> = parts.iter().map(canonical).collect();
+                paired.insert(canonical(&path));
+                if aux.is_file() {
+                    paired.insert(canonical(&aux));
+                }
+                models.retain(|m| !paired.contains(&canonical(&m.path)));
+            }
             let mut active = inspect(path.clone(), Some(parts));
             active.engram = Some(aux);
             // Disk bytes include offloaded weights, so they cannot be used
@@ -395,8 +407,6 @@ pub(super) fn scan_current(
             return (models, truncated);
         }
     }
-    #[cfg(not(feature = "cuda"))]
-    let _ = engram;
     if !models
         .iter()
         .any(|m| m.path.canonicalize().ok().as_ref() == Some(&path))
@@ -582,7 +592,6 @@ mod tests {
         fs::remove_dir_all(root)?;
         Ok(())
     }
-    #[cfg(feature = "cuda")]
     #[test]
     fn active_gguf_with_external_engram_is_one_model() -> Result<()> {
         let root = std::env::temp_dir().join(uuid());

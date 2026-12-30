@@ -11,7 +11,7 @@
 | | Feature | Details |
 |---|---|---|
 | **0️⃣** | Zero Python dependencies | Pure Rust backend — no PyTorch, no CUDA Python bindings |
-| **⚡** | Fast | In a 4K counting test on one H800, xInfer ran [DeepSeek V4.1 Flash](#deepseek41) (IQ1_M) **63% faster at prefill** and **20% faster at decode** than Strata. With DSpark-3, decode reached **149.49 tok/s**. Consumer GPUs reach up to **197 tok/s** on `30B+` models. |
+| **⚡** | Fast | [DeepSeek V4.1 Flash](#deepseek41) (IQ1_M + DSpark-3) reached **149.49 tok/s** on 80 GB Hopper. Consumer GPUs (15–32 GB VRAM) · [**105.22–133.82 tok/s** reference range](docs/deepseek41.md#benchmarks). |
 | **🪶** | Tiny footprint | Core scheduling + attention logic in **< 5 000 lines** of Rust |
 | **🌍** | Cross-platform | CUDA (Linux/Windows), Metal (macOS). Same binary, same API |
 | **🏭** | Production-ready | OpenAI/Anthropic-compatible APIs, coding agent, chat and server monitoring, MCP tool calling, structured outputs, embedding + tokenizer endpoints, multi-token prediction (MTP) |
@@ -43,7 +43,7 @@ npm install -g xinfer-ai --allow-scripts=xinfer-ai
 irm https://guoqingbao.github.io/xinfer/install.ps1 | iex
 ```
 
-The [Windows installer](docs/windows.md) selects the GeForce build for GPU 0, verifies the ZIP and installs the CLI with its CUDA runtime libraries. It requires an NVIDIA driver compatible with CUDA 13 and the x64 Visual C++ Redistributable.
+The [Windows installer](docs/windows.md) selects the GeForce build for GPU 0 and downloads the shared CUDA runtime only if it cannot reuse installed libraries. It requires an NVIDIA driver compatible with CUDA 13 and the x64 Visual C++ Redistributable.
 
 ---
 
@@ -56,60 +56,29 @@ Run these examples from a trusted project directory or specify one with `--agent
 xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --agent
 ```
 
-**Using local model path:**
+**Run a local model on two GPUs (0 and 1)**
 ```bash
-xinfer --m /home/Qwen3.6-35B-A3B --d 0,1 --agent
+xinfer --m /home/Qwen4-35B-A3B-FP8 --d 0,1 --agent
 ```
 
 **Python package** (omit `--agent` for API only)
 ```bash
-# python3 -m xinfer.chat
-python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --agent
+python3 -m xinfer.server --m unsloth/Qwen4-35B-A3B-GGUF --kvcache-dtype turbo4 --agent
 ```
-
-**Speculative decoding (MTP, DSpark-3 and DFlash2)**
-
-Built-in MTP (model must include MTP heads):
-
-```bash
-xinfer --m Qwen/Qwen3.5-35B-A3B --d 0,1 --agent --num-speculative-tokens 3
-```
-
-External DFlash2 draft model:
-
-```bash
-xinfer --m Qwen/Qwen3.8-... --d 0,1 --agent \
-  --draft-model <dflash2-draft-id-or-path> --num-speculative-tokens 7
-```
-
-See [speculative decoding](docs/speculative_decoding.md).
 
 <a id="deepseek41"></a>
 
-### ⚡ DeepSeek V4.1 Flash · CUDA
+### ⚡ DeepSeek V4.1 Flash
 
-`DeepSeek-V4.1-Flash-1017` and `DeepSeek-V4.1-Flash-1214` share the same architecture and setup. The example and benchmarks use 1017. For 1214, use matching 1214 weights for the main model, Engram and DSpark-3.
-
-The example uses one 32 GiB GPU. If you [download the matching GGUF files and metadata](docs/deepseek41.md#download-ready-to-use-gguf-files), skip the export step.
-
-**Optional — export Engram and DSpark-3 from the official model.** Run once with about 120 GB of free disk space.
+Run this command in a terminal. Use ↑/↓ and Enter to choose IQ1_M, IQ1_S or IQ2_XXS. xInfer selects the IQ4_NL Engram automatically. For speculative decoding, choose DSpark in the draft model menu.
 
 ```bash
-python3 -m pip install numpy ml_dtypes
-python3 bench/export_deepseek41.py /data/models/DeepSeek-V4.1-Flash-1017 ./flash-aux
+xinfer --m ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF
 ```
 
-**Use one main model quantization per folder.** For this example, `DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF` should contain only IQ1_M shards. Keep Engram and DSpark-3 in `AUX`. For downloads, substitute the actual filenames and keep the three JSON files beside Engram.
+**To run locally**, replace the repository ID after `--m` with your model directory. You can also specify Engram and DSpark files manually with `--ngram` and `--draft-model`.
 
-```bash
-GG=/data/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF
-AUX=./flash-aux
-
-XINFER_V4_VRAM_MIB=30720 xinfer --m "$GG" \
-  --ngram "$AUX/engram-IQ4_NL.gguf" --ngram-cache-mib 8192 \
-  --draft-model "$AUX/dspark-3.gguf" --num-speculative-tokens 5 \
-  --temperature 0 --agent
-```
+The benchmarks below were run with DeepSeek V4.1 Flash 1017.
 
 #### DSpark-3 off
 
@@ -133,24 +102,20 @@ XINFER_V4_VRAM_MIB=30720 xinfer --m "$GG" \
 | 1,024 | 30 GB | **723.7 (+70%)** | 424.7 | 133.82 (-4.7%) | **140.38** | 96.50% | 88.45% |
 | 1,024 | 15 GB | **723.2 (+9.2%)** | 662.4 | **105.22 (+6.3%)** | 99.02 | 74.45% | 55.64% |
 
-#### Settings and benchmark notes
+[Settings and benchmark notes](docs/deepseek41.md#settings-and-benchmark-notes)
 
-Open the **Agent UI** link printed in the terminal. Keep the link private.
+---
 
-| Setting | How to use it |
-|---|---|
-| `--ngram` | Required for GGUF. Use the Engram GGUF file or a directory containing the original Engram weights. |
-| `--ngram-cache-mib` | Host RAM for Engram. `8192` gives 8 GiB, `2048` is the default and `0` disables the host row cache. |
-| `--draft-model` | Optional. Pass a matching DSpark-3 GGUF file or the official directory. The default is up to 5 proposals per step. |
-| `XINFER_V4_VRAM_MIB` | GPU memory budget for the model in MiB. `30720` gives 30 GiB, leaving room for CUDA on a 32 GiB GPU. Omit for automatic sizing. |
-| `XINFER_V4_NGRAM_GPU_CACHE_MIB` | GPU memory for Engram with one sequence. Defaults to `500` MiB within the model budget. Set to `0` to disable. |
+### Qwen4 with DFlash2
 
-**Engram warms up automatically.** The first prompt can be slow while xInfer reads from disk. A larger CPU cache can reduce repeat reads across turns. See [cache sizing](docs/deepseek41.md#engram-cache), [low-VRAM settings](docs/deepseek41.md#memory-budgets) and [official MXFP4 usage](docs/deepseek41.md#official-model).
+Start the agent on GPU 0 with Qwen4-35B-A3B-FP8 and its matching [DFlash2 draft model](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). Replace the two paths with your local checkpoint directories.
 
-**One H800 · IQ1_M · 6 experts per layer · greedy counting · 512 output tokens · prefix caching off**
+```bash
+xinfer --m /data/Qwen4-35B-A3B-FP8 --d 0 \
+  --draft-model /data/Qwen4-35B-A3B-Dflash2 --agent
+```
 
-The benchmark uses original FP8 Engram. The example above uses IQ4_NL. Percentages in parentheses compare throughput with Strata. With DSpark, xInfer counts target expert hits and Strata counts both target and draft experts. [Benchmark setup](docs/deepseek41.md#benchmarks)
-
+This draft model proposes up to seven tokens per step by default. For a single request, CUDA graphs let Qwen4 verify two, four, or seven proposals based on draft confidence. To lower the maximum, add `--num-speculative-tokens 4`. See [Speculative decoding](docs/speculative_decoding.md) for details.
 
 ---
 
@@ -210,19 +175,14 @@ Add `--kvcache-dtype` to compress KV cache and extend context length:
 
 > Tested on **V100-32G**, **A100-40G**, **Hopper-80G** and **RTX 5090**
 
-| Model | Format | Size | Decoding Speed (without MTP) |
+| Model | Format | Size | Decoding Speed |
 |---|---|---|---|
+| **[DeepSeek V4.1 Flash](#deepseek41)** | GGUF IQ1_M + FP8 Engram | [763B (MoE)](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | **75.80** tokens/s (DSpark-3 off), **149.49** tokens/s (DSpark-3 on) · **80 GB Hopper** |
 | Ministral-3-3B (**Multimodal**) | ISQ (BF16→Q4K) | 3B | **257.93** tokens/s (**Hopper**) |
 | Qwen3-VL-8B-Instruct (**Multimodal**) | Q8_0 | 8B | **112.51** tokens/s |
-| Llama-3.1-8B | ISQ (BF16→Q4K) | 8B | **133.10** tokens/s |
-| DeepSeek-R1-0528-Qwen3-8B | Q4_K_M | 8B | **161.60** tokens/s |
-| GLM-4-9B-0414 | Q4_K_M | 9B | **92.10** tokens/s |
-| QwQ-32B | Q4_K_M | 32B | **55.65** tokens/s |
-| **Qwen3-30B-A3B** | NVFP4 | **30B (MoE)** | **197.29** tokens/s (**RTX 5090**) |
-| **Qwen3-30B-A3B** | NVFP4 | **30B (MoE)** | **72.86** tokens/s (**V100, Software FP4**) |
+| **Qwen3-30B-A3B** | NVFP4 | **30B (MoE)** | **197.29** tokens/s (**RTX 5090**), **72.86** tokens/s (**V100, Software FP4**) |
 | **Qwen3-Next-80B** | AWQ | **80B (MoE)** | **90** tokens/s (**Hopper**) |
-| **Qwen3.5/3.6/3.8 27B** (**Multimodal**) | Q4_K_M/IQ4 | **27B (Dense)** | **68.88** tokens/s (**Qwen3.8 Q4_K_M, Hopper**) |
-| **Qwen3.5/3.6/3.8 27B** | FP8 | **27B (Dense)** | **52.37** tokens/s (**Qwen3.8, Hopper**) |
+| **Qwen3.5/3.6/3.8 27B** (**Multimodal**) | Q4_K_M/IQ4, FP8 | **27B (Dense)** | **68.88** tokens/s (Q4_K_M), **52.37** tokens/s (FP8) · **Qwen3.8, Hopper** |
 | **Qwen3.6-35B-A3B** (**Multimodal**) | FP8 | **35B (MoE)** | **151.84** tokens/s (**Hopper**) |
 | **Qwen4-35B-A3B-FP8** | FP8 MoE + FP8 PLE (host RAM) | **35B (3B active)** | **119.74** tokens/s (**Hopper**) |
 | **Muse-Glimmer-1.5-30B** | GGUF UD-IQ3_XXS | **30B (Dense)** | **73.38** tokens/s (**Hopper**) |
@@ -257,64 +217,10 @@ Throughput covers decode across the entire batch. [M4 benchmark setup](docs/perf
 
 ---
 
-### TurboQuant KV Cache — Run 30B+ Models on Consumer GPUs
-
-TurboQuant compresses KV cache to 2–4 bits via Walsh-Hadamard transform rotation + per-head absmax quantization. Max context tokens with `turbo4`:
-
-| Model | KV budget | BF16 | turbo4 | Gain |
-|---|---|---|---|---|
-| **Qwen3.6-35B-A3B** (NVFP4) | 7 GB (24 GB GPU) | 700k | **2.7M** | **3.9×** |
-| | 15 GB (32 GB GPU) | 1.5M | **5.8M** | **3.9×** |
-| **Qwen3.6-27B** (FP8) | 7 GB | 112k | **434k** | **3.9×** |
-| | 15 GB | 240k | **930k** | **3.9×** |
-| **Qwen3-30B-A3B** (Q4_K_M) | 7 GB | 74k | **281k** | **3.8×** |
-| | 15 GB | 160k | **602k** | **3.8×** |
-| **Gemma4-26B-A4B** (NVFP4) | 7 GB | 32k | **125k** | **3.9×** |
-| | 15 GB | 70k | **271k** | **3.9×** |
-
-> Hybrid models (Qwen3.6) have fewer full attention layers, making TurboQuant especially effective. MLA models (DeepSeek, GLM4.7 Flash) use `fp8` instead. The KV budget in the table is the theoretical maximum; actual usage can only utilize up to 90% of the KV budget (`--kv-fraction 0.9`), leaving room for runtime and batching buffers.
-
-```bash
-# 35B MoE on single 24/32 GB GPU
-xinfer --m unsloth/Qwen3.6-35B-A3B-NVFP4 --kvcache-dtype turbo4
-
-# Production precision
-xinfer --m Qwen/Qwen3.6-35B-A3B-FP8 --kvcache-dtype fp8
-
-# 27B Dense + turbo4
-xinfer --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4
-
-# 26B Gemma4 (local model, occupy more kvcache with --kv-fraction)
-xinfer --m /data/gemma-4-26B-A4B-it --agent --port 9000 --kv-fraction 0.8
-
-# 30B MoE GGUF + turbo4
-xinfer --m unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF \
-  --f Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf --kvcache-dtype turbo4
-
-# Metal/MacOS
-xinfer --m unsloth/Qwen3.5-4B-GGUF --f Qwen3.5-4B-Q4_K_M.gguf
-
-# Optional lossy Q8_0 KV cache on Metal
-xinfer --m /path/to/model.gguf --kvcache-dtype q8_0
-```
-
----
-
 ## 📘 Usage
 > For **Python installation**, running model with `python3 -m xinfer.server` 
 
 > For Docker builds, refer to [**Run xInfer in Docker →**](docs/docker.md)
-
-### Qwen4 with DFlash2
-
-Start the agent on GPU 0 with Qwen4-35B-A3B-FP8 and its matching [DFlash2 draft model](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). Replace the two paths with your local checkpoint directories.
-
-```bash
-xinfer --m /data/Qwen4-35B-A3B-FP8 --d 0 \
-  --draft-model /data/Qwen4-35B-A3B-Dflash2 --agent
-```
-
-This draft model proposes up to seven tokens per step by default. For a single request, CUDA graphs let Qwen4 verify two, four, or seven proposals based on draft confidence. To lower the maximum, add `--num-speculative-tokens 4`. See [Speculative decoding](docs/speculative_decoding.md) for details.
 
 ### Running Models
 
@@ -330,7 +236,7 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent
 # Allow up to four active requests to be batched together
 xinfer --m /data/Qwen4-35B-A3B-FP8 --agent --max-num-seqs 4
 
-xinfer --m unsloth/Qwen4-35B-A3B-GGUF --f UD-Q4_K_M
+xinfer --m unsloth/Qwen4-35B-A3B-GGUF --agent
 
 # Optional: avoid eagerly copying the PLE table into RAM; accessed pages use OS page cache
 XINFER_QWEN4_PLE_STORAGE=mmap xinfer --m /data/Qwen4-35B-A3B-FP8 --agent
@@ -421,7 +327,7 @@ xinfer --d 0,1,2,3 --m /path/to/Qwen3.5-122B-A10B-GGUF/Q3_K_M
 </details>
 
 <details>
-<summary><b>TurboQuant KV cache (2–4 bit) — see <a href="#turboquant-kv-cache--run-30b-models-on-consumer-gpus">TurboQuant section</a></b></summary>
+<summary><b>TurboQuant KV cache (2–4 bit)</b></summary>
 
 ```bash
 # turbo4: 4-bit K+V — 3.7× compression, best tradeoff
@@ -565,10 +471,10 @@ xinfer --d 2,3 --m /path/Qwen3-30B-A3B-Instruct-2507 --isq q4k --agent --port 80
 **Multinode** (tcp mode)
 ```bash
 # Server machine (192.168.1.100)
-target/release/xinfer --d 0,1 --m Qwen/... --pd-server --pd-url tcp://0.0.0.0:8100
+xinfer --d 0,1 --m Qwen/... --pd-server --pd-url tcp://0.0.0.0:8100
 
 # Client machine
-target/release/xinfer --d 0,1 --m /path/... --pd-client --pd-url tcp://192.168.1.100:8100 --agent --port 8000
+xinfer --d 0,1 --m /path/... --pd-client --pd-url tcp://192.168.1.100:8100 --agent --port 8000
 ```
 
 > Metal/macOS requires `--pd-url` (no LocalIPC support).
@@ -581,11 +487,11 @@ mkdir -p /tmp/pd-sockets
 
 # Server container
 docker run --gpus '"device=0,1"' -v /tmp/pd-sockets:/sockets ...
-target/release/xinfer --d 0,1 --m Qwen/... --pd-server --pd-url file:///sockets
+xinfer --d 0,1 --m Qwen/... --pd-server --pd-url file:///sockets
 
 # Client container
 docker run --gpus '"device=2,3"' -v /tmp/pd-sockets:/sockets ...
-target/release/xinfer --d 0,1 --m /path/... --pd-client --pd-url file:///sockets --agent --port 8000
+xinfer --d 0,1 --m /path/... --pd-client --pd-url file:///sockets --agent --port 8000
 ```
 
 </details>
@@ -645,7 +551,9 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 |---|---|
 | `--m` | Model source: HuggingFace model ID, local Safetensors directory, local GGUF file, or local folder containing GGUF files |
 | `--w` | Legacy alias for local Safetensors directory; prefer `--m <local_dir>` |
-| `--f` | Local GGUF file when used alone; remote GGUF filename when paired with `--m <model_id>` |
+| `--f` | Local GGUF file alone, or a filename, subfolder or quantization under `--m`. |
+| `--mmproj` | Vision projector GGUF name or path. Use `none` to skip. DeepSeek V4.1 runs text only. |
+| `--refresh-gguf` | Check the Hub listing even when a matching snapshot is cached. |
 | `--d` | Device IDs (e.g. `--d 0,1`) |
 | `--agent` | Start the inference API, Chat UI and token-protected agent workspace |
 | `--agent-root` | Initial workspace and optional shared executor root. Defaults to the current directory |
@@ -678,7 +586,7 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 | `--ngram-cache-mib` | Host RAM for Engram in MiB. Defaults to `2048`. |
 | `--num-speculative-tokens` | Maximum draft tokens per step for built-in MTP, DFlash2 or DSpark-3 (1–5). |
 | [`--lora NAME=SOURCE`](docs/lora.md) | Register a named PEFT adapter. Repeat for multiple adapters and select each request with `BASE:NAME`. |
-| `--draft-model` | DSpark-3 GGUF or official directory for DeepSeek V4.1. Other supported models accept a DFlash2 Hugging Face ID or local directory. |
+| `--draft-model` | DSpark-3 GGUF filename, local path or official directory for DeepSeek V4.1. Other supported models accept a DFlash2 Hugging Face ID or local directory. |
 
 ### Environment Variables
 
@@ -726,7 +634,7 @@ SM90_LOWER_PRECISION_GDN_PREFILL=1 xinfer --m Qwen/Qwen3.5-35B-A3B-FP8 --agent
 * [x] TurboQuant KV Cache (2-4 bit compression with WHT rotation)
 * [x] FP8 Models (CUDA: MoE, Dense; Metal: Dense)
 * [x] GLM 5.2 (DeepSeek V3.2 + DSA)
-* [x] DeepSeek V4.1 Flash text inference on CUDA with paged KV and expert offloading
+* [x] DeepSeek V4.1 Flash text inference on CUDA and Metal with paged KV and expert offloading
 * [ ] Additional model support (Kimi K2, etc.)
 * [x] CPU KV Cache Offloading
 * [x] Prefill-decode Disaggregation (CUDA)

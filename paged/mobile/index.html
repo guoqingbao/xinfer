@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>xInfer — Blazing-fast LLM Inference in Pure Rust</title>
-<meta name="description" content="High-performance LLM inference engine in pure Rust. No PyTorch. CUDA &amp; Metal. 197+ tok/s.">
+<meta name="description" content="High-performance LLM inference engine in pure Rust. No PyTorch. CUDA &amp; Metal. DeepSeek V4.1 Flash with DSpark-3.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><text y='20' font-size='20'>⚡</text></svg>">
 <script>
 (function(){
@@ -297,7 +297,7 @@ footer{padding:56px 0 28px;border-top:1px solid var(--c-border);position:relativ
     <p class="sdesc rv" data-i="f.desc">Everything you need for production LLM inference — without the Python baggage.</p>
     <div class="fgrid">
       <div class="fcard" data-d="0"><span class="icon">🦀</span><h3 data-i="f.1t">Zero Dependencies</h3><p data-i="f.1d">Pure Rust backend — no PyTorch, no CUDA Python bindings, no Python runtime.</p></div>
-      <div class="fcard" data-d="70"><span class="icon">⚡</span><h3 data-i="f.2t">Blazing Fast</h3><p data-i="f.2d">Flash Attention, FlashInfer, CUDA Graphs, continuous batching. Up to 197+ tok/s.</p></div>
+      <div class="fcard" data-d="70"><span class="icon">⚡</span><h3 data-i="f.2t">Blazing Fast</h3><p data-i="f.2d">DeepSeek V4.1 Flash (IQ1_M + DSpark-3) reached 149.49 tok/s on 80 GB Hopper. The reference range for consumer GPUs (15–32 GB VRAM) is 105.22–133.82 tok/s.</p></div>
       <div class="fcard" data-d="140"><span class="icon">🪶</span><h3 data-i="f.3t">Tiny Footprint</h3><p data-i="f.3d">Core scheduling &amp; attention logic in under 5,000 lines of Rust.</p></div>
       <div class="fcard" data-d="210"><span class="icon">🌍</span><h3 data-i="f.4t">Cross-Platform</h3><p data-i="f.4d">CUDA on Linux, Metal on macOS. Same binary, same API everywhere.</p></div>
       <div class="fcard" data-d="280"><span class="icon">🏭</span><h3 data-i="f.5t">Production Ready</h3><p data-i="f.5d">OpenAI &amp; Anthropic APIs, built-in Web UI, MCP tool calling, structured outputs.</p></div>
@@ -311,19 +311,18 @@ footer{padding:56px 0 28px;border-top:1px solid var(--c-border);position:relativ
   <div class="wrap">
     <p class="label rv" data-i="p.label">Performance</p>
     <h2 class="stitle rv gt" data-i="p.title">Real-World Benchmarks</h2>
-    <p class="sdesc rv" data-i="p.desc">Tested on V100, A100, Hopper H800, and RTX 5090.</p>
+    <p class="sdesc rv" data-i="p.desc">DeepSeek V4.1 Flash 1017 (IQ1_M + DSpark-3) reached 149.49 tok/s on 80 GB Hopper. Both reference rates were measured on Hopper with VRAM caps of 15 GB (105.22 tok/s) and 30 GB (133.82 tok/s).</p>
     <div class="tw rv">
       <table>
         <thead><tr><th data-i="p.m">Model</th><th data-i="p.fmt">Format</th><th data-i="p.sz">Size</th><th data-i="p.hw">Hardware</th><th data-i="p.sp">Speed</th><th data-i="p.note">Note</th></tr></thead>
         <tbody>
-          <tr><td>Qwen3-30B-A3B</td><td>NVFP4</td><td>30B MoE</td><td>RTX 5090 (SM120)</td><td><span class="sv" data-n="197.29">0</span> tok/s</td><td data-i="p.n1">HW NVFP4</td></tr>
+          <tr><td>DeepSeek V4.1 Flash</td><td>IQ1_M + FP8 Engram</td><td>763B MoE</td><td>80 GB Hopper</td><td><span class="sv" data-n="75.80">75.80</span> tok/s</td><td data-i="p.dsOff">DSpark-3 off</td></tr>
+          <tr><td>DeepSeek V4.1 Flash</td><td>IQ1_M + FP8 Engram</td><td>763B MoE</td><td>80 GB Hopper</td><td><span class="sv" data-n="149.49">149.49</span> tok/s</td><td data-i="p.dsOn">DSpark-3 on</td></tr>
+          <tr><td>Qwen3-30B-A3B</td><td>NVFP4</td><td>30B MoE</td><td>RTX 5090 (SM120)<br>V100 (SM70)</td><td><span class="sv" data-n="197.29">197.29</span> tok/s<br><span class="sv" data-n="72.86">72.86</span> tok/s</td><td><span data-i="p.n1">HW NVFP4</span><br><span data-i="p.n5">SW FP4</span></td></tr>
           <tr><td>Gemma4-26B-A4B</td><td>NVFP4</td><td>26B MoE</td><td>RTX 5090 (SM120)</td><td><span class="sv" data-n="137.23">0</span> tok/s</td><td data-i="p.n1">HW NVFP4</td></tr>
           <tr><td>Qwen3.6-35B-A3B</td><td>FP8</td><td>35B MoE</td><td>H800 (SM90)</td><td><span class="sv" data-n="120">0</span> tok/s</td><td data-i="p.n2">HW FP8</td></tr>
-          <tr><td>DeepSeek-R1-Qwen3-8B</td><td>Q4_K_M</td><td>8B</td><td>A100 (SM80)</td><td><span class="sv" data-n="161.60">0</span> tok/s</td><td>GGUF</td></tr>
-          <tr><td>Llama-3.1-8B</td><td>ISQ Q4K</td><td>8B</td><td>A100 (SM80)</td><td><span class="sv" data-n="133.10">0</span> tok/s</td><td data-i="p.n3">SW quant</td></tr>
           <tr><td>MiniMax-M2.5</td><td>NVFP4</td><td>229B MoE</td><td>H800 ×2 (SM90)</td><td><span class="sv" data-n="64.50">0</span> tok/s</td><td data-i="p.n4">SW NVFP4 (no HW)</td></tr>
-          <tr><td>Qwen3-30B-A3B</td><td>NVFP4</td><td>30B MoE</td><td>V100 (SM70)</td><td><span class="sv" data-n="72.86">0</span> tok/s</td><td data-i="p.n5">SW FP4</td></tr>
-          <tr><td>Qwen3.6-27B</td><td>FP8</td><td>27B Dense</td><td>H800 (SM90)</td><td><span class="sv" data-n="52.2">0</span> tok/s</td><td data-i="p.n2">HW FP8</td></tr>
+          <tr><td>Qwen3.5/3.6/3.8 27B (VL)</td><td>Q4_K_M/IQ4, FP8</td><td>27B Dense</td><td>Hopper (SM90)</td><td>Q4_K_M · <span class="sv" data-n="68.88">68.88</span> tok/s<br>FP8 · <span class="sv" data-n="52.37">52.37</span> tok/s</td><td>Qwen3.8</td></tr>
         </tbody>
       </table>
     </div>
@@ -336,10 +335,10 @@ footer{padding:56px 0 28px;border-top:1px solid var(--c-border);position:relativ
   <div class="wrap">
     <p class="label rv" data-i="m.label">Models</p>
     <h2 class="stitle rv gt" data-i="m.title">Supported Models &amp; Formats</h2>
-    <p class="sdesc rv" data-i="m.desc">From 3B to 397B — dense, MoE, and multimodal architectures.</p>
+    <p class="sdesc rv" data-i="m.desc">From 3B to 763B — dense, MoE, and multimodal architectures.</p>
     <div class="badges rv">
       <span class="bdg hi">LLaMA 4</span><span class="bdg">Qwen3</span><span class="bdg">Qwen3.5</span><span class="bdg">Qwen3.6</span>
-      <span class="bdg">DeepSeek V3</span><span class="bdg">DeepSeek R1</span><span class="bdg">Gemma 3</span><span class="bdg hi">Gemma 4</span>
+      <span class="bdg hi">DeepSeek V4.1 Flash</span><span class="bdg">DeepSeek V3</span><span class="bdg">DeepSeek R1</span><span class="bdg">Gemma 3</span><span class="bdg hi">Gemma 4</span>
       <span class="bdg">GLM4</span><span class="bdg">GLM4.7 Flash</span><span class="bdg">Phi4</span><span class="bdg">Mistral 3 VL</span><span class="bdg">MiniMax M2.5</span>
     </div>
     <p class="fl rv" data-i="m.fmts">Supported Formats</p>
@@ -451,6 +450,10 @@ footer{padding:56px 0 28px;border-top:1px solid var(--c-border);position:relativ
       </div>
     </div>
     <h3 style="margin:36px 0 14px;font-size:1.05rem" class="rv" data-i="i.run">Run Examples</h3>
+    <div class="cb rv" data-cp="xinfer --m ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF">
+      <div class="cb-h"><div class="cb-dots"><i></i><i></i><i></i></div><span class="cb-t">DeepSeek V4.1 Flash 1214</span><button class="cpb" data-i="cp">Copy</button></div>
+      <div class="cb-b"><pre><span class="t-c">xinfer</span> <span class="t-f">--m</span> <span class="t-s">ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF</span></pre></div>
+    </div>
     <div class="cb rv">
       <div class="cb-h"><div class="cb-dots"><i></i><i></i><i></i></div><span class="cb-t">bash</span><button class="cpb" data-i="cp">Copy</button></div>
       <div class="cb-b"><pre><span class="t-x" data-i="i.e1"># HuggingFace model with Web UI</span>
@@ -492,6 +495,7 @@ footer{padding:56px 0 28px;border-top:1px solid var(--c-border);position:relativ
     <div class="dogrid rv">
       <a href="https://github.com/guoqingbao/xinfer/blob/main/docs/get_started.md" target="_blank" class="dolink"><span data-i="do.1">Get Started</span></a>
       <a href="https://github.com/guoqingbao/xinfer/blob/main/docs/docker.md" target="_blank" class="dolink"><span data-i="do.2">Docker</span></a>
+      <a href="https://github.com/guoqingbao/xinfer/blob/main/docs/deepseek41.md" target="_blank" class="dolink"><span>DeepSeek V4.1 Flash</span></a>
       <a href="https://github.com/guoqingbao/xinfer/blob/main/docs/performance.md" target="_blank" class="dolink"><span data-i="do.3">Performance</span></a>
       <a href="https://github.com/guoqingbao/xinfer/blob/main/docs/prefix-cache.md" target="_blank" class="dolink"><span data-i="do.4">Prefix Cache</span></a>
       <a href="https://github.com/guoqingbao/xinfer/blob/main/docs/multimodal.md" target="_blank" class="dolink"><span data-i="do.5">Multimodal</span></a>
@@ -541,17 +545,18 @@ en:{
 'f.label':'Features','f.title':'Built for Speed & Simplicity',
 'f.desc':'Everything you need for production LLM inference — without the Python baggage.',
 'f.1t':'Zero Dependencies','f.1d':'Pure Rust backend — no PyTorch, no CUDA Python bindings, no Python runtime.',
-'f.2t':'Blazing Fast','f.2d':'Flash Attention, FlashInfer, CUDA Graphs, continuous batching. Up to 197+ tok/s.',
+'f.2t':'Blazing Fast','f.2d':'DeepSeek V4.1 Flash (IQ1_M + DSpark-3) reached 149.49 tok/s on 80 GB Hopper. The reference range for consumer GPUs (15–32 GB VRAM) is 105.22–133.82 tok/s.',
 'f.3t':'Tiny Footprint','f.3d':'Core scheduling & attention logic in under 5,000 lines of Rust.',
 'f.4t':'Cross-Platform','f.4d':'CUDA on Linux, Metal on macOS. Same binary, same API everywhere.',
 'f.5t':'Production Ready','f.5d':'OpenAI & Anthropic APIs, built-in Web UI, MCP tool calling, structured outputs.',
 'f.6t':'KV Compression','f.6d':'TurboQuant 2–4 bit KV cache extends context up to 4.3× with minimal quality loss.',
-'p.label':'Performance','p.title':'Real-World Benchmarks','p.desc':'Tested on V100, A100, Hopper H800, and RTX 5090.',
+'p.label':'Performance','p.title':'Real-World Benchmarks','p.desc':'DeepSeek V4.1 Flash 1017 (IQ1_M + DSpark-3) reached 149.49 tok/s on 80 GB Hopper. Both reference rates were measured on Hopper with VRAM caps of 15 GB (105.22 tok/s) and 30 GB (133.82 tok/s).',
+'p.dsOff':'DSpark-3 off','p.dsOn':'DSpark-3 on',
 'p.m':'Model','p.fmt':'Format','p.sz':'Size','p.hw':'Hardware','p.sp':'Speed','p.note':'Note',
 'p.n1':'HW NVFP4','p.n2':'HW FP8','p.n3':'SW quant','p.n4':'SW NVFP4 (no HW)','p.n5':'SW FP4',
 'p.fn':'* HW = hardware-accelerated. Hopper (SM90) supports HW FP8 but not HW NVFP4. Blackwell SM100 (B100/B200); SM120 (RTX 5090/RTX PRO 6000). Both support HW FP8 and NVFP4.',
 'm.label':'Models','m.title':'Supported Models & Formats',
-'m.desc':'From 3B to 397B — dense, MoE, and multimodal architectures.','m.fmts':'Supported Formats',
+'m.desc':'From 3B to 763B — dense, MoE, and multimodal architectures.','m.fmts':'Supported Formats',
 'i.label':'Quick Start','i.title':'Install & Run','i.desc':'Get up and running in minutes.',
 'i.t1':'One-line install','i.t2':'npm','i.t3':'Build from source','i.t4':'Python wheel','i.t5':'Docker','i.rec':'recommended',
 'i.pre':'# Prerequisites: Rust, CUDA Toolkit (or Metal Xcode CLI)','i.pw':'# Build Python wheel from source','i.pi':'# Install the wheel',
@@ -579,17 +584,18 @@ cn:{
 'f.label':'功能特性','f.title':'为速度与简洁而生',
 'f.desc':'生产级 LLM 推理所需的一切 — 无需 Python 依赖。',
 'f.1t':'零依赖','f.1d':'纯 Rust 后端 — 无需 PyTorch、CUDA Python 绑定或 Python 运行时。',
-'f.2t':'极速推理','f.2d':'Flash Attention、FlashInfer、CUDA Graphs、连续批处理。197+ tok/s。',
+'f.2t':'极速推理','f.2d':'DeepSeek V4.1 Flash（IQ1_M + DSpark-3）在 80 GB Hopper 上解码达 149.49 tok/s。消费级 GPU（显存 15–32 GB）参考值为 105.22–133.82 tok/s。',
 'f.3t':'轻量核心','f.3d':'核心调度与注意力逻辑不足 5,000 行 Rust 代码。',
 'f.4t':'跨平台','f.4d':'Linux 上 CUDA，macOS 上 Metal。同一二进制，同一 API。',
 'f.5t':'生产就绪','f.5d':'OpenAI/Anthropic API、内置 Web UI、MCP 工具、结构化输出。',
 'f.6t':'KV 压缩','f.6d':'TurboQuant 2–4 bit KV 缓存，上下文扩展最高 4.3 倍。',
-'p.label':'性能','p.title':'真实基准测试','p.desc':'在 V100、A100、Hopper H800 和 RTX 5090 上测试。',
+'p.label':'性能','p.title':'真实基准测试','p.desc':'DeepSeek V4.1 Flash 1017（IQ1_M + DSpark-3）在 80 GB Hopper 上的解码速度为 149.49 tok/s。两项参考值均来自 Hopper 显存预算测试，15 GB 为 105.22 tok/s，30 GB 为 133.82 tok/s。',
+'p.dsOff':'关闭 DSpark-3','p.dsOn':'开启 DSpark-3',
 'p.m':'模型','p.fmt':'格式','p.sz':'大小','p.hw':'硬件','p.sp':'速度','p.note':'说明',
 'p.n1':'硬件 NVFP4','p.n2':'硬件 FP8','p.n3':'软件量化','p.n4':'软件 NVFP4 (无硬件加速)','p.n5':'软件 FP4',
 'p.fn':'* HW = 硬件加速。Hopper (SM90) 支持硬件 FP8 但不支持硬件 NVFP4。Blackwell SM100（B100/B200）；SM120（RTX 5090/RTX PRO 6000）。两者均支持硬件 FP8 和 NVFP4。',
 'm.label':'模型','m.title':'支持的模型与格式',
-'m.desc':'从 3B 到 397B — 稠密、MoE 和多模态架构。','m.fmts':'支持的格式',
+'m.desc':'从 3B 到 763B — 稠密、MoE 和多模态架构。','m.fmts':'支持的格式',
 'i.label':'快速开始','i.title':'安装与运行','i.desc':'几分钟内即可运行。',
 'i.t1':'一行安装','i.t2':'npm','i.t3':'源码编译','i.t4':'Python wheel','i.t5':'Docker','i.rec':'推荐',
 'i.pre':'# 前置条件: Rust, CUDA Toolkit (或 Metal Xcode CLI)','i.pw':'# 从源码构建 Python wheel','i.pi':'# 安装 wheel',
@@ -663,7 +669,7 @@ document.querySelectorAll('.cb').forEach(function(bl){
 });
 
 /* ═══ Download cards ═══ */
-var XINFER_VER='0.14.11';
+var XINFER_VER='0.14.12';
 var DL='https://github.com/guoqingbao/xinfer/releases/download/v'+XINFER_VER+'/';
 var archs=[
   {sm:'sm70',n:'70',name:'SM70',gpu:'V100',cuda:'CUDA 12.6',arch:'x64',d:0},

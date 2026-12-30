@@ -189,7 +189,6 @@ fn dflash_stats_state() -> &'static Mutex<WindowedAcceptanceStats> {
 }
 
 /// Block drafts predict from the last committed token, with one bonus token.
-#[cfg(feature = "cuda")]
 pub(crate) fn record_block_step(proposed: usize, accepted: usize) {
     mtp_stats_state()
         .lock()

@@ -42,7 +42,14 @@ impl Inventory {
                 .weight_file
                 .as_ref()
                 .or(c.weight_path.as_ref())
-                .and_then(|p| fs::canonicalize(p).ok()),
+                .and_then(|p| {
+                    // HF snapshot symlinks carry the shard family name.
+                    if c.gguf_paths.is_some() {
+                        std::path::absolute(p).ok()
+                    } else {
+                        fs::canonicalize(p).ok()
+                    }
+                }),
             repo: c.model_id.clone(),
             draft: draft.filter(|name| !name.is_empty()),
             dspark_tokens,

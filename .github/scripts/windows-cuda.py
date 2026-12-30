@@ -64,22 +64,35 @@ def install():
             print(ROOT / sub, file=env)
 
 
+def report(archive):
+    checksum = sha256(archive)
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+        print(f"SHA256 of `{archive.name}` is `{checksum}`", file=summary)
+
+
 def package():
     version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
     sm = os.environ["CUDA_COMPUTE_CAP"]
     archive = Path("dist") / f"xinfer-{version}-windows-x64-sm{sm}.zip"
     archive.parent.mkdir(exist_ok=True)
+    runtime = archive.with_name(f"xinfer-cuda-{CUDA}-windows-x64.zip")
+    libs = ROOT / "bin/x64"
+    # All SM builds use the same pinned redistributables. Include the hashes
+    # so upgrades can reuse the DLLs from older, self-contained installations.
+    manifest = {"archive": runtime.name, "dlls": {dll: sha256(libs / dll) for dll in RUNTIME}}
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
         z.write(Path(os.environ["CARGO_TARGET_DIR"]) / "release/xinfer.exe", "xinfer.exe")
-        for dll in RUNTIME:
-            z.write(ROOT / "bin/x64" / dll, dll)
-        z.write(ROOT / "LICENSE", "CUDA-LICENSE.txt")
+        z.writestr("cuda-runtime.json", json.dumps(manifest, indent=2))
         z.write("LICENSE.txt")
         z.writestr("build.txt", f"xInfer {version} ({os.environ['GITHUB_SHA']})\n"
                    f"CUDA {CUDA}, SM {sm}, features {os.environ['FEATURES']}\n")
-    checksum = sha256(archive)
-    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-        print(f"SHA256 of `{archive.name}` is `{checksum}`", file=summary)
+    report(archive)
+    if os.environ.get("PACKAGE_CUDA", "").lower() == "true":
+        with zipfile.ZipFile(runtime, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+            for dll in RUNTIME:
+                z.write(libs / dll, dll)
+            z.write(ROOT / "LICENSE", "CUDA-LICENSE.txt")
+        report(runtime)
 
 
 if __name__ == "__main__":

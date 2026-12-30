@@ -3,7 +3,7 @@
 Start xInfer from a trusted project directory or specify one with `--agent-root`. The workspace is intended for one trusted operator. Use a dedicated unprivileged account or an isolated container with only the needed project mounted.
 
 ```bash
-./target/release/xinfer --m /data/Qwen4-35B-A3B-FP8 \
+xinfer --m /data/Qwen4-35B-A3B-FP8 \
   --agent --agent-root /path/to/project
 ```
 
@@ -24,7 +24,7 @@ The agent calls the API from the server. Chat UI calls it from the browser, so r
 
 ## Managing the server
 
-Open **Settings → Inference server** to restart or stop the server. Confirm the action after active requests and agent turns finish. Restart reloads the current model and retains the API address, workspace, history and login. Executor sharing ends at shutdown. **Stop** closes all three listeners. Start xInfer from the terminal to bring them back.
+Open **Settings → Inference server** to restart or stop the server. Confirm the action after active requests and agent turns finish. Restart reloads the current model and retains the API address, workspace, history and login. The native CLI also reuses the GGUF quantization, Engram, draft model and vision projector selections with the original launch settings. Restarting from Settings requires no terminal input. Executor sharing ends at shutdown. **Stop** closes all three listeners. Start xInfer from the terminal to bring them back.
 
 **LoRA** appears beside the message box when [adapters are loaded](lora.md). Choose an adapter by name or select **Base model**. Each session remembers its own choice. New sessions start on the base model. The choice is locked during a turn, including tool calls and summaries. If a saved adapter is unavailable, select another adapter or the base before sending. Switching base models clears the previous model’s LoRA launch options.
 

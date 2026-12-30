@@ -48,18 +48,24 @@ jobs:
           rustc -Vv
           cargo build --locked --release --bin xinfer --features "%FEATURES%" || exit /b 1
           dumpbin /dependents "%CARGO_TARGET_DIR%\release\xinfer.exe" || exit /b 1
-      - name: Package xInfer with CUDA runtime libraries
+      - name: Package CLI and shared CUDA runtime
+        env:
+          # Also produce the runtime for a single-target manual build.
+          PACKAGE_CUDA: ${{ strategy.job-index == 0 }}
         run: python .github/scripts/windows-cuda.py package
-      - name: Verify the packaged CLI without the CUDA toolkit on PATH
-        run: |
-          Expand-Archive -Path dist/*.zip -DestinationPath "$env:RUNNER_TEMP/xinfer"
-          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
-          & "$env:RUNNER_TEMP/xinfer/xinfer.exe" --version
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & "$env:RUNNER_TEMP/xinfer/xinfer.exe" --help | Out-Null
+      - name: Test installer with installed libraries and shared runtime
+        shell: powershell
+        run: ./.github/scripts/test-windows-install.ps1
       - uses: actions/upload-artifact@v7
         with:
           name: xinfer-build-windows-x64-sm${{ matrix.sm }}
-          path: dist/*.zip
+          path: dist/*-windows-x64-sm*.zip
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@v7
+        if: strategy.job-index == 0
+        with:
+          name: xinfer-build-windows-cuda
+          path: dist/xinfer-cuda-*-windows-x64.zip
           if-no-files-found: error
           compression-level: 0

@@ -148,7 +148,6 @@ impl ModelRunner {
     ///   5. On partial rejection: roll back GDN state to the accepted token boundary
     ///   6. Greedy-accept matching prefix; take bonus token at first mismatch
     pub fn run_mtp_decode(&self, seqs: Seqs) -> Result<Vec<Vec<u32>>> {
-        #[cfg(feature = "cuda")]
         if let Model::DeepSeekV4(model) = self.model() {
             let row = match &seqs {
                 Seqs::DecodeVec(rows) if rows.len() == 1 => Some(rows[0].clone()),

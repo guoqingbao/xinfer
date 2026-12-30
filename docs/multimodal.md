@@ -5,7 +5,7 @@ This project supports vision-language models (Qwen3-VL dense/MoE, Gemma3, Mistra
 ## Starting servers
 - Qwen3-VL (CUDA):  
   ```bash
-  target/release/xinfer --m Qwen/Qwen3-VL-8B-Instruct --ui-server
+  xinfer --m Qwen/Qwen3-VL-8B-Instruct --ui-server
   ```
 - Gemma3 (vision, No Flash attention support):  
   ```bash
@@ -13,7 +13,7 @@ This project supports vision-language models (Qwen3-VL dense/MoE, Gemma3, Mistra
   ```
 - Mistral3-VL (vision):  
   ```bash
-  target/release/xinfer --m mistralai/Ministral-3-8B-Reasoning --ui-server
+  xinfer --m mistralai/Ministral-3-8B-Reasoning --ui-server
   ```
 
 ## Request payloads (OpenAI-compatible)

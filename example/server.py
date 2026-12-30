@@ -19,9 +19,13 @@ def parse_args(argv=None):
         default=None,
         help="server port (alias: --p)",
     )
-    parser.add_argument("--m", help="huggingface model id", type=str, default=None)
+    parser.add_argument("--m", help="Hugging Face model ID, local directory or GGUF file", type=str, default=None)
     parser.add_argument("--w", help="safetensor weight path", type=str, default=None)
-    parser.add_argument("--f", help="gguf file path or gguf file name when model_id is given", type=str, default=None)
+    parser.add_argument("--f", help="GGUF filename, subfolder or quantization under --m, or a local GGUF path")
+    parser.add_argument("--ngram", help="DeepSeek Engram GGUF filename, local path or checkpoint directory")
+    parser.add_argument("--ngram-cache-mib", type=int, help="Engram cache size in MiB (0 disables the cache)")
+    parser.add_argument("--mmproj", help="Vision projector GGUF filename or path, or none to skip")
+    parser.add_argument("--refresh-gguf", action="store_true", help="Refresh the cached GGUF file listing")
     parser.add_argument("--dtype", choices=["f16", "bf16", "f32"], default="bf16")
     parser.add_argument("--max-num-seqs", type=int, default=2)
     parser.add_argument("--max-model-len", type=int, default=None)
@@ -66,7 +70,7 @@ def parse_args(argv=None):
         "--draft-model",
         type=str,
         default=None,
-        help="external DFlash/DFlash2 draft model (HuggingFace id or local path)",
+        help="DFlash/DFlash2 model ID or path, or a DSpark GGUF filename or path",
     )
 
     parser.add_argument(
@@ -80,6 +84,8 @@ def parse_args(argv=None):
                         help="Use the base model if any selected adapter is unknown")
 
     args = parser.parse_args(argv)
+    if args.ngram_cache_mib is not None and args.ngram_cache_mib < 0:
+        parser.error("--ngram-cache-mib must be nonnegative")
     adapters = {}
     for spec in args.lora or ():
         name, _, source = spec.partition("=")
@@ -188,6 +194,18 @@ def run_server(args, control=None):
         lora_admin_dir=args.lora_admin_dir,
         lora_allow_base_fallback=args.lora_allow_base_fallback,
     )
+
+    if args.ngram_cache_mib is not None:
+        os.environ["XINFER_V4_NGRAM_CACHE_MIB"] = str(args.ngram_cache_mib)
+
+    # The Rust selector reads the terminal directly, even when multiprocessing
+    # replaces sys.stdin. Resolve after connecting the supervisor for restart replay.
+    try:
+        cfg._prepare_server_model(
+            ngram=args.ngram, mmproj=args.mmproj, refresh_gguf=args.refresh_gguf, agent=args.agent,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
 
     engine = Engine(cfg, args.dtype)
 

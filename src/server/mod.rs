@@ -11,6 +11,7 @@ use crate::server::streaming::Streamer;
 use crate::transfer::PdRole;
 use crate::utils::chat_template::Message;
 use crate::utils::config::{EngineConfig, SamplingParams};
+use crate::utils::downloader::selection::Request;
 use crate::utils::guidance::GuidanceTokens;
 use crate::utils::image::{
     compute_tokens_per_image, get_tensor_raw_data, load_image_from_base64, load_image_from_url,
@@ -750,8 +751,15 @@ pub struct Args {
     #[arg(long = "m")]
     pub model_id: Option<String>,
 
-    /// Engram for a DeepSeek V4.1 GGUF model. Supply the official directory, an extracted
-    /// Engram directory or an IQ4_NL/Q8_0 GGUF with adjacent tokenizer and config.
+    /// List current Hub GGUF choices even when a complete selection is cached.
+    #[arg(long)]
+    pub refresh_gguf: bool,
+
+    /// GGUF vision projector filename or local path. Use none for text only.
+    #[arg(long, value_name = "FILE")]
+    pub mmproj: Option<String>,
+
+    /// DeepSeek V4.1 Engram GGUF filename, local path or checkpoint directory.
     #[arg(long, value_name = "PATH")]
     pub ngram: Option<String>,
 
@@ -764,7 +772,7 @@ pub struct Args {
     #[arg(long = "w")]
     pub weight_path: Option<String>,
 
-    /// GGUF file path, or GGUF file name when --m is a Hugging Face repo id.
+    /// GGUF filename, subfolder or quantization under --m, or a standalone local GGUF path.
     #[arg(long = "f")]
     pub weight_file: Option<String>,
 
@@ -952,7 +960,7 @@ pub struct Args {
     #[arg(long, default_value = None)]
     pub num_speculative_tokens: Option<usize>,
 
-    /// DFlash2 model (HF id or directory) or a local DSpark-3 GGUF or checkpoint directory.
+    /// DFlash2 model (HF id or directory) or a DSpark-3 GGUF filename, local path or checkpoint directory.
     /// DeepSeek V4.1 uses its original DSpark weights when only the token count is set.
     #[arg(long, default_value = None)]
     pub draft_model: Option<String>,
@@ -980,39 +988,125 @@ pub struct Args {
 }
 
 impl Args {
-    pub fn normalize_model_args(&mut self) -> Result<()> {
-        normalize_model_source(
+    /// Select and materialize files once, before spawning any workers.
+    pub fn prepare_model_args(&mut self) -> Result<Option<crate::utils::downloader::ModelPaths>> {
+        let paths = prepare_server_model(
             &mut self.model_id,
             &mut self.weight_path,
             &mut self.weight_file,
+            &mut self.draft_model,
+            self.agent,
+            Request {
+                engram: self.ngram.as_deref(),
+                speculative: self.num_speculative_tokens.is_some_and(|n| n > 0),
+                vision: self.mmproj.as_deref(),
+                refresh: self.refresh_gguf,
+                token: self.hf_token.clone(),
+                token_path: self.hf_token_path.clone(),
+                ..Default::default()
+            },
         )?;
-        if let Some(dir) = self.ngram.take() {
-            let source = self
-                .weight_file
-                .as_ref()
-                .or(self.weight_path.as_ref())
-                .ok_or_else(|| {
-                    candle_core::Error::msg(
-                        "--ngram requires a local GGUF file or directory with --m",
-                    )
-                })?;
-            // Preserve the shard filename when it is a symlink.
-            let path = std::path::absolute(source)?;
-            let aux = std::path::absolute(&dir)?;
-            if self.model_id.is_some()
-                || (aux.is_file() && !has_gguf_extension(&aux))
-                || !crate::models::deepseek4::is_checkpoint(&aux)
-                || (!has_gguf_extension(&path) && !crate::utils::contains_gguf(&path))
-            {
-                candle_core::bail!(
-                    "Expected --m <GGUF backbone> --ngram <Engram directory or GGUF>. Put config.json and tokenizer files next to the Engram GGUF."
-                );
-            }
-            self.weight_file = Some(path.to_string_lossy().into_owned());
-            self.weight_path = Some(aux.to_string_lossy().into_owned());
-        }
-        Ok(())
+        self.ngram = None;
+        Ok(paths)
     }
+
+    pub fn normalize_model_args(&mut self) -> Result<()> {
+        normalize_server_paths(
+            &mut self.model_id,
+            &mut self.weight_path,
+            &mut self.weight_file,
+            self.ngram.take().as_deref(),
+        )
+    }
+}
+
+/// Shared by the CLI and the Python server worker. Embedded engines never prompt.
+pub(crate) fn prepare_server_model(
+    model_id: &mut Option<String>,
+    weight_path: &mut Option<String>,
+    weight_file: &mut Option<String>,
+    draft_model: &mut Option<String>,
+    agent: bool,
+    options: Request<'_>,
+) -> Result<Option<crate::utils::downloader::ModelPaths>> {
+    if model_id.is_some() && weight_path.is_some() {
+        candle_core::bail!("Use either --m <model> or legacy --w <local_dir>, not both.");
+    }
+    let source = model_id
+        .as_ref()
+        .or(weight_path.as_ref())
+        .or(weight_file.as_ref())
+        .ok_or_else(|| candle_core::Error::msg("Supply --m <model> or --f <local.gguf>"))?;
+    let single = model_id.is_none() && weight_path.is_none();
+    if weight_path.is_some() && !Path::new(source).is_dir() {
+        candle_core::bail!("Local directory not found: {source}");
+    }
+    if single && !Path::new(source).is_file() {
+        candle_core::bail!("Local GGUF file not found: {source}");
+    }
+    let selected = Request {
+        source,
+        selector: if single { None } else { weight_file.as_deref() },
+        draft: draft_model.as_deref(),
+        interactive: true,
+        native_loader: true,
+        ..options
+    }
+    .resolve()
+    .map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
+    let Some(selected) = selected else {
+        normalize_server_paths(model_id, weight_path, weight_file, options.engram)?;
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    if agent {
+        crate::agent::control::GgufSelection {
+            file: (!single && !Path::new(source).is_file()).then_some(selected.selector),
+            engram: selected.engram.clone(),
+            draft: selected.draft.clone(),
+            vision: selected.paths.auxiliary_filenames.first().cloned(),
+        }
+        .remember();
+    }
+    if Path::new(source).exists() {
+        *model_id = None;
+    }
+    *weight_file = Some(selected.primary.to_string_lossy().into_owned());
+    *weight_path = selected.engram.map(|p| p.to_string_lossy().into_owned());
+    if let Some(path) = selected.draft {
+        *draft_model = Some(path.to_string_lossy().into_owned());
+    }
+    Ok(Some(selected.paths))
+}
+
+fn normalize_server_paths(
+    model_id: &mut Option<String>,
+    weight_path: &mut Option<String>,
+    weight_file: &mut Option<String>,
+    ngram: Option<&str>,
+) -> Result<()> {
+    normalize_model_source(model_id, weight_path, weight_file)?;
+    if let Some(dir) = ngram {
+        let source = weight_file
+            .as_ref()
+            .or(weight_path.as_ref())
+            .ok_or_else(|| {
+                candle_core::Error::msg("--ngram requires a local GGUF file or directory with --m")
+            })?;
+        // Preserve the shard filename when it is a symlink.
+        let path = std::path::absolute(source)?;
+        let aux = std::path::absolute(dir)?;
+        if model_id.is_some()
+            || (aux.is_file() && !has_gguf_extension(&aux))
+            || !crate::models::deepseek4::is_checkpoint(&aux)
+            || (!has_gguf_extension(&path) && !crate::utils::contains_gguf(&path))
+        {
+            candle_core::bail!("Expected --m <GGUF backbone> --ngram <Engram directory or GGUF>.");
+        }
+        *weight_file = Some(path.to_string_lossy().into_owned());
+        *weight_path = Some(aux.to_string_lossy().into_owned());
+    }
+    Ok(())
 }
 
 /// Keep local paths distinct from repository IDs in the API and agent catalog.
@@ -1031,11 +1125,8 @@ pub(crate) fn normalize_model_source(
     if !path.exists() {
         return Ok(());
     }
-    if weight_file.is_some() {
-        candle_core::bail!(
-            "--m <repo_id> --f <file.gguf> is for remote GGUF repositories. \
-             For local GGUF files, use --m <path/to/model.gguf> or --f <path/to/model.gguf>."
-        );
+    if weight_file.is_some() && !path.is_dir() {
+        candle_core::bail!("Use --f with a repository or directory, or --m <local.gguf> alone.");
     }
     if path.is_dir() || crate::utils::downloader::is_ferm_v51(path) {
         *weight_path = model_id.take();

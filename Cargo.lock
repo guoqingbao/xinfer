@@ -182,7 +182,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "attention-rs"
 version = "0.7.1"
-source = "git+https://github.com/guoqingbao/attention.rs.git?rev=55ba25e#55ba25e558a9daf81cbb98000e5ec896e70334ee"
+source = "git+https://github.com/guoqingbao/attention.rs.git?rev=7d0c4fb#7d0c4fb13b5319fe56b1525d05f15b09790478d1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2697,7 +2697,7 @@ dependencies = [
 [[package]]
 name = "kernels"
 version = "0.7.1"
-source = "git+https://github.com/guoqingbao/attention.rs.git?rev=55ba25e#55ba25e558a9daf81cbb98000e5ec896e70334ee"
+source = "git+https://github.com/guoqingbao/attention.rs.git?rev=7d0c4fb#7d0c4fb13b5319fe56b1525d05f15b09790478d1"
 dependencies = [
  "anyhow",
  "cudaforge",
@@ -3007,7 +3007,7 @@ dependencies = [
 [[package]]
 name = "metal-kernels"
 version = "0.2.6"
-source = "git+https://github.com/guoqingbao/attention.rs.git?rev=55ba25e#55ba25e558a9daf81cbb98000e5ec896e70334ee"
+source = "git+https://github.com/guoqingbao/attention.rs.git?rev=7d0c4fb#7d0c4fb13b5319fe56b1525d05f15b09790478d1"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -6382,7 +6382,7 @@ dependencies = [
 
 [[package]]
 name = "xinfer"
-version = "0.14.11"
+version = "0.14.12"
 dependencies = [
  "ahash",
  "akin",
@@ -6409,6 +6409,7 @@ dependencies = [
  "hf-hub",
  "image",
  "indicatif",
+ "inquire",
  "interprocess",
  "itertools 0.13.0",
  "jiff",

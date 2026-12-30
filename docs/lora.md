@@ -124,7 +124,7 @@ cargo test --release --locked --features metal --test batch_inference mixed_lora
 For a 4B Agent on Metal, point `--m` at the directory containing `Qwen3.5-4B-Q3_K_M.gguf` from `unsloth/Qwen3.5-4B-GGUF`. Set `LAN_IP` to the address of a trusted network interface. Choose an adapter per Agent session or use a composite API model ID such as `Qwen3.5-4B:Terse`.
 
 ```sh
-./target/release/xinfer --m /data/Qwen3.5-4B --agent \
+xinfer --m /data/Qwen3.5-4B --agent \
   --agent-bind "$LAN_IP" --server "$LAN_IP:8000" \
   --max-model-len 16384 --max-num-seqs 2 \
   --lora Terse=tenet-lab/Tenet-Qwen3.5-4B-Terse-Unslop-v4-LoRA \

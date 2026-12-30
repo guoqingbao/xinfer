@@ -6,7 +6,7 @@ Use a disposable working directory and a dedicated unprivileged account. These t
 export AGENT_TEST_ROOT="$(mktemp -d)"
 tests/agent/fixture.sh "$AGENT_TEST_ROOT/browser-app"
 tests/agent/fixture.sh "$AGENT_TEST_ROOT/ledger-app"
-./target/release/xinfer --agent --agent-bind 127.0.0.1 --agent-root "$AGENT_TEST_ROOT" \
+xinfer --agent --agent-bind 127.0.0.1 --agent-root "$AGENT_TEST_ROOT" \
   --agent-data "$(mktemp -d)" --server 127.0.0.1:19100 \
   --m /data/Qwen4-35B-A3B-FP8 --max-num-seqs 6 --kv-fraction 0.55
 ```

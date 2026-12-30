@@ -159,6 +159,7 @@ fn gguf_value_u32(v: &candle_core::quantized::gguf_file::Value) -> Option<u32> {
 
 pub(crate) fn canonical_gguf_arch(arch: &str) -> String {
     match arch {
+        "deepseek41" => "DeepseekV41ForCausalLM".to_string(),
         "qwen4exp" => "Qwen4ExpForCausalLM".to_string(),
         "qwen35" => "Qwen3_5ForConditionalGeneration".to_string(),
         "qwen35moe" => "Qwen3_5MoeForConditionalGeneration".to_string(),
@@ -206,7 +207,7 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
                 .and_then(|v| v.to_vec())
                 .ok()
                 .and_then(|arr| arr.first().and_then(gguf_value_u32));
-            if matches!(arch.as_str(), "qwen35moe" | "qwen4exp") {
+            if matches!(arch.as_str(), "qwen35moe" | "qwen4exp" | "deepseek41") {
                 Ok(0) // All decoder layers use MoE.
             } else if let Some(first) = per_layer {
                 Ok(first as usize)
@@ -840,6 +841,12 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
         expert_dtype: None,
     };
 
+    if arch == "deepseek41" {
+        // The metadata-only first shard has no output tensors.
+        cfg.tie_word_embeddings = Some(false);
+        cfg.max_model_len = None;
+        cfg.sliding_window = _gguf_sliding_window;
+    }
     if arch == "muse-glimmer" {
         cfg.attention_bias = Some(false);
         cfg.sliding_window = _gguf_sliding_window;
@@ -1674,8 +1681,11 @@ pub fn init_config_tokenizer(
         econfig.weight_path.clone(),
         econfig.weight_file.clone(),
     );
-    let (model_pathes, is_gguf) =
-        loader.prepare_model_weights(econfig.hf_token.clone(), econfig.hf_token_path.clone())?;
+    let (model_pathes, is_gguf) = if let Some(paths) = &econfig.gguf_paths {
+        (paths.clone(), true)
+    } else {
+        loader.prepare_model_weights(econfig.hf_token.clone(), econfig.hf_token_path.clone())?
+    };
     if !is_gguf {
         let config_path = model_pathes.get_config_filename();
         let mut config: Config = if model_pathes.is_neutrino2() {
@@ -2141,10 +2151,21 @@ pub fn init_config_tokenizer(
             ))
         })?;
 
-        let config = {
-            let mut file = std::fs::File::open(&model_pathes.get_weight_filenames()[0]).unwrap();
-            let content = candle_core::quantized::gguf_file::Content::read(&mut file).unwrap();
-            let mut config = config_from_gguf(&content, &mut file)?;
+        let mut file = std::io::BufReader::new(std::fs::File::open(&model_pathes.filenames[0])?);
+        let content = candle_core::quantized::gguf_file::Content::read(&mut file)?;
+        let mut config = config_from_gguf(&content, &mut file)?;
+        let deepseek = content
+            .metadata
+            .get("general.architecture")
+            .is_some_and(|value| value.to_string().is_ok_and(|name| name == "deepseek41"));
+        if deepseek != model_pathes.deepseek_engram.is_some() {
+            candle_core::bail!(
+                "DeepSeek V4.1 requires a matching GGUF backbone and --ngram source"
+            );
+        }
+        let config = if deepseek {
+            crate::models::deepseek4::configure(config, econfig)?
+        } else {
             let arch_name = config
                 .architectures
                 .as_ref()
@@ -2209,14 +2230,18 @@ pub fn init_config_tokenizer(
 
         let config_tokenizer = TokenizerConfig {
             model_max_length: Some(context_length.unwrap_or(config.max_position_embeddings) as f64),
-            add_bos_token: Some(bos.is_some()),
-            add_eos_token: Some(eos.is_some()),
-            chat_template: if config
+            add_bos_token: Some(!deepseek && bos.is_some()),
+            add_eos_token: Some(!deepseek && eos.is_some()),
+            chat_template: if let Some(path) = &model_pathes.chat_template_filename {
+                Some(std::fs::read_to_string(path)?)
+            } else if config
                 .architectures
                 .as_ref()
                 .is_some_and(|a| a.iter().any(|name| is_qwen4_arch_name(name)))
             {
                 Some(qwen4_fallback_template())
+            } else if deepseek {
+                chat_template.or_else(|| Some(crate::models::deepseek4::CHAT_TEMPLATE.into()))
             } else {
                 chat_template
             },

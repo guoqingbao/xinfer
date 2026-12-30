@@ -48,7 +48,7 @@ async fn run(cli: Option<Args>) -> Result<()> {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();
-    args.normalize_model_args()?;
+    let gguf_paths = args.prepare_model_args()?;
     if args.agent {
         args.ui_server = true;
     }
@@ -268,6 +268,7 @@ async fn run(cli: Option<Args>) -> Result<()> {
         args.num_speculative_tokens,
         args.draft_model.clone(),
     );
+    econfig.gguf_paths = gguf_paths;
     for spec in &args.lora {
         let Some((name, source)) = spec.split_once('=') else {
             candle_core::bail!("Expected --lora NAME=SOURCE");

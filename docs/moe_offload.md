@@ -83,7 +83,7 @@ rank and every MoE layer.
 Reproduce with `bench/bench_moe_offload.py` (rate `0` = baseline without offload):
 
 ```bash
-python3 bench/bench_moe_offload.py --bin target/release/xinfer \
+python3 bench/bench_moe_offload.py --bin xinfer \
     --model /models/Qwen3.6-35B-A3B-NVFP4 --rates 0,0.1,0.2,0.35,auto --out bench/qwen36
 ```
 

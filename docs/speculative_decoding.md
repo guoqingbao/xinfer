@@ -8,7 +8,7 @@ At each step a drafter proposes candidate tokens and the target model verifies t
 | **Built-in MTP** | Target model ships MTP prediction heads (e.g. Qwen3.5 / Qwen3.6 with MTP weights) | `--num-speculative-tokens N` |
 | **DFlash2** | External DFlash2 draft model (separate safetensors checkpoint) | `--draft-model <id_or_path>` |
 
-For DeepSeek V4.1, use one GPU and greedy sampling (`--temperature 0`). The official model includes DSpark-3. For GGUF, point `--draft-model` to the matching DSpark file or official directory. See [DSpark-3 examples and limits](deepseek41.md#dspark-3).
+For DeepSeek V4.1, use one GPU and greedy sampling (`--temperature 0`). The official model includes DSpark-3. For the [1214 GGUF repository](deepseek41.md#gguf-setup), choose DSpark in the draft model menu or [set `--ngram` and `--draft-model` manually](deepseek41.md#choose-files-manually) using repository filenames or local paths. See [DSpark-3 examples and limits](deepseek41.md#dspark-3).
 
 For other supported targets, `--draft-model` selects DFlash2. DFlash1 checkpoints are unsupported. With no external drafter, `--num-speculative-tokens` selects the target's built-in MTP heads.
 
@@ -76,8 +76,7 @@ On CUDA, xInfer replays a verification graph when it has captured the requested 
 Metal runs verification directly at the configured width. The drafter reuses per-layer key and value projections from committed target rows. It applies rotary positions after trimming the sliding context window. Use a matching DFlash2 safetensors directory and a target that fits in unified memory alongside the draft and both models' working buffers.
 
 ```bash
-cargo build --release --features metal
-target/release/xinfer --m /path/to/target \
+xinfer --m /path/to/target \
   --draft-model /path/to/matching-dflash2 --temperature 0 \
   --prompts "What is the capital of France?" --max-tokens 32
 ```

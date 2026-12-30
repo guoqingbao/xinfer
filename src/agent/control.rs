@@ -50,7 +50,84 @@ mod unix {
     pub(super) const DRAFT_ACTIONS: u8 = 2;
     pub(super) const CACHE_ACTIONS: u8 = 4;
     pub(super) const FP8_ACTIONS: u8 = 8;
-    const ACTIONS: u8 = DRAFT_ACTIONS | CACHE_ACTIONS | FP8_ACTIONS;
+    const GGUF_SELECTION: u8 = 16;
+    const ACTIONS: u8 = DRAFT_ACTIONS | CACHE_ACTIONS | FP8_ACTIONS | GGUF_SELECTION;
+
+    // The supervisor already owns the full argv. Only send choices resolved
+    // by the worker, on its private socket, after startup has succeeded.
+    #[derive(Serialize, Deserialize)]
+    pub(crate) struct GgufSelection {
+        pub file: Option<String>,
+        pub engram: Option<PathBuf>,
+        pub draft: Option<PathBuf>,
+        pub vision: Option<PathBuf>,
+    }
+    static SELECTION: OnceLock<GgufSelection> = OnceLock::new();
+
+    impl GgufSelection {
+        pub(crate) fn remember(self) {
+            if CHILD
+                .get()
+                .is_some_and(|child| child.3 & GGUF_SELECTION != 0)
+            {
+                let _ = SELECTION.set(self);
+            }
+        }
+
+        fn replay(&self, args: &[String]) -> Vec<String> {
+            let mut next = Vec::new();
+            if let Some(file) = &self.file {
+                next.push(format!("--f={file}"));
+            }
+            if let Some(path) = &self.engram {
+                next.push(format!("--ngram={}", path.display()));
+            }
+            if let Some(path) = &self.draft {
+                next.push(format!("--draft-model={}", path.display()));
+            }
+            // An explicit skip also suppresses automatic projector selection.
+            next.push(format!(
+                "--mmproj={}",
+                self.vision
+                    .as_deref()
+                    .unwrap_or(Path::new("none"))
+                    .display()
+            ));
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "--" {
+                    next.push(arg.clone());
+                    next.extend(iter.cloned());
+                    break;
+                }
+                let replace = match arg.split('=').next().unwrap_or_default() {
+                    "--f" => self.file.is_some(),
+                    "--ngram" => self.engram.is_some(),
+                    "--draft-model" => self.draft.is_some(),
+                    "--mmproj" => true,
+                    "--refresh-gguf" => continue,
+                    _ => false,
+                };
+                if replace {
+                    if !arg.contains('=') {
+                        iter.next();
+                    }
+                } else {
+                    next.push(arg.clone());
+                }
+            }
+            next
+        }
+    }
+
+    pub(super) fn send_ready() -> Result<()> {
+        if let Some(selection) = SELECTION.get() {
+            send(&format!("ready {}", serde_json::to_string(selection)?))
+        } else {
+            send("ready")
+        }
+    }
+
     fn send_login(mut writer: impl Write, secret: &str, restored: bool) -> Result<()> {
         let mut frame = [0; 1 + SECRET_SIZE];
         frame[0] = u8::from(restored) | ACTIONS;
@@ -118,7 +195,14 @@ mod unix {
         fn advance(&mut self, parent: UnixStream) -> Result<bool> {
             let mut lines = BufReader::new(parent).lines();
             self.restored = false;
-            if !matches!(lines.next(), Some(Ok(line)) if line == "ready") {
+            let ready = lines.next().and_then(|line| line.ok());
+            if let Some(json) = ready
+                .as_deref()
+                .and_then(|line| line.strip_prefix("ready "))
+            {
+                let selection: GgufSelection = serde_json::from_str(json)?;
+                self.args = selection.replay(&self.args);
+            } else if ready.as_deref() != Some("ready") {
                 let Some(old) = self.previous.take() else {
                     return Ok(false);
                 };
@@ -160,6 +244,111 @@ mod unix {
             }
             Ok(true)
         }
+    }
+
+    #[test]
+    fn restart_replays_gguf_choices_and_keeps_launch_settings() -> Result<()> {
+        use clap::Parser;
+        let args = [
+            "--agent",
+            "--m",
+            "org/repo",
+            "--f=IQ1_S",
+            "--ngram",
+            "shared.gguf",
+            "--refresh-gguf",
+            "--mmproj=old.gguf",
+            "--draft-model",
+            "draft.gguf",
+            "--num-speculative-tokens=5",
+            "--ngram-cache-mib",
+            "4096",
+            "--max-model-len=8192",
+        ];
+        let mut supervisor = Supervisor::new(args.map(String::from).to_vec());
+        let selection = GgufSelection {
+            file: Some("IQ1_S/model-00001-of-00005.gguf".into()),
+            engram: Some("/cache/engram.gguf".into()),
+            draft: Some("/cache/dspark.gguf".into()),
+            vision: Some("/cache/mmproj-Q8_0.gguf".into()),
+        };
+        let (parent, mut child) = UnixStream::pair()?;
+        writeln!(
+            child,
+            "ready {}\n{}",
+            serde_json::to_string(&selection)?,
+            serde_json::to_string(&Action::Restart)?
+        )?;
+        drop(child);
+        assert!(supervisor.advance(parent)?);
+        let parsed = crate::server::Args::try_parse_from(
+            std::iter::once("xinfer").chain(supervisor.args.iter().map(String::as_str)),
+        )?;
+        assert_eq!(parsed.model_id.as_deref(), Some("org/repo"));
+        assert_eq!(parsed.weight_file, selection.file);
+        assert_eq!(parsed.ngram.as_deref(), Some("/cache/engram.gguf"));
+        assert_eq!(parsed.draft_model.as_deref(), Some("/cache/dspark.gguf"));
+        assert_eq!(parsed.mmproj.as_deref(), Some("/cache/mmproj-Q8_0.gguf"));
+        assert_eq!(parsed.ngram_cache_mib, Some(4096));
+        assert_eq!(parsed.num_speculative_tokens, Some(5));
+        assert_eq!(parsed.max_model_len, Some(8192));
+        assert!(!parsed.refresh_gguf);
+        assert_eq!(selection.replay(&supervisor.args), supervisor.args);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_of_menu_launch_selects_the_same_files_in_a_multi_format_folder() -> Result<()> {
+        use clap::Parser;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root)?;
+        for name in [
+            "model-Q4_K_M.gguf",
+            "model-Q8_0.gguf",
+            "mmproj-BF16.gguf",
+            "mmproj-Q8_0.gguf",
+        ] {
+            std::fs::write(root.join(name), [])?;
+        }
+        let mut supervisor =
+            Supervisor::new(vec!["--agent".into(), format!("--m={}", root.display())]);
+        let selection = GgufSelection {
+            file: Some("model-Q8_0.gguf".into()),
+            engram: None,
+            draft: None,
+            vision: Some(root.join("mmproj-BF16.gguf")),
+        };
+        let (parent, mut worker) = UnixStream::pair()?;
+        writeln!(
+            worker,
+            "ready {}\n{}",
+            serde_json::to_string(&selection)?,
+            serde_json::to_string(&Action::Restart)?
+        )?;
+        drop(worker);
+        assert!(supervisor.advance(parent)?);
+        let mut cli = crate::server::Args::try_parse_from(
+            std::iter::once("xinfer").chain(supervisor.args.iter().map(String::as_str)),
+        )?;
+        let paths = cli.prepare_model_args()?.unwrap();
+        assert_eq!(paths.filenames, [root.join("model-Q8_0.gguf")]);
+        assert_eq!(paths.auxiliary_filenames, [root.join("mmproj-BF16.gguf")]);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_gguf_restart_keeps_file_and_explicit_projector_skip() {
+        let selection = GgufSelection {
+            file: None,
+            engram: None,
+            draft: None,
+            vision: None,
+        };
+        let original = ["--agent", "--f", "/my model.gguf", "--", "--mmproj"].map(String::from);
+        let replay = selection.replay(&original);
+        assert_eq!(replay[0], "--mmproj=none");
+        assert_eq!(replay[1..], original);
     }
 
     #[test]
@@ -324,6 +513,8 @@ mod unix {
 }
 #[cfg(unix)]
 pub use unix::supervise;
+#[cfg(unix)]
+pub(crate) use unix::GgufSelection;
 #[cfg(all(unix, feature = "python"))]
 pub(crate) use unix::Supervisor;
 
@@ -394,6 +585,7 @@ fn switched_args(args: &[String], path: &Path, devices: &[usize]) -> Result<Vec<
             | "--w"
             | "--d"
             | "--isq"
+            | "--mmproj"
             | "--ngram"
             | "--ngram-cache-mib"
             | "--enforce-parser"
@@ -411,7 +603,7 @@ fn switched_args(args: &[String], path: &Path, devices: &[usize]) -> Result<Vec<
                     iter.next();
                 }
             }
-            "--cpu" | "--lora-allow-base-fallback" => {}
+            "--refresh-gguf" | "--cpu" | "--lora-allow-base-fallback" => {}
             _ => next.push(arg.clone()),
         }
     }
@@ -433,7 +625,7 @@ pub(super) fn credentials() -> (String, bool) {
 impl Control {
     pub fn mark_ready(&self) {
         #[cfg(unix)]
-        if unix::send("ready").is_ok() {
+        if unix::send_ready().is_ok() {
             self.ready.store(true, Ordering::Release)
         }
     }
