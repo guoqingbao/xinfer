@@ -276,7 +276,7 @@ mod tests {
             (true, 80 << 30, false),
             (false, 1, false),
         ] {
-            let (mut models, _) = discover::scan_current(vec![], Some(current.clone()));
+            let (mut models, _) = discover::scan_current(vec![], Some(current.clone()), None);
             let m = models.iter_mut().find(|m| m.path == current).unwrap();
             m.current = true;
             pair(

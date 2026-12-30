@@ -161,6 +161,8 @@ mod dspark;
 mod engram;
 #[cfg(feature = "cuda")]
 mod weights;
+#[cfg(feature = "cuda")]
+pub(crate) use weights::gguf_files;
 
 pub struct DeepSeekV4ForCausalLM {
     #[cfg(feature = "cuda")]

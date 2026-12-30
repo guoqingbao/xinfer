@@ -116,6 +116,7 @@ pub struct LLMEngine {
     last_check_throughput_time: usize,
     pub(crate) telemetry: Option<crate::agent::metrics::Recorder>,
     pub(crate) weight_bytes: u64,
+    pub(crate) draft_source: Option<String>,
     pub(crate) fp8_cache: Option<crate::utils::kvcache_allocator::Fp8Cache>,
     active_requests: HashSet<usize>,
     cancelled_sequences: Vec<usize>,
@@ -202,6 +203,8 @@ impl LLMEngine {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let model_loaded = Arc::new(AtomicBool::new(false));
+        // Native drafters consume the launch path while preparing the runner.
+        let draft_source = econfig.draft_model.clone();
         let (mut econfig, use_runner) =
             prepare_engine_config(econfig, &config, &config_tokenizer, &mut generation_cfg);
         config.kvcache_dtype = econfig.kvcache_dtype;
@@ -686,6 +689,7 @@ impl LLMEngine {
             last_check_throughput_time: 0,
             telemetry: None,
             weight_bytes,
+            draft_source,
             active_requests: HashSet::new(),
             cancelled_sequences: Vec::new(),
             work_ready: Arc::new(tokio::sync::Notify::new()),

@@ -394,6 +394,8 @@ fn switched_args(args: &[String], path: &Path, devices: &[usize]) -> Result<Vec<
             | "--w"
             | "--d"
             | "--isq"
+            | "--ngram"
+            | "--ngram-cache-mib"
             | "--enforce-parser"
             | "--dtype"
             | "--draft-model"
@@ -628,7 +630,7 @@ fn lora_is_preserved_on_cache_restart_but_removed_on_model_switch() -> Result<()
 
 #[test]
 fn switching_only_replaces_model_options() {
-    let args="--agent --w old --d=3 --isq q4 --draft-model=draft --dtype bf16 --num-speculative-tokens 3 --server 127.0.0.1:8900 --agent-root /a --agent-data /b".split_whitespace().map(String::from).collect::<Vec<_>>();
+    let args="--agent --w old --d=3 --isq q4 --ngram /aux --ngram-cache-mib=8192 --draft-model=draft --dtype bf16 --num-speculative-tokens 3 --server 127.0.0.1:8900 --agent-root /a --agent-data /b".split_whitespace().map(String::from).collect::<Vec<_>>();
     let next = switched_args(&args, Path::new("/model folder/one.gguf"), &[0, 2]).unwrap();
     assert_eq!(
         next,
@@ -644,6 +646,23 @@ fn switching_only_replaces_model_options() {
             "/b"
         ]
     );
+}
+
+#[test]
+fn switching_from_dspark_drops_all_companion_arguments() -> Result<()> {
+    let args = "--agent --m /model --ngram=/aux --ngram-cache-mib 8192 --draft-model /dspark.gguf --num-speculative-tokens=5".split_whitespace().map(String::from).collect::<Vec<_>>();
+    let plain = switched_args(&args, Path::new("/other"), &[0])?;
+    assert_eq!(plain, ["--m=/other", "--d=0", "--agent"]);
+    assert_eq!(
+        with_draft(&plain, Path::new("/matching-draft"))?,
+        [
+            "--draft-model=/matching-draft",
+            "--m=/other",
+            "--d=0",
+            "--agent"
+        ]
+    );
+    Ok(())
 }
 
 #[test]

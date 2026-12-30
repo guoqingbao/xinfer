@@ -157,6 +157,7 @@ function Entry({ model: m, choose, busy }) {
               {size(m.gpu_bytes)} {t('GPU weights', 'GPU 权重')}
             </span>
           )}
+          {m.engram && !!m.bytes && <span>{size(m.bytes)} {t('on disk', '磁盘占用')}</span>}
           {!m.draft_kind && <span>{required}</span>}
         </div>
         {m.reason ? (
@@ -176,6 +177,7 @@ function Entry({ model: m, choose, busy }) {
           </div>
           {m.devices.length > 0 && <div>{gpuIds(m.devices)}</div>}
           <code>{m.path}</code>
+          {m.engram && <code>Engram · {m.engram}</code>}
         </details>
         {!m.current && <DraftOptions model={m} choose={choose} busy={busy} />}
       </div>
@@ -345,8 +347,18 @@ export function ServerSettings({ db, notify }) {
           <div className="draftOptions">
             <strong>
               <Zap />
-              {t('DFlash2 active', 'DFlash2 已启用')}
+              {data.dspark_tokens
+                ? t('DSpark-3 active', 'DSpark-3 已启用')
+                : t('DFlash2 active', 'DFlash2 已启用')}
             </strong>
+            {data.dspark_tokens && (
+              <small>
+                {t(
+                  `Adaptive · Up to ${data.dspark_tokens} draft tokens per step`,
+                  `自适应 · 每步最多提议 ${data.dspark_tokens} 个 token`,
+                )}
+              </small>
+            )}
             <code>{data.active_draft}</code>
           </div>
         ) : (

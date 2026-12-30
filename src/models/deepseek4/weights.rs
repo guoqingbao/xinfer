@@ -19,7 +19,7 @@ pub(super) fn map(path: &Path) -> Result<Arc<Mmap>> {
 // The final numbered shard can contain only Engram weights and be absent.
 // Select available siblings of the requested quantization and let tensor
 // validation below report any missing text weights.
-fn gguf_files(path: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn gguf_files(path: &Path) -> Result<Vec<PathBuf>> {
     let (dir, split) = if path.is_dir() {
         (path, None)
     } else {

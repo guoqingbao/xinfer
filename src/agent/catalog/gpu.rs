@@ -155,7 +155,27 @@ pub(super) fn ownership(before: Snapshot, after: Snapshot, ranks: &[usize]) -> O
             .map(|(pid, _)| pid.clone())
             .collect();
         if !new.is_empty() && new.len() <= 2 {
-            owned.insert(g.id, (new, old.free.saturating_sub(g.free)));
+            // The old runner can still be releasing VRAM at the first sample.
+            // Its replacement can own the same bytes even if free VRAM barely
+            // changed. Count only new PIDs, bounded by their launch footprint.
+            let now = &after.processes[&g.id];
+            let departed: u64 = before
+                .processes
+                .get(&g.id)
+                .into_iter()
+                .flatten()
+                .filter(|(pid, _)| !now.contains_key(*pid))
+                .map(|(_, bytes)| bytes)
+                .sum();
+            let delta = old.free.saturating_add(departed).saturating_sub(g.free);
+            let footprint: u64 = new.iter().map(|pid| now[pid]).sum();
+            let cap = if new.len() == 1 && now.len() == 1 {
+                // NVML can drop the old PID before its pages become free.
+                footprint
+            } else {
+                delta.min(footprint)
+            };
+            owned.insert(g.id, (new, cap));
         }
     }
     owned
@@ -305,6 +325,19 @@ mod tests {
         assert_eq!(plan_with_draft(&model(12), &gpus, true, 2 * GIB), None);
     }
     #[test]
+    fn replacement_runner_reclaims_its_own_footprint() {
+        let snapshot = |pid: &str| Snapshot {
+            gpus: vec![gpu(0, 1, 0)],
+            processes: HashMap::from([(0, HashMap::from([(pid.to_owned(), 77 * GIB)]))]),
+        };
+        let owned = ownership(snapshot("retiring"), snapshot("replacement"), &[0]);
+        let (pids, cap) = &owned[&0];
+        assert_eq!(*cap, 77 * GIB);
+        assert_eq!(pids, &HashSet::from(["replacement".to_owned()]));
+        assert!(ownership(snapshot("other"), snapshot("other"), &[0]).is_empty());
+    }
+
+    #[test]
     fn never_reclaim_existing_or_later_processes() {
         let snapshot = |free, values: &[(&str, u64)]| Snapshot {
             gpus: vec![gpu(0, free, 0), gpu(1, 5, 0)],
@@ -318,6 +351,8 @@ mod tests {
         };
         let inv = Inventory {
             draft: None,
+            dspark_tokens: None,
+            engram: None,
             current: None,
             repo: None,
             scan: Default::default(),

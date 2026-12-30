@@ -217,14 +217,14 @@ impl Prepared {
         }
         engine.write().telemetry = Some(rec.clone());
         let hardware = Arc::new(RwLock::new(json!({})));
-        tokio::spawn(metrics::monitor(hardware.clone()));
         let after = catalog::snapshot().await;
+        tokio::spawn(metrics::monitor(hardware.clone()));
         let (secret, restored) = control::credentials();
         let app = Arc::new(Workspace {
             instance: uuid(),
             restored,
             control: Default::default(),
-            inventory: catalog::Inventory::new(self.before, after, &engine.read().econfig),
+            inventory: catalog::Inventory::new(self.before, after, &engine.read()),
             q8_0,
             fp8,
             limit: engine.read().econfig.max_model_len.unwrap_or(32768),
