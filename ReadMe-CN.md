@@ -88,7 +88,9 @@ xinfer --m Qwen/Qwen3.8-... --d 0,1 --agent \
 
 ### ⚡ DeepSeek V4.1 Flash · CUDA
 
-以下示例在单张 32 GiB 显卡上运行 GGUF 主模型、Engram 和 DSpark-3。[下载配套 GGUF 和配置文件](docs/deepseek41.md#download-ready-to-use-gguf-files)后即可跳过导出步骤。
+`DeepSeek-V4.1-Flash-1017` 和 `DeepSeek-V4.1-Flash-1214` 架构相同，启动方式一致。以下示例和测试使用 1017。使用 1214 时，主模型、Engram 和 DSpark-3 均选用 1214 版本。
+
+以下示例使用单张 32 GiB 显卡。若已[下载配套 GGUF 和配置文件](docs/deepseek41.md#download-ready-to-use-gguf-files)，可跳过导出步骤。
 
 **可选：从官方模型导出 Engram 和 DSpark-3。** 仅需执行一次，需约 120 GB 可用磁盘空间。
 

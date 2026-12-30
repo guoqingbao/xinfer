@@ -1,5 +1,7 @@
 # DeepSeek V4.1 Flash
 
+[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/main/config.json) and [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/main/config.json) share the same architecture and launch options. The examples, download links and benchmark results below use 1017. For 1214, use the corresponding main model, tokenizer, configuration and auxiliary weights. You can also run the same exporter on the official 1214 directory with a fresh output directory.
+
 Use a CUDA build of xInfer. From the repository root run `./build.sh --release --features "cuda,nccl,flashinfer,cutlass"` and use `target/release/xinfer` below. The examples use one GPU.
 
 ## GGUF setup

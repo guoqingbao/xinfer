@@ -88,7 +88,9 @@ See [speculative decoding](docs/speculative_decoding.md).
 
 ### ⚡ DeepSeek V4.1 Flash · CUDA
 
-Run the GGUF model, Engram and DSpark-3 on one 32 GiB GPU. If you [download the matching GGUF files and metadata](docs/deepseek41.md#download-ready-to-use-gguf-files), skip the export step.
+`DeepSeek-V4.1-Flash-1017` and `DeepSeek-V4.1-Flash-1214` share the same architecture and setup. The example and benchmarks use 1017. For 1214, use matching 1214 weights for the main model, Engram and DSpark-3.
+
+The example uses one 32 GiB GPU. If you [download the matching GGUF files and metadata](docs/deepseek41.md#download-ready-to-use-gguf-files), skip the export step.
 
 **Optional — export Engram and DSpark-3 from the official model.** Run once with about 120 GB of free disk space.
 
