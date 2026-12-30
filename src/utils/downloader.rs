@@ -112,6 +112,14 @@ impl ModelPaths {
         matches!(self.filenames.as_slice(), [p] if is_ferm_v51(p))
     }
 
+    pub(crate) fn uses_native_loader(&self) -> bool {
+        self.is_neutrino2()
+            || self
+                .config_filename
+                .parent()
+                .is_some_and(crate::models::deepseek4::is_checkpoint)
+    }
+
     pub fn get_weight_filenames(&self) -> Vec<PathBuf> {
         self.filenames.clone()
     }
@@ -508,6 +516,21 @@ impl Downloader {
             &self.weight_file,
         ) {
             (None, Some(path), None) => Self::local_model(path)?,
+            // A paired local source can provide its own tokenizer, config and
+            // auxiliary weights alongside a separately selected GGUF file.
+            (None, Some(dir), Some(file))
+                if Path::new(file).is_absolute()
+                    && crate::models::deepseek4::is_checkpoint(Path::new(dir)) =>
+            {
+                let aux = Path::new(dir);
+                let paths = if aux.is_file() {
+                    let base = aux.parent().unwrap_or(Path::new("."));
+                    Self::local_model_dir(&base.to_string_lossy(), Some(aux.to_owned()))?
+                } else {
+                    Self::local_model_dir(dir, None)?
+                };
+                (paths, false)
+            }
             //model in a quantized file (gguf/ggml format)
             (None, path, Some(file)) => {
                 let path = path.clone().unwrap_or_default();

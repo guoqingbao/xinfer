@@ -1,5 +1,6 @@
 //! Keep database and system calls off the forward-pass thread.
 use super::*;
+use crate::core::CacheStatus;
 use axum::middleware::Next;
 use jiff::{tz::TimeZone, Timestamp, ToSpan};
 use rusqlite::params;
@@ -64,6 +65,7 @@ pub(crate) struct Recorder {
     // The engine drops live sequence counters before the final SSE chunk.
     // Keep a bounded handoff for short completions between browser polls.
     recent: Arc<Mutex<VecDeque<(usize, f64)>>>,
+    cache: Arc<Mutex<VecDeque<CacheStatus>>>,
     tx: mpsc::SyncSender<Record>,
     pub dropped: Arc<AtomicU64>,
 }
@@ -83,6 +85,7 @@ impl Recorder {
         Self {
             tx,
             recent: Default::default(),
+            cache: Default::default(),
             dropped,
             requests: Arc::new(Mutex::new(Some(0))),
         }
@@ -95,6 +98,33 @@ impl Recorder {
     pub fn log(&self, kind: &str, text: String) {
         self.send(Record::Log(now(), kind.into(), text));
     }
+    pub(crate) fn cache_event(&self, event: CacheStatus) {
+        if event.log {
+            if let Ok(message) = serde_json::to_string(&event) {
+                self.log("ngram", message);
+            }
+        }
+        let mut cache = self.cache.lock();
+        if let Some(i) = cache
+            .iter()
+            .position(|s| s.seq == event.seq && s.prefill == event.prefill)
+        {
+            cache.remove(i);
+        }
+        if cache.len() >= 512 {
+            cache.pop_front();
+        }
+        cache.push_back(event);
+    }
+    pub(super) fn cache_status(&self, id: usize, prefill_only: bool) -> Option<CacheStatus> {
+        self.cache
+            .lock()
+            .iter()
+            .rev()
+            .find(|s| s.seq == id && (!prefill_only || s.prefill))
+            .copied()
+    }
+
     pub(super) fn final_rate(&self, id: usize) -> Option<f64> {
         self.recent
             .lock()
@@ -223,7 +253,7 @@ pub(super) async fn stats(State(app): State<App>, Query(q): Query<StatsQuery>) -
             .context("Invalid time zone")?
             .unwrap_or(TimeZone::UTC);
     let series = history(&app.db, &app.model, &q.range, now(), zone)?;
-    let live = app.engine.read().agent_snapshot();
+    let live = poll_snapshot(&app.engine, &app.last_live, LLMEngine::agent_snapshot);
     Ok(Json(
         json!({"series":series,"live":live,"hardware":app.hardware.read().clone(),
        "weights":app.weights,"dropped":app.rec.dropped.load(Ordering::Relaxed)}),
@@ -372,6 +402,24 @@ mod tests {
         assert_eq!(second.sample(101, 1000), Some(100.0));
     }
 
+    #[test]
+    fn cache_samples_are_isolated_and_keep_prefill_summary() -> Result<()> {
+        let db = Arc::new(Store::open(Path::new(":memory:"))?);
+        let rec = Recorder::start(db, "test".into());
+        for (seq, prefill, misses) in [(1, true, 12), (2, true, 33), (1, true, 82), (1, false, 2)] {
+            rec.cache_event(CacheStatus {
+                seq,
+                prefill,
+                misses,
+                ..Default::default()
+            });
+        }
+        assert_eq!(rec.cache_status(1, false).unwrap().misses, 2);
+        assert_eq!(rec.cache_status(1, true).unwrap().misses, 82);
+        assert_eq!(rec.cache_status(2, false).unwrap().misses, 33);
+        assert!(rec.cache_status(3, false).is_none());
+        Ok(())
+    }
     #[test]
     fn final_rate_survives_short_streams() -> Result<()> {
         let db = Arc::new(Store::open(Path::new(":memory:"))?);

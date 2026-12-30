@@ -188,6 +188,15 @@ fn dflash_stats_state() -> &'static Mutex<WindowedAcceptanceStats> {
     })
 }
 
+/// Block drafts predict from the last committed token, with one bonus token.
+#[cfg(feature = "cuda")]
+pub(crate) fn record_block_step(proposed: usize, accepted: usize) {
+    mtp_stats_state()
+        .lock()
+        .expect("MTP stats lock poisoned")
+        .record(proposed, accepted, accepted + 1);
+}
+
 /// Record one MTP verify step. Returns true when a windowed summary should be logged.
 pub fn mtp_stats_update(proposed: usize, accepted: usize) -> bool {
     mtp_stats_state()

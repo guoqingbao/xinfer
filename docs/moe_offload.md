@@ -70,7 +70,7 @@ rank and every MoE layer.
     (`FusedMoeMxfp4`) and GPTQ/AWQ/compressed-tensors WNA16 (`FusedMoeWNA16`): all
     share one generic path that keeps every `[E, ...]` expert tensor (weights and
     scales, any dtype) in host RAM.
-- Not supported: W2-packed DeepSeek-V4 experts (fails with a clear error).
+- DeepSeek V4.1 Flash uses [automatic offloading and a model VRAM budget](deepseek41.md#memory-budgets).
 - CUDA single-GPU and tensor-parallel inference. NVFP4 on SM100+ (swizzled
   scales) is not supported yet.
 - Tested on real models: GGUF, NVFP4, bf16, ISQ, and FP8 MoE safetensors,

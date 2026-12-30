@@ -1,10 +1,12 @@
 import React, { useState, useRef, useEffect, useLayoutEffect } from 'react'
+import { cacheRate } from './activity.mjs'
 import { terminalOutput } from './terminal.mjs'
 import { WorkspaceList } from './workspaces'
 import { createRoot } from 'react-dom/client'
 import {
   Activity,
   Gauge,
+  Database,
   Plus,
   TextSearch,
   Terminal,
@@ -399,6 +401,27 @@ function DeleteSession({ session, busy, close, removed }) {
 }
 const SPEED_HOLD_MS = 5000
 
+function NgramStatus({ job, last }) {
+  const t = useT()
+  const n = job.status ? job.ngram : last
+  if (!n) return null
+  const phase = n.prefill ? t('Prefill', '预填充') : t('Decode', '解码')
+  const wait = n.wait_ms < 1000 ? n.wait_ms + ' ms' : (n.wait_ms / 1000).toFixed(1) + ' s'
+  const title = [
+    phase + ' · ' + cacheRate(n) + t(' hits', ' 命中'),
+    t('Row hits', '命中行数') + ' · GPU ' + num(n.gpu_hits) + ' · CPU ' + num(n.hits),
+    num(n.misses) + t(' misses', ' 行未命中') + ' · ' + num(n.evictions) + t(' evictions', ' 行被淘汰'),
+    t('CPU rows in use', 'CPU 已用行数') + ' ' + num(n.used) + ' / ' + num(n.capacity),
+    t('Runner wait', '推理等待') + ' ' + wait,
+  ].join('\n')
+  return (
+    <span className={'decodeSpeed ngramStatus' + (job.status && n.waiting ? ' reading' : '')} title={title} aria-label={title}>
+      <Database aria-hidden="true" />
+      N-gram {n.misses ? short(n.misses) + t(' misses', ' 未命中') + ' · ' + wait : cacheRate(n)}
+    </span>
+  )
+}
+
 function DecodeSpeed({ job, last }) {
   const t = useT()
   const [held, setHeld] = useState(null)
@@ -586,7 +609,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
         await refresh()
         open(active)
       } else {
-        setJob({ ...job, status: 'thinking', approval: null, decode_tps: null })
+        setJob({ ...job, status: 'thinking', approval: null, decode_tps: null, ngram: null })
         refresh()
       }
     } catch (e) {
@@ -778,6 +801,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
           </button>
         </div>
         <div className="sessionMetrics">
+          {id && <NgramStatus job={job} last={ctx?.ngram} />}
           {id && <DecodeSpeed job={job} last={ctx?.decode_tps} />}
           {ctx ? (
             <button onClick={() => panel(true)} title={compactHint}>
@@ -903,7 +927,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
                                 {' '}
                                 {activity.filter((x) => !x.error).length} / {activity.length}{' '}
                                 {t('tools succeeded', '工具成功')} ·{' '}
-                                {activity.flatMap(fileRevisions).length} {t('file revisions', '文件修订')}
+                                {changeCount(activity.flatMap(fileRevisions).length, t)}
                               </>
                             )}
                           </div>
@@ -1152,6 +1176,10 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
     </div>
   )
 }
+function changeCount(n, t) {
+  return t(n === 1 ? '1 change observed' : n + ' changes observed', '检测到 ' + n + ' 处更改')
+}
+
 function Revision({ result, review }) {
   const t = useT()
   return (
@@ -1196,7 +1224,7 @@ function ToolGroup({ items, saved, active, approval, decision, review }) {
           {active
             ? name + (detail ? ' · ' + detail : '')
             : changes.length
-              ? changes.length + ' ' + t('revisions', '次修订')
+              ? changeCount(changes.length, t)
               : null}
         </span>
         {!!skipped && (

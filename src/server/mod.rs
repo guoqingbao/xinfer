@@ -750,6 +750,15 @@ pub struct Args {
     #[arg(long = "m")]
     pub model_id: Option<String>,
 
+    /// Engram for a DeepSeek V4.1 GGUF model. Supply the official directory, an extracted
+    /// Engram directory or an IQ4_NL/Q8_0 GGUF with adjacent tokenizer and config.
+    #[arg(long, value_name = "PATH")]
+    pub ngram: Option<String>,
+
+    /// Host RAM budget for the Engram cache in MiB (default 2048, 0 disables the row cache).
+    #[arg(long, value_name = "MIB")]
+    pub ngram_cache_mib: Option<usize>,
+
     /// Legacy local directory containing safetensor weights and json files.
     /// Prefer --m <local_dir> for new commands.
     #[arg(long = "w")]
@@ -939,12 +948,12 @@ pub struct Args {
     #[arg(long, default_value_t = 29500)]
     pub master_port: u16,
 
-    /// Number of speculative draft tokens per decode step (built-in MTP or DFlash2 verify width).
+    /// Maximum draft tokens per step (MTP, DFlash2, or 1–5 for DeepSeek V4.1 DSpark).
     #[arg(long, default_value = None)]
     pub num_speculative_tokens: Option<usize>,
 
-    /// External DFlash2 draft model (HuggingFace id or local directory).
-    /// When set, enables DFlash2 speculative decoding instead of built-in MTP.
+    /// DFlash2 model (HF id or directory) or a local DSpark-3 GGUF or checkpoint directory.
+    /// DeepSeek V4.1 uses its original DSpark weights when only the token count is set.
     #[arg(long, default_value = None)]
     pub draft_model: Option<String>,
 
@@ -976,7 +985,33 @@ impl Args {
             &mut self.model_id,
             &mut self.weight_path,
             &mut self.weight_file,
-        )
+        )?;
+        if let Some(dir) = self.ngram.take() {
+            let source = self
+                .weight_file
+                .as_ref()
+                .or(self.weight_path.as_ref())
+                .ok_or_else(|| {
+                    candle_core::Error::msg(
+                        "--ngram requires a local GGUF file or directory with --m",
+                    )
+                })?;
+            // Preserve the shard filename when it is a symlink.
+            let path = std::path::absolute(source)?;
+            let aux = std::path::absolute(&dir)?;
+            if self.model_id.is_some()
+                || (aux.is_file() && !has_gguf_extension(&aux))
+                || !crate::models::deepseek4::is_checkpoint(&aux)
+                || (!has_gguf_extension(&path) && !crate::utils::contains_gguf(&path))
+            {
+                candle_core::bail!(
+                    "Expected --m <GGUF backbone> --ngram <Engram directory or GGUF>. Put config.json and tokenizer files next to the Engram GGUF."
+                );
+            }
+            self.weight_file = Some(path.to_string_lossy().into_owned());
+            self.weight_path = Some(aux.to_string_lossy().into_owned());
+        }
+        Ok(())
     }
 }
 
@@ -1853,6 +1888,50 @@ mod tests {
 
     fn temp_test_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("xinfer-args-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn normalize_model_args_pairs_gguf_with_original_directory() {
+        let dir = temp_test_path("ngram");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        let shard = dir.join("model.gguf");
+        std::fs::write(&shard, b"").unwrap();
+        for source in [&dir, &shard] {
+            let mut args = Args::try_parse_from([
+                "xinfer",
+                "--m",
+                source.to_str().unwrap(),
+                "--ngram",
+                dir.to_str().unwrap(),
+                "--ngram-cache-mib",
+                "4096",
+            ])
+            .unwrap();
+            assert_eq!(args.ngram_cache_mib, Some(4096));
+            args.normalize_model_args().unwrap();
+            assert!(args.model_id.is_none());
+            assert_eq!(args.weight_path.as_deref(), dir.to_str());
+            assert_eq!(args.weight_file.as_deref(), source.to_str());
+        }
+        let engram = dir.join("Engram-IQ4_NL.gguf");
+        std::fs::write(&engram, b"").unwrap();
+        let mut args = Args::try_parse_from([
+            "xinfer",
+            "--m",
+            shard.to_str().unwrap(),
+            "--ngram",
+            engram.to_str().unwrap(),
+            "--draft-model",
+            "dspark.gguf",
+            "--num-speculative-tokens",
+            "5",
+        ])
+        .unwrap();
+        args.normalize_model_args().unwrap();
+        assert_eq!(args.weight_path.as_deref(), engram.to_str());
+        assert_eq!(args.weight_file.as_deref(), shard.to_str());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

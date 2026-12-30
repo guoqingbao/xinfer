@@ -1,5 +1,13 @@
 // Keep the original log message available even if the server adds a new format.
 export function parseEvent({ kind, message }) {
+  if (kind === 'ngram') {
+    try {
+      const ngram = JSON.parse(message)
+      const fields = ['seq','hits','gpu_hits','misses','evictions','used','capacity','wait_ms']
+      if (fields.every(k => Number.isSafeInteger(ngram[k]) && ngram[k] >= 0)) return { ngram }
+    } catch { /* Keep unstructured logs readable. */ }
+    return {}
+  }
   const api = message.match(/^([A-Z]+) (.+) · (\d{3}[^·]*) · headers (\d+) ms$/)
   if (api) {
     const [, method, path, status, headers] = api
@@ -31,4 +39,11 @@ export function histogram(rows, count = 60) {
     bin.kinds[kind] = (bin.kinds[kind] || 0) + 1
   }
   return { start, end, width, bins, max: Math.max(...bins.map((b) => b.total)) }
+}
+
+export function cacheRate({hits, gpu_hits, misses}) {
+  const total = hits + gpu_hits + misses
+  if (!total) return '—'
+  const pct = 100 * (hits + gpu_hits) / total
+  return misses && pct >= 99.95 ? '>99.9%' : pct.toFixed(1) + '%'
 }

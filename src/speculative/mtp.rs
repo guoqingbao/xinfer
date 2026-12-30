@@ -148,6 +148,49 @@ impl ModelRunner {
     ///   5. On partial rejection: roll back GDN state to the accepted token boundary
     ///   6. Greedy-accept matching prefix; take bonus token at first mismatch
     pub fn run_mtp_decode(&self, seqs: Seqs) -> Result<Vec<Vec<u32>>> {
+        #[cfg(feature = "cuda")]
+        if let Model::DeepSeekV4(model) = self.model() {
+            let row = match &seqs {
+                Seqs::DecodeVec(rows) if rows.len() == 1 => Some(rows[0].clone()),
+                Seqs::SeqRefs(rows) if rows.len() == 1 => {
+                    Some(crate::core::sequence::DecodeSequence::new(rows[0]))
+                }
+                _ => None,
+            };
+            if let Some(row) = row {
+                let params = &row.sampling_params;
+                if self.mtp_num_speculative > 0
+                    && params.temperature == Some(0.)
+                    && params.frequency_penalty.unwrap_or(0.) == 0.
+                    && params.presence_penalty.unwrap_or(0.) == 0.
+                    && params.grammar.is_none()
+                    && params.grammar_json.is_none()
+                {
+                    let remaining = params
+                        .max_tokens
+                        .unwrap_or(usize::MAX)
+                        .saturating_sub(row.output_len);
+                    let mut result = model.verify_dspark(
+                        row.id,
+                        row.last_token,
+                        row.len - 1,
+                        &row.block_tables,
+                        self.mtp_num_speculative.min(remaining.saturating_sub(1)),
+                    )?;
+                    crate::speculative::verify::record_block_step(
+                        result.num_proposed,
+                        result.num_accepted,
+                    );
+                    crate::log_info!(
+                        "DSpark-3 accepted {}/{} drafts",
+                        result.num_accepted,
+                        result.num_proposed
+                    );
+                    result.accepted_tokens.push(result.continuation_token);
+                    return Ok(vec![result.accepted_tokens]);
+                }
+            }
+        }
         let mtp_head = match &self.mtp_head {
             Some(h) => h.clone(),
             None => {

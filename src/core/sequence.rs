@@ -63,6 +63,8 @@ pub struct DecodeSequence {
     pub id: usize,
     pub last_token: u32,
     pub len: usize,
+    /// Generated tokens already committed, for clipping speculative batches.
+    pub output_len: usize,
     pub last_block_tokens: usize,
     pub block_table_last: u32,
     pub block_tables: Vec<u32>,
@@ -79,6 +81,7 @@ impl DecodeSequence {
             id: sequence.id,
             last_token,
             len,
+            output_len: sequence.output_len(),
             last_block_tokens,
             block_table_last,
             block_tables: sequence.block_table.clone(),

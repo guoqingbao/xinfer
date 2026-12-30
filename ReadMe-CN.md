@@ -11,18 +11,13 @@
 | | 特性 | 详情 |
 |---|---|---|
 | **0️⃣** | 零 Python 依赖 | 纯 Rust 后端 — 不需要 PyTorch 或 CUDA Python 绑定 |
-| **⚡** | 极致性能 | 原生 Flash Attention、FlashInfer、CUDA Graphs、持续批处理、前缀缓存、PD 分离。消费级 GPU 上 `30B+` 模型解码速度高达 **197 tok/s** |
+| **⚡** | 极致性能 | 单张 H800 上的 [DeepSeek V4.1 Flash](#deepseek41)（IQ1_M，4K 输入）计数测试中，xInfer 的预填充吞吐量比 Strata 高 **63%**，解码吞吐量高 **20%**。开启 DSpark-3 后解码达 **149.49 tok/s**。消费级 GPU 上 `30B+` 模型解码可达 **197 tok/s**。 |
 | **🪶** | 极简内核 | 核心调度 + 注意力逻辑仅 **< 5000 行** Rust 代码 |
 | **🌍** | 跨平台 | CUDA（Linux/Windows）、Metal（macOS），统一二进制，统一 API |
 | **🏭** | 生产就绪 | OpenAI/Anthropic 兼容 API、内置编程智能体、聊天和服务监控、MCP 工具调用、结构化输出、Embedding + 分词器端点、MTP |
 | **🗜️** | 极致 KV 压缩 | TurboQuant（`2–4 位` KV 缓存）以极小的质量损失将上下文扩展至 **4.3 倍**。单卡 24/32 GB GPU 即可运行 `30B+` MoE 模型并支持**百万级上下文** |
 | **🔥** | V100 + NVFP4 | 业界首创：V100 上运行 NVFP4 + 低位 KV 缓存推理 — 无需硬件 FP4，旧 GPU 重获新生 |
 | **🐍** | 轻量 Python 绑定 | 需要 Python 入口时可选 PyO3 wheel 包 |
-
----
-## 📽️ 演示
-
-<video src="pages/assets/demo.mp4" width="600" controls></video>
 
 ---
 
@@ -72,7 +67,7 @@ xinfer --m /home/Qwen3.6-35B-A3B --d 0,1 --agent
 python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --agent
 ```
 
-**推测解码（MTP 与 DFlash2）**
+**推测解码（MTP、DSpark-3 与 DFlash2）**
 
 内置 MTP（目标模型需包含 MTP 层）：
 
@@ -87,7 +82,74 @@ xinfer --m Qwen/Qwen3.8-... --d 0,1 --agent \
   --draft-model <dflash2-草稿-id或路径> --num-speculative-tokens 7
 ```
 
-详见 [docs/speculative_decoding.md](docs/speculative_decoding.md)。
+详见[推测解码指南](docs/speculative_decoding.md)。
+
+<a id="deepseek41"></a>
+
+### ⚡ DeepSeek V4.1 Flash · CUDA
+
+以下示例在单张 32 GiB 显卡上运行 GGUF 主模型、Engram 和 DSpark-3。[下载配套 GGUF 和配置文件](docs/deepseek41.md#download-ready-to-use-gguf-files)后即可跳过导出步骤。
+
+**可选：从官方模型导出 Engram 和 DSpark-3。** 仅需执行一次，需约 120 GB 可用磁盘空间。
+
+```bash
+python3 -m pip install numpy ml_dtypes
+python3 bench/export_deepseek41.py /data/models/DeepSeek-V4.1-Flash-1017 ./flash-aux
+```
+
+**每个主模型目录只放一种量化格式。** 例如，`DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF` 只放 IQ1_M 分片，其他量化版本请分目录存放。Engram 和 DSpark-3 放在 `AUX` 中。若直接下载，请将下方文件名改为实际名称，并将三个 JSON 文件放在 Engram 文件旁。
+
+```bash
+GG=/data/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF
+AUX=./flash-aux
+
+XINFER_V4_VRAM_MIB=30720 xinfer --m "$GG" \
+  --ngram "$AUX/engram-IQ4_NL.gguf" --ngram-cache-mib 8192 \
+  --draft-model "$AUX/dspark-3.gguf" --num-speculative-tokens 5 \
+  --temperature 0 --agent
+```
+
+#### DSpark-3 关闭
+
+| 输入 | 显存 | xInfer 预填充 t/s | Strata 预填充 t/s | xInfer 解码 t/s | Strata 解码 t/s | xInfer 专家命中率 | Strata 专家命中率 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,024 | 80 GB | **722.1 (+61%)** | 448.7 | **76.07 (+20%)** | 63.21 | 99.50% | **99.63%** |
+| 4,096 | 80 GB | **1703.8 (+63%)** | 1048.2 | **75.80 (+20%)** | 63.29 | 99.72% | **99.87%** |
+| 8,192 | 80 GB | **2076.0 (+24%)** | 1671.3 | **74.96 (+19%)** | 63.12 | 99.76% | **99.94%** |
+| 15,872 | 80 GB | **2007.6 (+8.2%)** | 1856.0 | **73.31 (+17%)** | 62.66 | 99.70% | **99.92%** |
+| 1,024 | 30 GB | **541.5 (+6.4%)** | 508.9 | **63.31 (+6.0%)** | 59.75 | **92.75%** | 92.37% |
+| 1,024 | 15 GB | **728.3 (+8.5%)** | 671.5 | **55.38 (+12%)** | 49.56 | **81.60%** | 70.87% |
+
+***
+
+#### DSpark-3 开启
+
+| 输入 | 显存 | xInfer 预填充 t/s | Strata 预填充 t/s | xInfer 解码 t/s | Strata 解码 t/s | xInfer 专家命中率 | Strata 专家命中率 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,024 | 80 GB | **862.7 (+54%)** | 561.4 | **149.18 (+2.8%)** | 145.08 | 99.50% | 99.91% |
+| 4,096 | 80 GB | **1690.5 (+20%)** | 1414.4 | **149.49 (+3.2%)** | 144.84 | 99.66% | 99.93% |
+| 1,024 | 30 GB | **723.7 (+70%)** | 424.7 | 133.82 (-4.7%) | **140.38** | 96.50% | 88.45% |
+| 1,024 | 15 GB | **723.2 (+9.2%)** | 662.4 | **105.22 (+6.3%)** | 99.02 | 74.45% | 55.64% |
+
+#### 运行参数与测试说明
+
+启动后打开终端打印的 **Agent UI** 私密链接。请勿分享该链接。
+
+| 参数 | 用法 |
+|---|---|
+| `--ngram` | GGUF 主模型必填。指定 Engram GGUF 文件或包含原始 Engram 权重的目录。 |
+| `--ngram-cache-mib` | Engram 占用的主机内存预算。`8192` 为 8 GiB，默认 `2048`，`0` 关闭主机行缓存。 |
+| `--draft-model` | 可选。指定匹配的 DSpark-3 GGUF 文件或官方模型目录，默认每步最多提议 5 个 token。 |
+| `XINFER_V4_VRAM_MIB` | 模型显存预算，单位为 MiB。`30720` 为 30 GiB，需另留 CUDA 开销。省略时自动分配。 |
+
+**xInfer 会自动预热 Engram 缓存。** 首次预填充会按需从磁盘读取数据。增大 CPU 缓存可减少后续请求的重复读取，尤其适合多轮对话。详见[缓存大小选择](docs/deepseek41.md#engram-cache)、[低显存设置](docs/deepseek41.md#memory-budgets)和[官方 MXFP4 用法](docs/deepseek41.md#official-model)。
+
+**单张 H800 · IQ1_M · 每层选 6 个专家 · 贪心计数 · 输出 512 token · 关闭前缀缓存**
+
+测试使用官方 FP8 Engram，上方示例使用 IQ4_NL。括号内为 xInfer 相对 Strata 的吞吐量变化。开启 DSpark 时，xInfer 统计主模型专家命中率，Strata 同时计入草稿模型。[测试设置](docs/deepseek41.md#benchmarks)
+
+
+---
 
 ### 🧩 MoE 专家卸载
 
@@ -98,9 +160,36 @@ XINFER_MOE_OFFLOAD=0.2 xinfer \
   --m Qwen/Qwen3.5-35B-A3B-FP8 --d 0,1 --agent
 ```
 
-配置选项和 TP 详情请参阅 [MoE 专家卸载指南](docs/moe_offload.md)。
+配置选项和 TP 详情请参阅 [MoE 专家卸载指南](docs/moe_offload.md)。DeepSeek V4.1 使用独立的[自动专家缓存及显存预算](docs/deepseek41.md#memory-budgets)。
 
 ---
+
+## 🧠 支持的模型
+
+* ✅ LLaMa 系列（LLaMa2、LLaMa3、**LLaMa4**、IQuest-Coder）
+* ✅ Qwen 系列（Qwen2、Qwen3）
+* ✅ Qwen2/Qwen3 MoE 系列
+* ✅ Qwen3-Next 系列
+* ✅ Qwen3.5/3.6/3.8 Dense/MoE 系列（27B、35B、122B、397B、多模态）
+* ✅ Qwen3.8-Next 系列
+* ✅ Qwen4（Dense/MoE系列、27B、35B, QSA 注意力和 PLE）
+* ✅ **腾讯混元 Hy4.1 Flash**（文本和图像，支持 BF16 Safetensors、稀疏 MLA 和 Engram 嵌入表内存映射）
+* ✅ [Neutrino-2](docs/neutrino2.md)（CUDA 和 Metal，使用原生 FERMV510 服务端权重进行文本生成）
+* ✅ Muse-Glimmer-1.5-30B（文本和图像，支持 Safetensors 和 GGUF）
+* ✅ Mistral v1、v2
+* ✅ Mistral-3-VL Reasoning（3B、8B、14B、多模态）
+* ✅ GLM4（0414 版本）
+* ✅ GLM4 MoE（4.6/4.7）
+* ✅ GLM4.7 Flash
+* ✅ GLM 5.2（DeepSeek V3.2 DSA 架构）
+* ✅ DeepSeek V3/R1/V3.2
+* ✅ **[DeepSeek V4.1 Flash](docs/deepseek41.md)**（DSpark-3 推测解码、专家权重卸载、1 位和 2 位 GGUF）
+* ✅ Phi3 / Phi4（Phi-3、Phi-4、Phi-4-mini 等）
+* ✅ Gemma3/**Gemma4**（多模态）
+* ✅ Qwen3-VL（Dense、多模态）
+* ✅ MiroThinker-v1.5（30B、235B）
+
+**格式：** Safetensors（BF16、`FP8-blockwise`、GPTQ、AWQ、MXFP4、`NVFP4`）| GGUF（支持的量化类型取决于模型）| `ISQ`（即时量化）
 
 ### 🗜️ KV 缓存压缩
 
@@ -162,37 +251,6 @@ XINFER_MOE_OFFLOAD=0.2 xinfer \
 </details>
 
 [完整性能测试 →](docs/performance.md)
-
----
-
-## 🧠 支持的模型
-
-* ✅ LLaMa 系列（LLaMa2、LLaMa3、**LLaMa4**、IQuest-Coder）
-* ✅ Qwen 系列（Qwen2、Qwen3）
-* ✅ Qwen2/Qwen3 MoE 系列
-* ✅ Qwen3-Next 系列
-* ✅ Qwen3.5/3.6/3.8 Dense/MoE 系列（27B、35B、122B、397B、多模态）
-* ✅ Qwen3.8-Next 系列
-* ✅ Qwen4（Dense/MoE系列、27B、35B, QSA 注意力和 PLE）
-* ✅ **腾讯混元 Hy4.1 Flash**（文本和图像，支持 BF16 Safetensors、稀疏 MLA 和 Engram 嵌入表内存映射）
-* ✅ [Neutrino-2](docs/neutrino2.md)（CUDA 和 Metal，使用原生 FERMV510 服务端权重进行文本生成）
-* ✅ Muse-Glimmer-1.5-30B（文本和图像，支持 Safetensors 和 GGUF）
-* ✅ Mistral v1、v2
-* ✅ Mistral-3-VL Reasoning（3B、8B、14B、多模态）
-* ✅ GLM4（0414 版本）
-* ✅ GLM4 MoE（4.6/4.7）
-* ✅ GLM4.7 Flash
-* ✅ GLM 5.2（DeepSeek V3.2 DSA 架构）
-* ✅ DeepSeek V3/R1/V3.2
-* ✅ **DeepSeek V4**（支持 通过 `--isq w2` 实现 2-bit权重加载）
-* ✅ Phi3 / Phi4（Phi-3、Phi-4、Phi-4-mini 等）
-* ✅ Gemma3/**Gemma4**（多模态）
-* ✅ Qwen3-VL（Dense、多模态）
-* ✅ MiroThinker-v1.5（30B、235B）
-
-**格式：** Safetensors（BF16、`FP8-blockwise`、GPTQ、AWQ、MXFP4、`NVFP4`）| GGUF（所有量化类型）| `ISQ`（即时量化，含 DeepSeek V4 MoE 的 **2-bit W2**）
-
-> **DeepSeek V4 Flash + 2-bit ISQ：** `--isq w2` 在加载时将 MXFP4 路由专家重打包为 2-bit。双卡张量并行（`--d 0,1`）下，模型权重约占用 **每卡 46 GB**（合计 **46 × 2 GB**）。
 
 ---
 
@@ -281,9 +339,6 @@ xinfer --d 0,1,2,3,4,5,6,7 --m /path/Hy4.1-flash --agent
 # ISQ 即时量化
 xinfer --m Qwen/Qwen3.6-35B-A3B --isq q4k
 
-# DeepSeek V4 Flash（2-bit ISQ MoE，双卡约每卡 46 GB 权重）
-xinfer --d 0,1 --m /path/DeepSeek-V4-Flash --isq w2 --kv-fraction 0.7 --agent
-
 # NVFP4 模型
 xinfer --m unsloth/Qwen3.6-27B-NVFP4
 
@@ -333,9 +388,6 @@ xinfer --m Qwen/Qwen3.6-35B-A3B --isq q4k --kvcache-dtype turbo4
 
 # Metal ISQ
 xinfer --m /path/Qwen3-4B --isq q6k
-
-# DeepSeek V4 Flash：路由 MoE 专家 2-bit W2 ISQ（双卡 TP，约每卡 46 GB 权重）
-xinfer --d 0,1 --m /path/DeepSeek-V4-Flash --isq w2 --kv-fraction 0.7
 ```
 
 </details>
@@ -616,16 +668,19 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 | `--frequency-penalty` | 高频惩罚（−2 到 2） |
 | `--mcp-config` | MCP 服务器 JSON 配置 |
 | `--mcp-command` / `--mcp-args` | 单个 MCP 服务器命令及参数 |
-| `--num-speculative-tokens` | 每步推测草稿 token 数。在含 MTP 层的模型上启用**内置 MTP**，例如 `--num-speculative-tokens 3` |
+| `--ngram` | [DeepSeek V4.1](docs/deepseek41.md#gguf-setup) 的 Engram GGUF 文件或原始权重目录。 |
+| `--ngram-cache-mib` | Engram 主机缓存大小，单位为 MiB，默认 `2048`。 |
+| `--num-speculative-tokens` | 每步最多提议的 token 数。支持内置 MTP、DFlash2 和 DSpark-3（1–5）。 |
 | [`--lora NAME=SOURCE`](docs/lora.md) | 注册 PEFT 适配器。可重复指定多个适配器，每个请求通过 `基础模型ID:适配器名` 选择。 |
-| `--draft-model` | 外部 **DFlash2** 草稿模型（HuggingFace ID 或本地目录）。设置后使用 DFlash2，而非内置 MTP。 |
+| `--draft-model` | DeepSeek V4.1 的 DSpark-3 GGUF 文件或官方模型目录。其他支持的模型可指定 DFlash2 的 Hugging Face ID 或本地目录。 |
 
 ### 环境变量
 
 | 变量 | 描述 |
 |---|---|
 | `XINFER_NVFP4_FORCE_LUT=1` | 强制 NVFP4 软件解码使用 LUT（查找表）路径替代 Blackwell (SM100+) 硬件 FP4 指令。精度更高，适用于对解码精度有要求的场景。 |
-| `XINFER_ENABLE_FLASHMLA` | 设置为 `1` 或 `true` 时启用 DeepSeek V4 稀疏 MLA 加速。默认未设置，因此默认使用保精度的自定义 BF16 稀疏注意力内核。 |
+| `XINFER_V4_VRAM_MIB` | [DeepSeek V4.1 模型显存预算](docs/deepseek41.md#memory-budgets)，单位为 MiB，默认自动分配。 |
+| `XINFER_V4_DEMAND_EXPERTS` | 设为 `1` 时，按需从磁盘读取未命中的 V4.1 专家权重。 |
 | `XINFER_SSE_BUFFER_SIZE=256` | 每个客户端连接的 SSE 流式缓冲区大小（默认：256）。对于慢速网络代理或高吞吐模型，可适当增大。 |
 | `XINFER_QWEN4_PLE_STORAGE=ram` | Qwen4 PLE 存储方式。默认 `ram` 会在启动时将 19.07 GiB FP8 表读入主机 RAM；设置为 `mmap` 可改用 safetensors 文件的按需映射读取。 |
 | `SM90_LOWER_PRECISION_GDN_PREFILL=1` | 在 Hopper (SM90) GPU 上启用 FlashInfer SM90 持久化内核加速 GatedDeltaNet (GDN) 预填充。可为 Qwen3.5/3.6 等混合架构模型带来预填充加速，但精度略有损失。|
@@ -664,7 +719,7 @@ SM90_LOWER_PRECISION_GDN_PREFILL=1 xinfer --m Qwen/Qwen3.5-35B-A3B-FP8 --agent
 * [x] TurboQuant KV Cache（2-4 位压缩，WHT 旋转量化）
 * [x] FP8 模型（CUDA: MoE, Dense; Metal: Dense）
 * [x] **GLM 5.2（DeepSeek V3.2 + DSA）**
-* [x] DeepSeek V4（Flash）+ 2-bit W2 ISQ MoE（约每卡 46 GB 权重 × 2）
+* [x] DeepSeek V4.1 Flash CUDA 文本推理，支持分页 KV 缓存和专家卸载
 * [ ] 支持更多模型类型（Kimi K2 等）
 * [x] CPU KV Cache 卸载
 * [x] PD（Prefill/Decode）分离（CUDA）

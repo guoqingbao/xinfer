@@ -777,6 +777,38 @@ You are MiniMax.
     }
 
     #[test]
+    fn deepseek_v41_schema_calls_and_results() {
+        let tool = crate::tools::function_tool("lookup", "Look up entries").build();
+        let mut template = build_template(crate::models::deepseek4::CHAT_TEMPLATE, false);
+        template.set_messages(
+            &serde_json::from_value(serde_json::json!([
+                {"role":"system","content":"Answer","num_images":0},
+                {"role":"user","content":"Search","num_images":0},
+                {"role":"assistant","content":"","num_images":0,"tool_calls":[
+                    {"function":{"name":"lookup","arguments":{"query":"x && y","limit":2}}},
+                    {"function":{"name":"lookup","arguments":{}}}
+                ]},
+                {"role":"tool","content":"A","num_images":0},
+                {"role":"tool","content":"B","num_images":0}
+            ]))
+            .unwrap(),
+        );
+        let prompt = template.apply_chat_template(&vec![tool], false).unwrap();
+        assert!(
+            prompt.starts_with("<｜System｜>Answer\n\n## Tools"),
+            "{prompt}"
+        );
+        assert_eq!(prompt.matches("Look up entries").count(), 1);
+        assert_eq!(
+            prompt.matches("<｜DSML｜ invoke name=\"lookup\">").count(),
+            2
+        );
+        assert!(prompt.contains("name=\"query\" string=\"true\">x && y</｜DSML｜ parameter>"));
+        assert!(prompt.contains("name=\"limit\" string=\"false\">2</｜DSML｜ parameter>"));
+        assert!(prompt.ends_with("<｜User｜><tool_result>A</tool_result>\n\n<tool_result>B</tool_result><｜Assistant｜></think>"));
+    }
+
+    #[test]
     fn minimax_template_renders_tools_block_and_xml_instruction() {
         let tool = crate::tools::function_tool("search_web", "Search the web")
             .parameters_schema(serde_json::json!({

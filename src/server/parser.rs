@@ -13,6 +13,8 @@ use tool_parser::{
     ParserFactory, ToolParser as ExternalToolParser,
 };
 
+const DSML_START: &str = "<｜DSML｜ calls>";
+const DSML_END: &str = "</｜DSML｜ calls>";
 const ATEM_START: &str = "<atem:function_calls>";
 const ATEM_END: &str = "</atem:function_calls>";
 
@@ -424,6 +426,14 @@ impl ToolConfig {
                     end_is_special: true,
                 }
             }
+            ModelType::DeepSeekV4 => ToolConfig {
+                start_token_ids: start_ids,
+                end_token_ids: end_ids,
+                start_token_str: DSML_START.into(),
+                end_token_str: DSML_END.into(),
+                start_is_special: false,
+                end_is_special: false,
+            },
             ModelType::MuseGlimmer => ToolConfig {
                 start_token_ids: start_ids,
                 end_token_ids: end_ids,
@@ -464,8 +474,7 @@ impl ToolConfig {
             | ModelType::GLM5
             | ModelType::Yi
             | ModelType::StableLM
-            | ModelType::DeepSeek
-            | ModelType::DeepSeekV4 => ToolConfig {
+            | ModelType::DeepSeek => ToolConfig {
                 start_token_ids: HashSet::new(),
                 end_token_ids: HashSet::new(),
                 start_token_str: "<tool_call>".to_string(),
@@ -961,17 +970,15 @@ impl StreamToolParser {
         std::mem::take(&mut self.saw_buffer_parse_activity)
     }
 
-    // Muse removes the recipient headers between commentary and calls. An
-    // opener can therefore start anywhere, even in the last token of prose.
-    // In Normal mode hold only a possible split opener. Once confirmed, keep
-    // the XML out of content and use the ATEM parser, not incremental JSON.
-    async fn process_atem_chunk(&mut self, text: &str) -> StreamResult {
+    // Muse and DeepSeek may split an XML opener across several tokens
+    // or append it to prose. Hold a possible prefix until it is unambiguous.
+    async fn process_xml_chunk(&mut self, text: &str) -> StreamResult {
         self.buffer.push_str(text);
         if self.state == ParserState::Normal {
             if self.in_code_block || (self.in_reasoning() && !self.detect_tools_in_reasoning) {
                 return StreamResult::Content(std::mem::take(&mut self.buffer));
             }
-            if let Some(start) = self.buffer.find(ATEM_START) {
+            if let Some(start) = self.buffer.find(&self.config.start_token_str) {
                 self.state = ParserState::Buffering;
                 if start > 0 {
                     return StreamResult::Content(self.buffer.drain(..start).collect());
@@ -980,7 +987,7 @@ impl StreamToolParser {
                 let end = self
                     .buffer
                     .rfind('<')
-                    .filter(|&i| ATEM_START.starts_with(&self.buffer[i..]))
+                    .filter(|&i| self.config.start_token_str.starts_with(&self.buffer[i..]))
                     .unwrap_or(self.buffer.len());
                 return StreamResult::Content(self.buffer.drain(..end).collect());
             }
@@ -988,7 +995,9 @@ impl StreamToolParser {
 
         // A chunk may join the close of one call to the start of the next.
         // Retain both until a complete boundary so neither tag is split off.
-        if self.buffer.trim_end().ends_with(ATEM_END) && self.has_complete_tool_envelope() {
+        if self.buffer.trim_end().ends_with(&self.config.end_token_str)
+            && self.has_complete_tool_envelope()
+        {
             let calls = self.parse_complete_with_fallback(&self.buffer).await;
             if !calls.is_empty() {
                 self.buffer.clear();
@@ -1015,8 +1024,11 @@ impl StreamToolParser {
             self.update_reasoning_state(token_text);
         }
 
-        if self.config.start_token_str == ATEM_START {
-            return self.process_atem_chunk(token_text).await;
+        if matches!(
+            self.config.start_token_str.as_str(),
+            ATEM_START | DSML_START
+        ) {
+            return self.process_xml_chunk(token_text).await;
         }
 
         match self.state.clone() {
@@ -1160,8 +1172,12 @@ impl StreamToolParser {
     /// Tries to build tool calls first; if unsuccessful, returns buffered text for flushing.
     pub async fn finalize_buffered_tool_calls(&mut self) -> Option<BufferedFinalizeResult> {
         if !matches!(self.state, ParserState::Buffering) {
-            // A trailing "<" or other unconfirmed ATEM prefix is still prose.
-            if self.config.start_token_str == ATEM_START && !self.buffer.is_empty() {
+            // A trailing "<" or other unconfirmed XML prefix is still prose.
+            if matches!(
+                self.config.start_token_str.as_str(),
+                ATEM_START | DSML_START
+            ) && !self.buffer.is_empty()
+            {
                 return Some(BufferedFinalizeResult::FlushBuffer(std::mem::take(
                     &mut self.buffer,
                 )));
@@ -1560,6 +1576,9 @@ impl StreamToolParser {
                 && inner.matches("<tool_call:opensource>").count()
                     == parse_hy_tool_calls(inner, &self.tools).len();
         }
+        if self.config.start_token_str == DSML_START {
+            return Self::complete_dsml(inner);
+        }
         if self.config.start_token_str == ATEM_START {
             return inner.contains("<atem:invoke ")
                 && inner.ends_with("</atem:invoke>")
@@ -1669,7 +1688,50 @@ impl StreamToolParser {
         open_count > 0 && open_count == close_count
     }
 
+    fn complete_dsml(inner: &str) -> bool {
+        inner.ends_with("</｜DSML｜ invoke>")
+            && Self::has_balanced_xml_tags(inner, "<｜DSML｜ invoke ", "</｜DSML｜ invoke>")
+            && inner.matches("<｜DSML｜ parameter ").count()
+                == inner.matches("</｜DSML｜ parameter>").count()
+    }
+
     pub async fn parse_complete_with_fallback(&self, text: &str) -> Vec<ToolCall> {
+        if self.config.start_token_str == DSML_START {
+            // The external parser also accepts bare invocations and partial
+            // batches. Never dispatch a truncated tool batch at EOS.
+            let Some((prefix, body)) = text.split_once(DSML_START) else {
+                return vec![];
+            };
+            let Some((inner, _)) = body.split_once(DSML_END) else {
+                return vec![];
+            };
+            if !Self::complete_dsml(inner.trim())
+                || prefix
+                    .lines()
+                    .filter(|l| l.trim_start().starts_with("```"))
+                    .count()
+                    % 2
+                    != 0
+                || (!self.detect_tools_in_reasoning
+                    && prefix
+                        .rsplit_once("<think>")
+                        .is_some_and(|(_, rest)| !rest.contains("</think>")))
+            {
+                return vec![];
+            }
+            let end = prefix.len() + DSML_START.len() + inner.len() + DSML_END.len();
+            return self
+                .parser
+                .parse_complete(&text[prefix.len()..end])
+                .await
+                .map(|(_, calls)| {
+                    calls
+                        .into_iter()
+                        .map(crate::tools::tool_call_from_parser)
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
         if self.config.start_token_str == "<tool_calls:opensource>" {
             return parse_hy_tool_calls(text, &self.tools);
         }
@@ -1841,7 +1903,8 @@ impl StreamToolParser {
                 "glm47_moe"
             }
             ModelType::Yi | ModelType::StableLM => "qwen",
-            ModelType::DeepSeek | ModelType::DeepSeekV4 => "deepseek",
+            ModelType::DeepSeek => "deepseek",
+            ModelType::DeepSeekV4 => "deepseek_v41",
             ModelType::MiniMax => "minimax_m2",
         }
     }
@@ -2299,8 +2362,9 @@ impl StreamToolParser {
         }
 
         (min_prefix_len..marker_len).rev().any(|len| {
-            let prefix = &marker[..len];
-            text.contains(prefix)
+            marker
+                .get(..len)
+                .is_some_and(|prefix| text.contains(prefix))
         })
     }
 
@@ -2325,7 +2389,9 @@ impl StreamToolParser {
 
         let mut out = text.to_string();
         for len in (min_prefix_len..marker_len).rev() {
-            let prefix = &marker[..len];
+            let Some(prefix) = marker.get(..len) else {
+                continue;
+            };
             out = out.replace(prefix, &Self::escape_marker_for_display(prefix));
         }
         out
@@ -2727,6 +2793,63 @@ mod tests {
         );
         assert_eq!(calls[1].function.name, "time");
         assert!(parse_hy_tool_calls("<tool_call:opensource>time", &[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn deepseek_v41_spaced_dsml() {
+        let mut parser = StreamToolParser::new(ModelType::DeepSeekV4, "local".into());
+        let calls = concat!(
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"bash\">\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">echo \"sources\" && find ./src -type f | head -10</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"description\" string=\"true\">List source files</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n",
+            "<｜DSML｜ invoke name=\"bash\">\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">git status --short && git diff --stat</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"description\" string=\"true\">Summarize changes</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n",
+            "</｜DSML｜ calls>"
+        );
+        let text = format!("Inspect files.\n\n{calls}");
+        let complete = parser.parse_complete_with_fallback(&text).await;
+        assert_eq!(complete.len(), 2);
+        assert_ne!(complete[0].id, complete[1].id);
+        assert!(parser
+            .parse_complete_with_fallback(text.trim_end_matches(DSML_END))
+            .await
+            .is_empty());
+        assert!(parser
+            .parse_complete_with_fallback(&format!(
+                "```
+{text}
+```"
+            ))
+            .await
+            .is_empty());
+        let mut content = String::new();
+        let mut streamed = vec![];
+        for c in text.chars() {
+            match parser.process_token(0, &c.to_string()).await {
+                StreamResult::ToolCalls(v) => streamed.extend(v),
+                StreamResult::Content(s) => content.push_str(&s),
+                StreamResult::Buffering => (),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(content.trim_end(), "Inspect files.");
+        assert_eq!(streamed.len(), 2);
+        for (i, call) in streamed.iter().enumerate() {
+            assert_eq!(call.function.name, "bash");
+            assert_eq!(call.function.arguments, complete[i].function.arguments);
+            let args: Value =
+                serde_json::from_str(call.function.arguments.as_deref().unwrap()).unwrap();
+            assert!(args["command"]
+                .as_str()
+                .unwrap()
+                .contains(["find ./src", "git status"][i]));
+        }
+        assert!(!parser.contains_tool_markup("plain text"));
+        assert_ne!(parser.sanitize_tool_markup_for_display(calls), calls);
     }
 
     #[tokio::test]

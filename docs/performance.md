@@ -30,7 +30,7 @@ Prefill and decode rates are separate medians over three requests after
 one warmup. The NVFP4 models used software FP4 on Hopper.
 The [per-request CSV](../bench/xinfer-512-server-runs.csv)
 contains the prompt lengths and both rates for all 39 runs, including the
-[12-layer DeepSeek diagnostic](#deepseek-v4-flash-memory-and-measurement).
+historical 12-layer DeepSeek V4 diagnostic.
 
 Both Qwen4 formats also returned the expected numbers for 24 multiplication
 prompts and eight passcode retrieval prompts each. The retrieval prompts
@@ -66,30 +66,9 @@ three `Decoded` rates in the server log separately. The client reports
 streaming latency and counts decode tokens after the first visible token,
 so its rates can differ from the table.
 
-### DeepSeek V4 Flash memory and measurement
+### DeepSeek V4.1 Flash
 
-The single-GPU diagnostic used the first 12 of 43 layers with their original
-compression ratios. Its rates apply only to this reduced checkpoint.
-Full-model throughput remains unverified.
-
-| Model | Weight format | Input tokens | Prefill (tok/s) | Decode (tok/s) |
-|---|---|---:|---:|---:|
-| DeepSeek-V4-Flash (12/43 layers, diagnostic) | MXFP4 experts | 1,018 | 2,526.05 | 127.52 |
-
-The diagnostic used the same 512-token benchmark with `--kv-fraction 0.15`,
-`--prefill-chunk-size 1024` and `--max-num-seqs 1`. Omit `--max-model-len`
-when setting `--kv-fraction`.
-
-For the full checkpoint on two 80 GB GPUs, start with one sequence and
-check the reported KV block count and token capacity before increasing
-the request length or concurrency. The following command starts the server
-for a separate two-GPU run.
-
-```bash
-target/release/xinfer --m /data/DeepSeek-V4-Flash --d 0,1 --max-num-seqs 1 \
-  --kv-fraction 0.55 --prefill-chunk-size 1024 --disable-prefix-cache \
-  --server 127.0.0.1:9906
-```
+See the [full-model H800 comparison with Strata](../ReadMe.md#deepseek41) for separate prefill and decode rates with DSpark-3 on and off. The [benchmark guide](deepseek41.md#benchmarks) covers the 512-token workload and GPU memory limits.
 
 ### Qwen4 FP8 batch throughput
 

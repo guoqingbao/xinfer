@@ -550,9 +550,11 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
         ensure!(
             jobs.is_empty()
                 && *admission == Some(0)
-                && app.engine.read().agent_snapshot()["active"]
-                    .as_array()
-                    .is_some_and(Vec::is_empty),
+                && app.engine.try_read().is_some_and(|e| {
+                    e.agent_snapshot()["active"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty)
+                }),
             "Wait for active requests and agent sessions to finish"
         );
         ensure!(

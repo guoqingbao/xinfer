@@ -21,25 +21,33 @@ use xinfer::utils::get_dtype;
 fn main() -> Result<()> {
     #[cfg(unix)]
     xinfer::agent::control::supervise().map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-    run()
+    if std::env::args().nth(1).as_deref() == Some("runner") {
+        return run(None);
+    }
+    let args = Args::parse();
+    // Set the model loader override before Tokio or runner threads exist.
+    // The CLI supervisor replays this option on a workspace restart.
+    if let Some(mib) = args.ngram_cache_mib {
+        std::env::set_var("XINFER_V4_NGRAM_CACHE_MIB", mib.to_string());
+    }
+    run(Some(args))
 }
 
 #[tokio::main]
-async fn run() -> Result<()> {
+async fn run(cli: Option<Args>) -> Result<()> {
     // When invoked as `xinfer runner --sock ... --uuid ...`, run the GPU worker subprocess.
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 && args[1] == "runner" {
+    let Some(mut args) = cli else {
+        let args: Vec<String> = std::env::args().collect();
         let runner_args: Vec<String> = std::iter::once(args[0].clone())
             .chain(args[2..].iter().cloned())
             .collect();
         xinfer::runner::run_runner_process(runner_args)
             .map_err(|e| candle_core::Error::Msg(format!("{e}")))?;
         return Ok(());
-    }
+    };
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();
-    let mut args = Args::parse();
     args.normalize_model_args()?;
     if args.agent {
         args.ui_server = true;

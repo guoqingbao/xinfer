@@ -1957,3 +1957,10 @@ dialog.wide {
     display: none;
   }
 }
+
+.ngramStatus { cursor: help; }
+.ngramStatus.reading {
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+  color: #945000;
+}
+[data-theme='dark'] .ngramStatus.reading { color: #ffc27c; }

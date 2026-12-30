@@ -1087,6 +1087,7 @@ impl ModelType {
             "GLM4MoEForCausalLM" => Some(ModelType::GLM4MoE),
             "YiForCausalLM" => Some(ModelType::Yi),
             "StableLmForCausalLM" => Some(ModelType::StableLM),
+            "DeepseekV41ForCausalLM" | "deepseek_v41" | "deepseek41" => Some(ModelType::DeepSeekV4),
             "DeepSeekForCausalLM" => Some(ModelType::DeepSeek),
             "Mistral3VForConditionalGeneration" => Some(ModelType::Mistral3VL),
             "Qwen3VLMoEForConditionalGeneration" => Some(ModelType::Qwen3VL),

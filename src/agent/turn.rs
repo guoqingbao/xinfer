@@ -94,7 +94,16 @@ pub(super) async fn run(
         ensure!(!jobs.contains_key(&id), "Session already running");
         ensure!(jobs.len() < 16, "Too many active sessions");
         let mut s = app.db.get(&id)?;
-        let model = turn_model(&app.engine.read().econfig, &app.model, s.lora.as_deref())?;
+        // Never wait for the engine with the session table locked.
+        let model = if s.lora.is_none() && !app.lora_enabled {
+            app.model.clone()
+        } else {
+            let engine = app
+                .engine
+                .try_read()
+                .context("Engine busy, retry adapter selection")?;
+            turn_model(&engine.econfig, &app.model, s.lora.as_deref())?
+        };
         if s.executor != "local" {
             app.remote(&s.executor)?;
         } else {
@@ -712,12 +721,14 @@ async fn turn(
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let decode_tps = app.jobs.lock().get_mut(&s.id).and_then(|j| {
+        let seq = app.jobs.lock().get_mut(&s.id).and_then(|j| {
             j.partial.clear();
-            app.rec.final_rate(j.decode.take()?.id)
+            Some(j.decode.take()?.id)
         });
+        let decode_tps = seq.and_then(|id| app.rec.final_rate(id));
+        let ngram = seq.and_then(|id| app.rec.cache_status(id, true));
         step += 1;
-        let context = json!({"usage":usage,"parts":parts,"limit":app.limit,"step":step,"decode_tps":decode_tps});
+        let context = json!({"usage":usage,"parts":parts,"limit":app.limit,"step":step,"decode_tps":decode_tps,"ngram":ngram});
         app.db.event(&s.id, "context", context)?;
         if calls.is_empty() {
             ensure!(

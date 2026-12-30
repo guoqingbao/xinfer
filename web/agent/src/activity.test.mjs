@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { histogram, parseEvent } from './activity.mjs'
+import { histogram, parseEvent, cacheRate } from './activity.mjs'
 
 test('API header timing and error status use the server log format', () => {
   assert.deepEqual(
@@ -44,4 +44,13 @@ test('volume includes the latest event and counts coincident events', () => {
   assert.deepEqual(bins.at(-1).kinds, { api: 1, error: 1 })
   assert.equal(max, 2)
   assert.equal(histogram([rows[0], rows[2]]).max, 2)
+})
+
+test('Engram activity counts GPU and CPU hits once and retains small misses', () => {
+  const ngram = {seq:0, prefill:true, hits:80, gpu_hits:10, misses:10, evictions:1, used:10, capacity:32, wait_ms:385}
+  assert.deepEqual(parseEvent({kind:'ngram',message: JSON.stringify(ngram)}),{ngram})
+  assert.equal(cacheRate(ngram),'90.0%')
+  assert.equal(cacheRate({...ngram, hits:100000, misses:1}),'>99.9%')
+  assert.deepEqual(parseEvent({kind:'ngram', message:'unstructured'}),{})
+  assert.deepEqual(parseEvent({kind:'ngram', message:'{}'}),{})
 })

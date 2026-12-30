@@ -268,6 +268,8 @@ pub enum MessageType {
     // Preserve the base wire format and all existing bincode discriminants.
     RunLoraPrefill(Vec<(Sequence, Vec<String>)>),
     RunLoraDecode(Vec<(DecodeSequence, Vec<String>)>),
+    InitCachePlan(crate::utils::kvcache_allocator::KVCacheAllocation),
+    CacheStatus(crate::core::CacheStatus),
 }
 
 impl MessageType {
@@ -294,6 +296,22 @@ impl MessageType {
             other => other,
         }
     }
+}
+
+/// Only forward-pass callbacks send progress frames. They are emitted by
+/// the runner thread, in order, before the final response on this stream.
+pub fn observe_cache(
+    runner: &crate::core::runner::ModelRunner,
+    stream: &LocalStream,
+) -> std::io::Result<()> {
+    use interprocess::TryClone;
+    let mut socket = vec![stream.try_clone()?];
+    runner.observe_cache(move |event| {
+        if let Err(err) = send_local(&mut socket, &MessageType::CacheStatus(event), false) {
+            crate::log_warn!("Cache status delivery failed: {err}");
+        }
+    });
+    Ok(())
 }
 
 //inter-node communication
@@ -361,14 +379,15 @@ pub fn send_and_expect_ack(
     msg: &MessageType,
     stage: &str,
     rank: usize,
-) -> candle_core::Result<()> {
+) -> candle_core::Result<Option<crate::utils::kvcache_allocator::KVCacheAllocation>> {
     use interprocess::TryClone;
     send_local(&mut vec![stream.try_clone()?], msg, true)?;
 
     crate::log_info!("Waiting runner {} {} response...", rank, stage);
 
     match receive_local(stream, false)? {
-        MessageType::InitAck(true) => Ok(()),
+        MessageType::InitAck(true) => Ok(None),
+        MessageType::InitCachePlan(plan) if matches!(msg, MessageType::Init(_)) => Ok(Some(plan)),
         _ => candle_core::bail!("Runner {} failed during {}", rank, stage),
     }
 }
@@ -738,6 +757,7 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
         }
     };
 
+    observe_cache(&runner, &stream)?;
     model_loaded.store(true, Ordering::SeqCst);
     loop {
         match receive_local(&mut stream, false) {

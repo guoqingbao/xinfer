@@ -10,6 +10,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::{thread, time};
+// The CLI workspace is served while the runner initializes. Publish only
+// aggregate counts, without exposing model paths or holding the IPC lock.
+pub(crate) static LOAD_PROGRESS: parking_lot::Mutex<(usize, usize)> =
+    parking_lot::Mutex::new((0, 0));
+
 pub trait ProgressLike: Send + Sync {
     /// Returns Ok with progress values, or Err if the connection is broken
     /// (e.g. runner process crashed during model loading).
@@ -191,6 +196,7 @@ pub fn progress_worker(
     progress_reporter: &Arc<RwLock<Box<dyn ProgressLike>>>,
 ) -> std::thread::JoinHandle<()> {
     let mut finished_map = HashMap::<usize, usize>::new();
+    *LOAD_PROGRESS.lock() = (0, length);
     let reporter = progress_reporter.clone();
     let progress_bar = Some(Progress::new(num_shards, length));
     let handle = thread::spawn(move || loop {
@@ -205,6 +211,9 @@ pub fn progress_worker(
                         }
                     }
 
+                    if let Some(done) = finished_map.values().min() {
+                        *LOAD_PROGRESS.lock() = ((*done).min(length), length);
+                    }
                     if finished_map.values().all(|v| v >= &length) {
                         if let Some(pb) = progress_bar.as_ref() {
                             pb.finish();

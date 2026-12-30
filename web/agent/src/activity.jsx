@@ -6,6 +6,7 @@ import {
   CircleAlert,
   Clock3,
   Cpu,
+  Database,
   GitBranch,
   Globe,
   ListFilter,
@@ -18,12 +19,13 @@ import {
   X,
 } from 'lucide-react'
 import { api, usePoll, useT, CopyButton, num } from './lib'
-import { parseEvent, histogram } from './activity.mjs'
+import { parseEvent, histogram, cacheRate } from './activity.mjs'
 import './activity.css'
 
 const kinds = {
   api: [Globe, 'API', 'API'],
   inference: [Cpu, 'Inference', '推理'],
+  ngram: [Database, 'N-gram', 'N-gram'],
   tool: [Terminal, 'Tool', '工具'],
   git: [GitBranch, 'Git', 'Git'],
   executor: [Plug, 'Executor', '执行器'],
@@ -128,6 +130,11 @@ function Entry({ row, sessions }) {
         {t('Headers', '响应头')} <b>{when(e.headers)}</b>
       </>
     )
+  } else if (e.ngram) {
+    const n = e.ngram
+    title = <><b>#{n.seq}</b> · {n.prefill ? t('Prefill', '预填充') : t('Decode', '解码')} · {num(n.misses)} {t('row misses','行未命中')}</>
+    info = <>{cacheRate(n)} {t('hit','命中')} <i /> {num(n.evictions)} {t('evictions','行被淘汰')}</>
+    timing = <>{t('Wait', '等待')} <b>{when(n.wait_ms)}</b></>
   } else if (e.sequence) {
     title = (
       <>
@@ -172,6 +179,14 @@ function Entry({ row, sessions }) {
           </span>
           <CopyButton text={row.message} />
         </div>
+        {e.ngram && (
+          <div className="logRates">
+            <b>{t('Row hits', '命中行数')}</b>
+            <span>GPU {num(e.ngram.gpu_hits)}</span>
+            <span>CPU {num(e.ngram.hits)}</span>
+            <span>{t('CPU rows in use','CPU 已用行数')} {num(e.ngram.used)} / {num(e.ngram.capacity)}</span>
+          </div>
+        )}
         {e.sequence && (
           <div className="logRates">
             <b>{e.model}</b>

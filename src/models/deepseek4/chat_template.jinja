@@ -1,0 +1,62 @@
+{%- macro schemas() -%}
+## Tools
+
+Use the available tools by writing a block in this format:
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="$TOOL_NAME">
+<｜DSML｜ parameter name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+Use string="true" for literal strings and string="false" for JSON numbers, booleans, arrays, objects and null. You may include multiple invocations in one block. Use only the names and parameters in the following schemas.
+
+### Available Tool Schemas
+
+{% for tool in tools -%}
+{{ tool.function | tojson }}
+{% endfor -%}
+{%- endmacro -%}
+
+{{- bos_token or '' -}}
+{%- if tools and (not messages or messages[0].role not in ['system', 'developer']) -%}
+    {{- '<｜System｜>' ~ schemas() -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- if message.role in ['system', 'developer'] -%}
+        {{- '<｜System｜>' ~ message.content -}}
+        {%- if loop.first and tools -%}{{- '\n\n' ~ schemas() -}}{%- endif -%}
+    {%- elif message.role == 'user' -%}
+        {{- '<｜User｜>' ~ message.content -}}
+    {%- elif message.role == 'assistant' -%}
+        {{- '<｜Assistant｜>' -}}
+        {%- if enable_thinking and message.reasoning_content -%}
+            {{- '<think>' ~ message.reasoning_content -}}
+        {%- endif -%}
+        {{- '</think>' ~ message.content -}}
+        {%- if message.tool_calls -%}
+            {{- '\n\n<｜DSML｜ calls>\n' -}}
+            {%- for call in message.tool_calls -%}
+                {{- '<｜DSML｜ invoke name="' ~ call.function.name ~ '">\n' -}}
+                {%- for name, value in call.function.arguments | items -%}
+                    {{- '<｜DSML｜ parameter name="' ~ name ~ '" string="' -}}
+                    {%- if value is string -%}
+                        {{- 'true">' ~ value -}}
+                    {%- else -%}
+                        {{- 'false">' ~ (value | tojson) -}}
+                    {%- endif -%}
+                    {{- '</｜DSML｜ parameter>\n' -}}
+                {%- endfor -%}
+                {{- '</｜DSML｜ invoke>\n' -}}
+            {%- endfor -%}
+            {{- '</｜DSML｜ calls>' -}}
+        {%- endif -%}
+        {{- eos_token or '' -}}
+    {%- elif message.role == 'tool' -%}
+        {{- '\n\n' if not loop.first and messages[loop.index0-1].role == 'tool' else '<｜User｜>' -}}
+        {{- '<tool_result>' ~ message.content ~ '</tool_result>' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<｜Assistant｜><think>' if enable_thinking else '<｜Assistant｜></think>' -}}
+{%- endif -%}

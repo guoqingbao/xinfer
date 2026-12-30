@@ -11,19 +11,13 @@
 | | Feature | Details |
 |---|---|---|
 | **0️⃣** | Zero Python dependencies | Pure Rust backend — no PyTorch, no CUDA Python bindings |
-| **⚡** | Fast | Native Flash Attention, FlashInfer, CUDA Graphs, continuous batching, prefix caching, PD disaggregation. Up to **197 tok/s** decode for `30B+` models on consumer GPUs |
+| **⚡** | Fast | In a 4K counting test on one H800, xInfer ran [DeepSeek V4.1 Flash](#deepseek41) (IQ1_M) **63% faster at prefill** and **20% faster at decode** than Strata. With DSpark-3, decode reached **149.49 tok/s**. Consumer GPUs reach up to **197 tok/s** on `30B+` models. |
 | **🪶** | Tiny footprint | Core scheduling + attention logic in **< 5 000 lines** of Rust |
 | **🌍** | Cross-platform | CUDA (Linux/Windows), Metal (macOS). Same binary, same API |
 | **🏭** | Production-ready | OpenAI/Anthropic-compatible APIs, coding agent, chat and server monitoring, MCP tool calling, structured outputs, embedding + tokenizer endpoints, multi-token prediction (MTP) |
 | **🗜️** | Aggressive KV compression | TurboQuant (`2–4 bit` KV cache) extends context up to **4.3×** with minimal quality loss. Run `30B+` MoE models with **millions of context** on single 24/32 GB GPUs |
 | **🔥** | V100 + NVFP4 | First-ever NVFP4 + low-bit KV cache on V100 — no hardware FP4 needed, coherent output on legacy GPUs |
 | **🐍** | Lightweight Python bindings | Optional PyO3 wheel when you need a Python entry point |
-
----
-
-## 📽️ Demo
-
-<video src="pages/assets/demo.mp4" width="600" controls></video>
 
 ---
 
@@ -73,7 +67,7 @@ xinfer --m /home/Qwen3.6-35B-A3B --d 0,1 --agent
 python3 -m xinfer.server --m Qwen/Qwen3.6-27B-FP8 --kvcache-dtype turbo4 --agent
 ```
 
-**Speculative decoding (MTP & DFlash2)**
+**Speculative decoding (MTP, DSpark-3 and DFlash2)**
 
 Built-in MTP (model must include MTP heads):
 
@@ -88,7 +82,74 @@ xinfer --m Qwen/Qwen3.8-... --d 0,1 --agent \
   --draft-model <dflash2-draft-id-or-path> --num-speculative-tokens 7
 ```
 
-See [docs/speculative_decoding.md](docs/speculative_decoding.md) for details.
+See [speculative decoding](docs/speculative_decoding.md).
+
+<a id="deepseek41"></a>
+
+### ⚡ DeepSeek V4.1 Flash · CUDA
+
+Run the GGUF model, Engram and DSpark-3 on one 32 GiB GPU. If you [download the matching GGUF files and metadata](docs/deepseek41.md#download-ready-to-use-gguf-files), skip the export step.
+
+**Optional — export Engram and DSpark-3 from the official model.** Run once with about 120 GB of free disk space.
+
+```bash
+python3 -m pip install numpy ml_dtypes
+python3 bench/export_deepseek41.py /data/models/DeepSeek-V4.1-Flash-1017 ./flash-aux
+```
+
+**Use one main model quantization per folder.** For this example, `DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF` should contain only IQ1_M shards. Keep Engram and DSpark-3 in `AUX`. For downloads, substitute the actual filenames and keep the three JSON files beside Engram.
+
+```bash
+GG=/data/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF
+AUX=./flash-aux
+
+XINFER_V4_VRAM_MIB=30720 xinfer --m "$GG" \
+  --ngram "$AUX/engram-IQ4_NL.gguf" --ngram-cache-mib 8192 \
+  --draft-model "$AUX/dspark-3.gguf" --num-speculative-tokens 5 \
+  --temperature 0 --agent
+```
+
+#### DSpark-3 off
+
+| Input | VRAM | xInfer prefill t/s | Strata prefill t/s | xInfer decode t/s | Strata decode t/s | xInfer expert hits | Strata expert hits |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,024 | 80 GB | **722.1 (+61%)** | 448.7 | **76.07 (+20%)** | 63.21 | 99.50% | **99.63%** |
+| 4,096 | 80 GB | **1703.8 (+63%)** | 1048.2 | **75.80 (+20%)** | 63.29 | 99.72% | **99.87%** |
+| 8,192 | 80 GB | **2076.0 (+24%)** | 1671.3 | **74.96 (+19%)** | 63.12 | 99.76% | **99.94%** |
+| 15,872 | 80 GB | **2007.6 (+8.2%)** | 1856.0 | **73.31 (+17%)** | 62.66 | 99.70% | **99.92%** |
+| 1,024 | 30 GB | **541.5 (+6.4%)** | 508.9 | **63.31 (+6.0%)** | 59.75 | **92.75%** | 92.37% |
+| 1,024 | 15 GB | **728.3 (+8.5%)** | 671.5 | **55.38 (+12%)** | 49.56 | **81.60%** | 70.87% |
+
+***
+
+#### DSpark-3 on
+
+| Input | VRAM | xInfer prefill t/s | Strata prefill t/s | xInfer decode t/s | Strata decode t/s | xInfer expert hits | Strata expert hits |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,024 | 80 GB | **862.7 (+54%)** | 561.4 | **149.18 (+2.8%)** | 145.08 | 99.50% | 99.91% |
+| 4,096 | 80 GB | **1690.5 (+20%)** | 1414.4 | **149.49 (+3.2%)** | 144.84 | 99.66% | 99.93% |
+| 1,024 | 30 GB | **723.7 (+70%)** | 424.7 | 133.82 (-4.7%) | **140.38** | 96.50% | 88.45% |
+| 1,024 | 15 GB | **723.2 (+9.2%)** | 662.4 | **105.22 (+6.3%)** | 99.02 | 74.45% | 55.64% |
+
+#### Settings and benchmark notes
+
+Open the **Agent UI** link printed in the terminal. Keep the link private.
+
+| Setting | How to use it |
+|---|---|
+| `--ngram` | Required for GGUF. Use the Engram GGUF file or a directory containing the original Engram weights. |
+| `--ngram-cache-mib` | Host RAM for Engram. `8192` gives 8 GiB, `2048` is the default and `0` disables the host row cache. |
+| `--draft-model` | Optional. Pass a matching DSpark-3 GGUF file or the official directory. The default is up to 5 proposals per step. |
+| `XINFER_V4_VRAM_MIB` | GPU memory budget for the model in MiB. `30720` gives 30 GiB, leaving room for CUDA on a 32 GiB GPU. Omit for automatic sizing. |
+
+**Engram warms up automatically.** The first prompt can be slow while xInfer reads from disk. A larger CPU cache can reduce repeat reads across turns. See [cache sizing](docs/deepseek41.md#engram-cache), [low-VRAM settings](docs/deepseek41.md#memory-budgets) and [official MXFP4 usage](docs/deepseek41.md#official-model).
+
+**One H800 · IQ1_M · 6 experts per layer · greedy counting · 512 output tokens · prefix caching off**
+
+The benchmark uses original FP8 Engram. The example above uses IQ4_NL. Percentages in parentheses compare throughput with Strata. With DSpark, xInfer counts target expert hits and Strata counts both target and draft experts. [Benchmark setup](docs/deepseek41.md#benchmarks)
+
+
+---
 
 ### 🧩 MoE Expert Offloading
 
@@ -99,9 +160,36 @@ XINFER_MOE_OFFLOAD=0.2 xinfer \
   --m Qwen/Qwen3.5-35B-A3B-FP8 --d 0,1 --agent
 ```
 
-See the [MoE expert offloading guide](docs/moe_offload.md) for configuration and TP details.
+See the [MoE expert offloading guide](docs/moe_offload.md) for configuration and TP details. DeepSeek V4.1 has its own [automatic expert cache and VRAM budget](docs/deepseek41.md#memory-budgets).
 
 ---
+
+## 🧠 Supported Models
+
+* ✅ LLaMa (LLaMa2, LLaMa3, **LLaMa4**, IQuest-Coder)
+* ✅ Qwen (Qwen2, Qwen3)
+* ✅ Qwen2/Qwen3 MoE
+* ✅ Qwen3 Next
+* ✅ Qwen3.5/3.6/3.8 Dense/MoE (27B, 35B, 122B, 397B, Multimodal model)
+* ✅ Qwen3.8-Next
+* ✅ Qwen4 (Dense/MoE, 27B, 35B, QSA attention, and PLE)
+* ✅ **Tencent Hy4.1 Flash** (text and images, BF16 Safetensors, sparse MLA and memory-mapped Engram tables)
+* ✅ [Neutrino-2](docs/neutrino2.md) (CUDA and Metal, text generation with native FERMV510 server weights)
+* ✅ Muse-Glimmer-1.5-30B (text and images, Safetensors and GGUF)
+* ✅ Mistral v1, v2
+* ✅ Mistral-3-VL Reasoning (3B, 8B, 14B, Multimodal model)
+* ✅ GLM4 (0414)
+* ✅ GLM4 MoE (4.6/4.7)
+* ✅ GLM4.7 Flash
+* ✅ GLM 5.2 (DeepSeek V3.2 DSA architecture)
+* ✅ DeepSeek V3/R1/V3.2
+* ✅ **[DeepSeek V4.1 Flash](docs/deepseek41.md)** (DSpark-3, expert weight offloading, 1-bit and 2-bit GGUF)
+* ✅ Phi3 / Phi4 (Phi-3, Phi-4, Phi-4-mini, etc.)
+* ✅ Gemma3/**Gemma4** (Multimodal model)
+* ✅ Qwen3-VL (Dense, Multimodal model)
+* ✅ MiroThinker-v1.5 (30B, 235B)
+
+**Formats:** Safetensors (BF16, `FP8-blockwise`, GPTQ, AWQ, MXFP4, `NVFP4`) | GGUF (supported types depend on the model) | `ISQ` (on-the-fly quantization)
 
 ### 🗜️ KV Cache Compression
 
@@ -163,37 +251,6 @@ Throughput covers decode across the entire batch. [M4 benchmark setup](docs/perf
 </details>
 
 [Full benchmarks →](docs/performance.md)
-
----
-
-## 🧠 Supported Models
-
-* ✅ LLaMa (LLaMa2, LLaMa3, **LLaMa4**, IQuest-Coder)
-* ✅ Qwen (Qwen2, Qwen3)
-* ✅ Qwen2/Qwen3 MoE
-* ✅ Qwen3 Next
-* ✅ Qwen3.5/3.6/3.8 Dense/MoE (27B, 35B, 122B, 397B, Multimodal model)
-* ✅ Qwen3.8-Next
-* ✅ Qwen4 (Dense/MoE, 27B, 35B, QSA attention, and PLE)
-* ✅ **Tencent Hy4.1 Flash** (text and images, BF16 Safetensors, sparse MLA and memory-mapped Engram tables)
-* ✅ [Neutrino-2](docs/neutrino2.md) (CUDA and Metal, text generation with native FERMV510 server weights)
-* ✅ Muse-Glimmer-1.5-30B (text and images, Safetensors and GGUF)
-* ✅ Mistral v1, v2
-* ✅ Mistral-3-VL Reasoning (3B, 8B, 14B, Multimodal model)
-* ✅ GLM4 (0414)
-* ✅ GLM4 MoE (4.6/4.7)
-* ✅ GLM4.7 Flash
-* ✅ GLM 5.2 (DeepSeek V3.2 DSA architecture)
-* ✅ DeepSeek V3/R1/V3.2
-* ✅ **DeepSeek V4** (support 2-bit ISQ via `--isq w2`)
-* ✅ Phi3 / Phi4 (Phi-3, Phi-4, Phi-4-mini, etc.)
-* ✅ Gemma3/**Gemma4** (Multimodal model)
-* ✅ Qwen3-VL (Dense, Multimodal model)
-* ✅ MiroThinker-v1.5 (30B, 235B)
-
-**Formats:** Safetensors (BF16, `FP8-blockwise`, GPTQ, AWQ, MXFP4, `NVFP4`) | GGUF (all quant types) | `ISQ` (on-the-fly quantization, including **2-bit W2** for DeepSeek V4 MoE)
-
-> **DeepSeek V4 Flash + 2-bit ISQ:** `--isq w2` re-packs MXFP4 routed experts to 2-bit on load. With 2× GPU tensor parallel (`--d 0,1`), model weights use about **46 GB per GPU** (**46 × 2 GB** total).
 
 ---
 
@@ -285,9 +342,6 @@ xinfer --d 0,1,2,3,4,5,6,7 --m /path/Hy4.1-flash --agent
 # ISQ on-the-fly quantization
 xinfer --m Qwen/Qwen3.6-35B-A3B --isq q4k
 
-# DeepSeek V4 Flash (2-bit ISQ MoE, ~46 GB weights/GPU on 2× TP)
-xinfer --d 0,1 --m /path/DeepSeek-V4-Flash --isq w2 --kv-fraction 0.7 --agent
-
 # NVFP4 model
 xinfer --m unsloth/Qwen3.6-27B-NVFP4
 
@@ -337,9 +391,6 @@ xinfer --m Qwen/Qwen3.6-35B-A3B --isq q4k --kvcache-dtype turbo4
 
 # Metal ISQ
 xinfer --m /path/Qwen3-4B --isq q6k
-
-# DeepSeek V4 Flash: 2-bit W2 ISQ for routed MoE experts (~46 GB weights/GPU, 2× TP)
-xinfer --d 0,1 --m /path/DeepSeek-V4-Flash --isq w2 --kv-fraction 0.7
 ```
 
 </details>
@@ -620,16 +671,19 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 | `--frequency-penalty` | Penalize frequent tokens (−2 to 2) |
 | `--mcp-config` | MCP servers JSON config |
 | `--mcp-command` / `--mcp-args` | Single MCP server command + args |
-| `--num-speculative-tokens` | Speculative draft tokens per decode step. Enables **built-in MTP** on models with MTP heads (e.g. Qwen3.5). Example: `--num-speculative-tokens 3` |
+| `--ngram` | Engram GGUF file or original weights directory for [DeepSeek V4.1](docs/deepseek41.md#gguf-setup). |
+| `--ngram-cache-mib` | Host RAM for Engram in MiB. Defaults to `2048`. |
+| `--num-speculative-tokens` | Maximum draft tokens per step for built-in MTP, DFlash2 or DSpark-3 (1–5). |
 | [`--lora NAME=SOURCE`](docs/lora.md) | Register a named PEFT adapter. Repeat for multiple adapters and select each request with `BASE:NAME`. |
-| `--draft-model` | External **DFlash2** draft model (HuggingFace id or local directory). When set, uses DFlash2 instead of built-in MTP. |
+| `--draft-model` | DSpark-3 GGUF or official directory for DeepSeek V4.1. Other supported models accept a DFlash2 Hugging Face ID or local directory. |
 
 ### Environment Variables
 
 | Variable | Description |
 |---|---|
 | `XINFER_NVFP4_FORCE_LUT=1` | Force software NVFP4 decode to use the LUT-based dequantization path (higher precision) instead of hardware FP4 intrinsics on Blackwell (SM100+). Useful when decode precision matters more than peak throughput. |
-| `XINFER_ENABLE_FLASHMLA` | Enables DeepSeek V4 sparse MLA acceleration when set to `1` or `true`. It is disabled by default (unset), so the precision-preserving custom BF16 sparse-attention kernel is used. |
+| `XINFER_V4_VRAM_MIB` | [DeepSeek V4.1 model VRAM budget](docs/deepseek41.md#memory-budgets) in MiB. Defaults to automatic sizing. |
+| `XINFER_V4_DEMAND_EXPERTS` | Set to `1` to read missing V4.1 expert banks from storage on demand. |
 | `XINFER_SSE_BUFFER_SIZE=256` | Size of the bounded SSE streaming buffer per client connection (default: 256). Increase for slow network proxies or high-throughput models. |
 | `XINFER_QWEN4_PLE_STORAGE=ram` | Qwen4 PLE storage mode. Default `ram` eagerly loads the 19.07 GiB FP8 table into host RAM; set to `mmap` to use demand-paged safetensors-backed storage instead. |
 | `SM90_LOWER_PRECISION_GDN_PREFILL=1` | Enable the FlashInfer SM90 persistent kernel for GatedDeltaNet (GDN) prefill on Hopper GPUs (SM90). Delivers faster prefill speedup for Qwen3.5/3.6, with a slight precision trade-off. |
@@ -668,7 +722,7 @@ SM90_LOWER_PRECISION_GDN_PREFILL=1 xinfer --m Qwen/Qwen3.5-35B-A3B-FP8 --agent
 * [x] TurboQuant KV Cache (2-4 bit compression with WHT rotation)
 * [x] FP8 Models (CUDA: MoE, Dense; Metal: Dense)
 * [x] GLM 5.2 (DeepSeek V3.2 + DSA)
-* [x] DeepSeek V4 (Flash) + 2-bit W2 ISQ MoE (~46 GB weights/GPU × 2)
+* [x] DeepSeek V4.1 Flash text inference on CUDA with paged KV and expert offloading
 * [ ] Additional model support (Kimi K2, etc.)
 * [x] CPU KV Cache Offloading
 * [x] Prefill-decode Disaggregation (CUDA)

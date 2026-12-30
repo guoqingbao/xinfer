@@ -1054,3 +1054,46 @@ fn web_tools_are_opt_in_per_session() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn loading_workspace_is_responsive_until_ready() -> Result<()> {
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", socket.local_addr()?);
+    let ready = serve_workspace(socket)?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let page = client.get(&url).send().await?;
+    assert_eq!(page.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(page.headers()[header::RETRY_AFTER], "3");
+    let html = page.text().await?;
+    assert!(
+        html.contains("loading the model")
+            && html.contains("elapsed")
+            && html.contains("<progress")
+    );
+    assert!(!html.contains("#token="));
+    ready
+        .send(Router::new().route("/", get(|| async { "ready" })))
+        .unwrap();
+    for _ in 0..20 {
+        if client.get(&url).send().await?.text().await? == "ready" {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    anyhow::bail!("workspace did not start")
+}
+
+#[test]
+fn polling_uses_last_snapshot_during_engine_write() {
+    let engine = RwLock::new(5);
+    let last = Mutex::new(0);
+    assert_eq!(poll_snapshot(&engine, &last, |v| *v), 5);
+    let mut writer = engine.write();
+    *writer = 7;
+    assert_eq!(poll_snapshot(&engine, &last, |v| *v), 5);
+    drop(writer);
+    assert_eq!(poll_snapshot(&engine, &last, |v| *v), 7);
+}
