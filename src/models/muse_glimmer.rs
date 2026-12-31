@@ -377,7 +377,8 @@ impl MuseGlimmerForConditionalGeneration {
     }
 
     pub(crate) fn embed_forward(&self, tokens: &Tensor) -> Result<Tensor> {
-        self.embeddings.forward(&tokens.to_dtype(DType::U32)?)
+        let xs = self.embeddings.forward(&tokens.to_dtype(DType::U32)?)?;
+        self.embed_norm.forward(&xs)
     }
 
     pub(crate) fn forward_lm_head(&self, xs: &Tensor) -> Result<Tensor> {

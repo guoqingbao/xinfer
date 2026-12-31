@@ -17,8 +17,19 @@ pub(crate) fn config(path: &Path) -> Result<DFlashModelConfig> {
     if field("general.architecture")?.to_string()? != "dflash" {
         candle_core::bail!("Expected a DFlash GGUF assistant")
     }
+    let parse_uint = |v: &Value, key: &str| -> Result<usize> {
+        match v {
+            Value::U32(n) => Ok(*n as usize),
+            Value::U64(n) => usize::try_from(*n)
+                .map_err(|_| candle_core::Error::Msg(format!("overflow in DFlash {key}"))),
+            Value::I32(n) if *n >= 0 => Ok(*n as usize),
+            Value::I64(n) if *n >= 0 => usize::try_from(*n)
+                .map_err(|_| candle_core::Error::Msg(format!("overflow in DFlash {key}"))),
+            _ => candle_core::bail!("invalid integer type for DFlash {key}"),
+        }
+    };
     let dim = |key: &str| -> Result<usize> {
-        let n = field(&format!("dflash.{key}"))?.to_u32()? as usize;
+        let n = parse_uint(field(&format!("dflash.{key}"))?, key)?;
         if n == 0 {
             candle_core::bail!("invalid DFlash {key}")
         }
@@ -27,10 +38,7 @@ pub(crate) fn config(path: &Path) -> Result<DFlashModelConfig> {
     let ids = field("dflash.target_layers")?
         .to_vec()?
         .iter()
-        .map(|v| match v {
-            Value::I32(n) if *n >= 0 => Ok(*n as usize),
-            v => v.to_u64().map(|n| n as usize),
-        })
+        .map(|v| parse_uint(v, "target_layers"))
         .collect::<Result<Vec<_>>>()?;
     let rank = dim("selector_rank")?;
     let vocab_size = header
@@ -52,6 +60,15 @@ pub(crate) fn config(path: &Path) -> Result<DFlashModelConfig> {
     {
         candle_core::bail!("invalid DFlash GGUF attention or selector dimensions")
     }
+    let sliding_window = match header.metadata.get("dflash.attention.sliding_window") {
+        Some(v) => Some(parse_uint(v, "attention.sliding_window")?).filter(|&n| n > 0),
+        None => None,
+    };
+    let mask_token_id = u32::try_from(parse_uint(
+        field("tokenizer.ggml.mask_token_id")?,
+        "mask_token_id",
+    )?)
+    .map_err(|_| candle_core::Error::Msg("DFlash mask_token_id out of u32 range".into()))?;
     Ok(DFlashModelConfig {
         architectures: Some(vec!["DFlash2".into()]),
         hidden_size: dim("embedding_length")?,
@@ -65,10 +82,10 @@ pub(crate) fn config(path: &Path) -> Result<DFlashModelConfig> {
         max_position_embeddings: dim("context_length")?,
         rope_theta: Some(field("dflash.rope.freq_base")?.to_f32()? as f64),
         block_size: Some(dim("block_size")?),
-        sliding_window: Some(dim("attention.sliding_window")?),
+        sliding_window,
         is_causal: Some(field("dflash.attention.causal")?.to_bool()?),
         dflash_config: Some(DFlashConfig {
-            mask_token_id: Some(field("tokenizer.ggml.mask_token_id")?.to_u32()?),
+            mask_token_id: Some(mask_token_id),
             target_layer_ids: Some(ids),
             conv_group_size: Some(dim("conv_group_size")?),
             conv_kernel_size: Some(dim("conv_kernel_size")?),
@@ -236,5 +253,51 @@ fn packed_assistant_uses_shared_dflash2() -> Result<()> {
         .reshape((4, 32))?
         .to_dtype(DType::F32)?;
     assert_eq!(model.select_candidates(&y, &logits, 0)?, [31; 4]);
+    Ok(())
+}
+
+#[cfg(all(test, not(feature = "nccl")))]
+#[test]
+fn dflash_config_accepts_u64_and_optional_sliding_window() -> Result<()> {
+    use candle_core::{
+        quantized::{gguf_file, GgmlDType, QTensor},
+        DType, Device, Tensor,
+    };
+    let path = std::env::temp_dir().join(format!("{}.gguf", uuid::Uuid::new_v4()));
+    let fields = [
+        ("general.architecture", Value::String("dflash".into())),
+        ("dflash.embedding_length", Value::U64(256)),
+        ("dflash.block_count", Value::U64(1)),
+        ("dflash.attention.head_count", Value::U64(4)),
+        ("dflash.attention.head_count_kv", Value::U64(2)),
+        ("dflash.attention.key_length", Value::U64(64)),
+        ("dflash.attention.value_length", Value::U64(64)),
+        ("dflash.feed_forward_length", Value::U64(256)),
+        ("dflash.selector_rank", Value::U64(32)),
+        ("dflash.selector_top_k", Value::U64(4)),
+        ("dflash.block_size", Value::U64(4)),
+        ("dflash.conv_group_size", Value::U64(64)),
+        ("dflash.conv_kernel_size", Value::U64(3)),
+        ("dflash.target_layers", Value::Array(vec![Value::U64(0)])),
+        ("dflash.rope.freq_base", Value::F32(10000.)),
+        ("dflash.context_length", Value::U64(64)),
+        ("dflash.attention.causal", Value::Bool(true)),
+        ("dflash.attention.layer_norm_rms_epsilon", Value::F32(1e-5)),
+        ("tokenizer.ggml.mask_token_id", Value::U64(31)),
+    ];
+    let code = QTensor::quantize(
+        &Tensor::ones(&[32, 32], DType::F32, &Device::Cpu)?,
+        GgmlDType::F32,
+    )?;
+    gguf_file::write(
+        &mut std::fs::File::create(&path)?,
+        &fields.iter().map(|(k, v)| (*k, v)).collect::<Vec<_>>(),
+        &[("selector_predecessor.weight", &code)],
+    )?;
+    let cfg = config(&path)?;
+    std::fs::remove_file(&path)?;
+    assert_eq!(cfg.sliding_window, None);
+    assert_eq!(cfg.hidden_size, 256);
+    assert_eq!(cfg.dflash_config.unwrap().mask_token_id, Some(31));
     Ok(())
 }

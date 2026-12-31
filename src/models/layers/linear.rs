@@ -582,7 +582,44 @@ impl Module for QLinear {
 impl QLinear {
     pub fn indexed_moe_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
         if let Some(inner) = &self.inner {
-            let xs = inner.indexed_moe_forward(&x.to_dtype(DType::F32)?, ids)?;
+            let xs = match inner {
+                QMatMul::QTensor(w) if w.dtype().is_extended_gguf() && !x.device().is_cpu() => {
+                    let (batch, topk) = ids.dims2()?;
+                    let (x_batch, x_m, k) = x.dims3()?;
+                    if x_batch != batch || (x_m != 1 && x_m != topk) {
+                        candle_core::bail!(
+                            "indexed_moe_forward shape mismatch: x={:?}, ids={:?}",
+                            x.dims(),
+                            ids.dims()
+                        );
+                    }
+                    let (_, out_features, _) = w.shape().dims3()?;
+                    let x_f32 = x.to_dtype(DType::F32)?.contiguous()?;
+                    let (x_2d, ids_2d, k_per_tok) = if x_m == 1 {
+                        (x_f32.reshape((batch, k))?, ids.to_dtype(DType::U32)?, topk)
+                    } else {
+                        (
+                            x_f32.reshape((batch * topk, k))?,
+                            ids.to_dtype(DType::U32)?.reshape((batch * topk, 1))?,
+                            1,
+                        )
+                    };
+                    let (expert_ids, sorted_token_ids) =
+                        super::moe::sort_expert_assignments(&ids_2d, true)?;
+                    attention_rs::moe::moe_gemm_gguf(
+                        &x_2d,
+                        w,
+                        &None,
+                        &sorted_token_ids,
+                        &expert_ids,
+                        k_per_tok,
+                        true,
+                        self.dtype,
+                    )?
+                    .reshape((batch, topk, out_features))?
+                }
+                _ => inner.indexed_moe_forward(&x.to_dtype(DType::F32)?, ids)?,
+            };
             if let Some(bias) = &self.bias {
                 xs.broadcast_add(bias)?.to_dtype(self.dtype)
             } else {

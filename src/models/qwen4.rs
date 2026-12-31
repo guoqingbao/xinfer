@@ -162,7 +162,11 @@ impl Qwen4DecoderLayer {
             .filter(|moe_cfg| moe_cfg.num_experts.unwrap_or(0) > 0);
         let mlp = if moe_cfg.is_none() {
             MoeOrMlp::Dense(MLP::new(
-                vb.pp("mlp").clone(),
+                if is_qvar_builder {
+                    vb.clone()
+                } else {
+                    vb.pp("mlp").clone()
+                },
                 comm.clone(),
                 config.hidden_size,
                 config.intermediate_size,

@@ -61,7 +61,7 @@ impl Part {
         let end = offset
             .checked_add(count.checked_mul(stride).ok_or_else(invalid)? as u64)
             .ok_or_else(invalid)?;
-        if end > file.metadata()?.len() || bytes % 4 != 0 || (half.is_some() && stride % 2 != 0) {
+        if end > file.metadata()?.len() || (half.is_some() && stride % 2 != 0) {
             return Err(invalid());
         }
         let mapping = match std::env::var("XINFER_METAL_DISK_IO").as_deref() {
@@ -87,7 +87,17 @@ impl Part {
             use std::os::fd::AsRawFd;
             // Don't keep a second copy of the expert bank in the file cache.
             if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
-                return Err(std::io::Error::last_os_error().into());
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOTSUP | libc::EINVAL | libc::EOPNOTSUPP)
+                ) {
+                    crate::log_warn!(
+                        "Metal GGUF disk cache: fcntl(F_NOCACHE) unsupported for {name} ({err}); continuing with page cache"
+                    );
+                } else {
+                    return Err(err.into());
+                }
             }
         }
         Ok(Self {
@@ -205,9 +215,10 @@ impl Reader {
                 metal.wait_until_completed()?;
                 traffic.pending = 0;
             }
-            let buffer = metal
-                .device()
-                .new_buffer(size as u64, metal::MTLResourceOptions::StorageModeShared);
+            let buffer = metal.device().new_buffer(
+                size.next_multiple_of(4) as u64,
+                metal::MTLResourceOptions::StorageModeShared,
+            );
             // SAFETY: newly allocated shared storage, never submitted to Metal
             // until all disjoint positional reads finish. The blit retains it.
             let mut data =
@@ -315,7 +326,7 @@ impl Plan {
         if keys.is_empty() {
             return Ok(None);
         }
-        keys.sort_unstable();
+        keys.sort_unstable_by_key(|k| layer_sort_key(k));
         let mut layers = HashMap::new();
         let mut total = 0usize;
         let mut kept = 0;
@@ -334,13 +345,21 @@ impl Plan {
                 layers.insert(key.to_owned(), Arc::new(layer));
             }
         }
+        let disk_layers = if moe && budget >= total {
+            0
+        } else {
+            layers.len()
+        };
         crate::log_info!(
             "Metal GGUF disk cache: {} MiB budget for {} MiB of {} weights, {} disk-backed layers",
             budget / MIB,
             total / MIB,
             if moe { "routed expert" } else { "dense FFN" },
-            layers.len()
+            disk_layers
         );
+        if disk_layers == 0 {
+            return Ok(None);
+        }
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
             .thread_name(|i| format!("gguf-read-{i}"))
@@ -358,6 +377,18 @@ impl Plan {
             moe,
             dense: Default::default(),
         })))
+    }
+}
+
+fn layer_sort_key(prefix: &str) -> (u8, usize, &str) {
+    if let Some(num) = prefix
+        .strip_prefix("blk.")
+        .and_then(|s| s.strip_suffix('.'))
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        (0, num, prefix)
+    } else {
+        (1, 0, prefix)
     }
 }
 
@@ -816,6 +847,59 @@ mod tests {
         truncate.set_len(0)?;
         assert!(check(&[2, 5]).is_err());
         assert!(bank.slots.lock().location.iter().all(Option::is_none));
+        Ok(())
+    }
+
+    #[test]
+    fn sorts_layers_numerically_and_skips_plan_when_budget_covers_all() -> Result<()> {
+        let mut keys = ["blk.10.", "blk.2.", "blk.0.", "blk.1.", "other."];
+        keys.sort_unstable_by_key(|k| layer_sort_key(k));
+        assert_eq!(keys, ["blk.0.", "blk.1.", "blk.2.", "blk.10.", "other."]);
+
+        let dev = Device::new_metal(0)?;
+        let _guard = candle_core::InferenceMode::enter();
+        // 33 rows x 32 cols of MXFP4 = 561 bytes (not a multiple of 4).
+        let gate_data: Vec<u8> = (0..32 * 33).map(|i| (i % 120) as u8).collect();
+        let gate = candle_core::quantized::ggml_file::qtensor_from_ggml(
+            GgmlDType::F8_E4M3,
+            &gate_data,
+            vec![32, 33],
+            &Device::Cpu,
+        )?;
+        let up = candle_core::quantized::ggml_file::qtensor_from_ggml(
+            GgmlDType::F8_E4M3,
+            &gate_data,
+            vec![32, 33],
+            &Device::Cpu,
+        )?;
+        let down = candle_core::quantized::ggml_file::qtensor_from_ggml(
+            GgmlDType::MXFP4,
+            &vec![126u8; 33 * 17],
+            vec![33, 32],
+            &Device::Cpu,
+        )?;
+        // Verify non-4-byte-aligned MXFP4 part opens and uploads cleanly when budget = 0,
+        // and that Plan::build returns None when budget covers the layer.
+        let names = [
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_up.weight",
+            "blk.0.ffn_down.weight",
+        ];
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        gguf_file::write(
+            &mut File::create(&path)?,
+            &[],
+            &[(names[0], &gate), (names[1], &up), (names[2], &down)],
+        )?;
+        let mut v = VarBuilder::from_gguf(&path, &dev)?;
+        std::fs::remove_file(&path)?;
+        assert!(Plan::build(&v, names.map(String::from).iter(), MIB)?.is_none());
+        v.disk = Plan::build(&v, names.map(String::from).iter(), 0)?;
+        let dense = Dense::new(&v.pp("blk.0"), 33, 32)?.unwrap();
+        dense.load(&dev)?;
+        let loaded = dense.weights[2].dequantize(&dev)?.to_vec2::<f32>()?;
+        let expected = v.get_no_shape(names[2])?.dequantize(&dev)?.to_vec2::<f32>()?;
+        assert_eq!(loaded, expected);
         Ok(())
     }
 }

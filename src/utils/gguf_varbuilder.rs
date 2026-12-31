@@ -38,6 +38,8 @@ impl VarBuilder {
         let file_path = paths[0].to_string_lossy().to_string();
         let mut shards = Vec::with_capacity(paths.len());
         let mut tensor_to_shard = std::collections::HashMap::new();
+        #[cfg(feature = "metal")]
+        let mut is_draft = false;
 
         for (shard_idx, path) in paths.iter().enumerate() {
             let mut file = File::open(path)?;
@@ -50,6 +52,10 @@ impl VarBuilder {
                 _ => "",
             };
             let draft = arch == "dflash";
+            #[cfg(feature = "metal")]
+            {
+                is_draft |= draft;
+            }
             // GGML exporters may pad these tensors to four dimensions.
             if matches!(arch, "muse-glimmer" | "dflash") {
                 for info in content.tensor_infos.values_mut() {
@@ -91,7 +97,7 @@ impl VarBuilder {
             disk: None,
         };
         #[cfg(feature = "metal")]
-        let builder = if device.is_metal() {
+        let builder = if device.is_metal() && !is_draft {
             let disk = crate::models::layers::moe_offload::disk::Plan::from_env(
                 &builder,
                 builder.tensor_to_shard.keys(),
