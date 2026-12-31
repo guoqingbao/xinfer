@@ -7,6 +7,17 @@ use candle_core::{Result, Tensor};
 use std::sync::Arc;
 
 impl ModelRunner {
+    fn mtp_token_embedding(&self) -> &crate::models::layers::embedding::TokenEmbedding {
+        match self.model() {
+            Model::Qwen3_5(m) => m.token_embedding(),
+            Model::Qwen3_5MoE(m) => m.token_embedding(),
+            Model::Qwen3VL(m) => m
+                .token_embedding()
+                .expect("Qwen3VL MTP requires Qwen3.5 text backbone"),
+            _ => unreachable!(),
+        }
+    }
+
     /// MTP Step 1: single-token decode to get anchor token + hidden state.
     /// Tries CUDA graph replay first (the graph's internal buffer for the
     /// post-norm hidden state is accessible via take_last_hidden_for_mtp),
@@ -234,15 +245,7 @@ impl ModelRunner {
         let (anchor_token, seq_hidden) = self.mtp_decode_step1(seqs, seq_info)?;
 
         // Step 2: Draft K tokens using MTP head (GPU-resident, no per-step CPU sync)
-        let embed_weight = match self.model() {
-            Model::Qwen3_5(m) => m.embed_weight().clone(),
-            Model::Qwen3_5MoE(m) => m.embed_weight().clone(),
-            Model::Qwen3VL(m) => m
-                .embed_weight()
-                .expect("Qwen3VL MTP requires Qwen3.5 text backbone")
-                .clone(),
-            _ => unreachable!(),
-        };
+        let token_embedding = self.mtp_token_embedding();
         let lm_head_fn = |hidden: &Tensor| -> Result<Tensor> {
             match self.model() {
                 Model::Qwen3_5(m) => m.forward_lm_head(hidden),
@@ -254,11 +257,11 @@ impl ModelRunner {
 
         let base_position = seq_info.len.saturating_sub(1);
         let anchor_token_tensor = Tensor::from_vec(vec![anchor_token], (1,), self.device())?;
-        let (draft_tokens, _last_hidden) = mtp_head.draft_tokens_gpu(
+        let (draft_tokens, _last_hidden) = mtp_head.draft_with_embedding(
             &seq_hidden,
             &anchor_token_tensor,
             num_draft,
-            &embed_weight,
+            token_embedding,
             lm_head_fn,
             base_position,
         )?;
@@ -339,15 +342,7 @@ impl ModelRunner {
         seq_infos: &[SpecSeqInfo],
         mtp_head: Arc<Qwen3_5MtpHead>,
     ) -> Result<Vec<Vec<u32>>> {
-        let embed_weight = match self.model() {
-            Model::Qwen3_5(m) => m.embed_weight().clone(),
-            Model::Qwen3_5MoE(m) => m.embed_weight().clone(),
-            Model::Qwen3VL(m) => m
-                .embed_weight()
-                .expect("Qwen3VL MTP requires Qwen3.5 text backbone")
-                .clone(),
-            _ => unreachable!(),
-        };
+        let token_embedding = self.mtp_token_embedding();
         let lm_head_fn = |hidden: &Tensor| -> Result<Tensor> {
             match self.model() {
                 Model::Qwen3_5(m) => m.forward_lm_head(hidden),
@@ -371,11 +366,11 @@ impl ModelRunner {
             };
             let anchor_tensor = Tensor::from_vec(vec![anchor], (1,), self.device())?;
             let base_position = seq_info.len.saturating_sub(1);
-            let (draft, _) = mtp_head.draft_tokens_gpu(
+            let (draft, _) = mtp_head.draft_with_embedding(
                 &seq_hidden,
                 &anchor_tensor,
                 self.mtp_num_speculative,
-                &embed_weight,
+                token_embedding,
                 &lm_head_fn,
                 base_position,
             )?;

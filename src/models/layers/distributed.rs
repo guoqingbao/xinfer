@@ -1702,6 +1702,31 @@ fn pad_vocab_size(vocab_size: usize, world_size: usize) -> usize {
 }
 
 impl VocabParallelLinear {
+    /// Share tied weights directly on a single device. For tensor parallelism
+    /// use the existing vocabulary sharding and padding rules.
+    pub(crate) fn load_head(
+        in_dim: usize,
+        out_dim: usize,
+        vb: VarBuilderX,
+        comm: Rc<Comm>,
+        quant_cfg: &Option<QuantConfig>,
+        tied: Option<&super::embedding::TokenEmbedding>,
+        dtype: DType,
+    ) -> Result<Self> {
+        if let Some(emb) = tied {
+            if comm.world_size() == 1 {
+                return Ok(Self {
+                    linear: emb.tied_linear(dtype)?,
+                    #[cfg(feature = "nccl")]
+                    all_gather: None,
+                    org_vocab_size: out_dim,
+                    dtype,
+                });
+            }
+        }
+        Self::load_no_bias(in_dim, out_dim, vb, comm, quant_cfg, &None, dtype)
+    }
+
     #[allow(unused_variables)]
     pub fn load_no_bias(
         in_dim: usize,
@@ -1832,8 +1857,16 @@ impl VocabParallelLinear {
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let logits = self.linear.forward(x)?;
-
+        // GGUF activations are FP32 even with a native half-precision tied head.
+        let logits = match &self.linear {
+            Linear::Linear(head)
+                if x.dtype() == DType::F32 && head.weight().dtype() != DType::F32 =>
+            {
+                head.forward(&x.to_dtype(head.weight().dtype())?)?
+                    .to_dtype(DType::F32)?
+            }
+            _ => self.linear.forward(x)?,
+        };
         self.finish_logits(logits, x.dims())
     }
 

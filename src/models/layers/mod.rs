@@ -2,6 +2,7 @@ pub mod attention;
 pub mod deepstack;
 pub mod deltanet;
 pub mod distributed;
+pub mod embedding;
 pub mod indexer;
 pub mod linear;
 pub mod mask;

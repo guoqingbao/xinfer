@@ -1,10 +1,11 @@
 pub(crate) mod vision;
+use crate::models::layers::embedding::TokenEmbedding;
 use crate::models::layers::{
     attention::Attention,
     distributed::{Comm, TensorParallelColumnLinear, VocabParallelLinear},
     mask::get_attention_causal_mask,
     mlp::MLP,
-    others::{embedding, rms_norm, rms_norm_from_weight, NormX},
+    others::{rms_norm, rms_norm_from_weight, token_embedding, NormX},
     rotary_emb::{ApplyRotaryEmbedding, RotaryEmbedding},
     VarBuilderX,
 };
@@ -174,7 +175,7 @@ impl DecoderLayer {
 
 pub struct MuseGlimmerForConditionalGeneration {
     vision: Option<vision::Vision>,
-    embeddings: candle_nn::Embedding,
+    embeddings: TokenEmbedding,
     embed_norm: NormX,
     layers: Vec<DecoderLayer>,
     norm: NormX,
@@ -205,11 +206,12 @@ impl MuseGlimmerForConditionalGeneration {
         } else {
             vb.pp("model")
         };
-        let (embeddings, vocab) = embedding(
+        let (embeddings, vocab) = token_embedding(
             cfg.vocab_size,
             cfg.hidden_size,
             text.pp(if gguf { "token_embd" } else { "embed_tokens" }),
             dtype,
+            &cfg.quantization_config,
         )?;
         let embed_norm = rms_norm_from_weight(
             Tensor::ones(cfg.hidden_size, DType::F32, device)?,

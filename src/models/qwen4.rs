@@ -2,13 +2,14 @@
 // Qwen4 text decoder with hyper-connections, QSA attention, and GatedDeltaNet layers
 use crate::models::layers::deltanet::GatedDeltaNet;
 use crate::models::layers::distributed::{Comm, VocabParallelLinear};
+use crate::models::layers::embedding::TokenEmbedding;
 use crate::models::layers::linear::LinearX as Linear;
 use crate::models::layers::mask::get_attention_causal_mask;
 use crate::models::layers::mlp::MLP;
 use crate::models::layers::moe::{
     FusedMoe, FusedMoeFp8, FusedMoeGGUF, FusedMoeISQ, FusedMoeMxfp4, FusedMoeNvfp4, FusedMoeWNA16,
 };
-use crate::models::layers::others::embedding;
+use crate::models::layers::others::token_embedding;
 use crate::models::layers::qwen4::ple::PlePrefixState;
 use crate::models::layers::qwen4::{Qwen4HyperConnection, Qwen4QSAAttention};
 use crate::models::layers::rotary_emb::ScalingRotaryEmbedding;
@@ -427,7 +428,7 @@ impl Qwen4DecoderLayer {
 // =============================================================================
 
 pub struct Qwen4ForCausalLM {
-    embed_tokens: candle_nn::Embedding,
+    embed_tokens: TokenEmbedding,
     layers: Vec<Qwen4DecoderLayer>,
     hyper_connection_mixer: Qwen4HyperConnection,
     rotary_emb: Arc<ScalingRotaryEmbedding>,
@@ -602,7 +603,7 @@ impl Qwen4ForCausalLM {
         let hc_count = qwen4.hc_count;
         let hc_hidden_size = hc_count * model_config.hidden_size;
 
-        let (embed_tokens, vocab_size) = embedding(
+        let (embed_tokens, vocab_size) = token_embedding(
             model_config.vocab_size,
             model_config.hidden_size,
             if is_qvar_builder {
@@ -611,6 +612,7 @@ impl Qwen4ForCausalLM {
                 vb.pp(&format!("{}embed_tokens", prefix))
             },
             dtype,
+            &model_config.quantization_config,
         )?;
 
         let rotary_emb = Arc::new(ScalingRotaryEmbedding::new(
@@ -682,41 +684,28 @@ impl Qwen4ForCausalLM {
             &mixer_prefix,
         )?;
 
-        let is_mlx_nvfp4_tied = tie_word_embeddings.is_some_and(|x| x)
-            && model_config
-                .quantization_config
-                .as_ref()
-                .is_some_and(|q| q.is_mlx_nvfp4);
-        let lm_head = if is_mlx_nvfp4_tied {
-            VocabParallelLinear::from_weight_bias(
-                embed_tokens.embeddings().clone(),
-                None,
-                comm.clone(),
-                vocab_size,
-                dtype,
-            )?
-        } else {
-            let lm_head_vb = if tie_word_embeddings.is_some_and(|x| x) {
-                if is_qvar_builder {
-                    vb.pp(&format!("{}{}", gguf_prefix, key_map["embed_tokens"]))
-                } else {
-                    vb.pp(&format!("{}embed_tokens", prefix))
-                }
-            } else if is_qvar_builder {
-                vb.pp(key_map["lm_head"])
+        let lm_head_vb = if tie_word_embeddings.is_some_and(|x| x) {
+            if is_qvar_builder {
+                vb.pp(&format!("{}{}", gguf_prefix, key_map["embed_tokens"]))
             } else {
-                vb.pp("lm_head")
-            };
-            VocabParallelLinear::load_no_bias(
-                model_config.hidden_size,
-                vocab_size,
-                lm_head_vb,
-                comm.clone(),
-                &model_config.quantization_config,
-                &None,
-                dtype,
-            )?
+                vb.pp(&format!("{}embed_tokens", prefix))
+            }
+        } else if is_qvar_builder {
+            vb.pp(key_map["lm_head"])
+        } else {
+            vb.pp("lm_head")
         };
+        let lm_head = VocabParallelLinear::load_head(
+            model_config.hidden_size,
+            vocab_size,
+            lm_head_vb,
+            comm.clone(),
+            &model_config.quantization_config,
+            tie_word_embeddings
+                .is_some_and(|x| x)
+                .then_some(&embed_tokens),
+            dtype,
+        )?;
 
         let hybrid = resolve_qwen3_hybrid_config(&model_config);
         let world_size = comm.world_size();
@@ -787,7 +776,9 @@ impl Qwen4ForCausalLM {
     }
 
     pub fn embed_weight(&self) -> &Tensor {
-        self.embed_tokens.embeddings()
+        self.embed_tokens
+            .dense_weight()
+            .expect("failed to materialize token embeddings")
     }
 
     pub fn take_last_hidden_for_mtp(&self) -> Option<Tensor> {

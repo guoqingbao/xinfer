@@ -3,13 +3,14 @@
 use crate::models::layers::attention::Attention;
 use crate::models::layers::deltanet::GatedDeltaNet;
 use crate::models::layers::distributed::{Comm, VocabParallelLinear};
+use crate::models::layers::embedding::TokenEmbedding;
 use crate::models::layers::linear::LinearX as Linear;
 use crate::models::layers::mask::get_attention_causal_mask;
 use crate::models::layers::mlp::MLP;
 use crate::models::layers::moe::{
     FusedMoe, FusedMoeFp8, FusedMoeGGUF, FusedMoeISQ, FusedMoeMxfp4, FusedMoeNvfp4, FusedMoeWNA16,
 };
-use crate::models::layers::others::{embedding, rms_norm, NormX};
+use crate::models::layers::others::{rms_norm, token_embedding, NormX};
 use crate::models::layers::rotary_emb::{ApplyRotaryEmbedding, ScalingRotaryEmbedding};
 use crate::models::layers::{logit_rows, VarBuilderX};
 use crate::utils::config::Config;
@@ -336,7 +337,7 @@ impl Qwen3_5MoEDecoderLayer {
 // =============================================================================
 
 pub struct Qwen3_5MoEForCausalLM {
-    embed_tokens: candle_nn::Embedding,
+    embed_tokens: TokenEmbedding,
     layers: Vec<Qwen3_5MoEDecoderLayer>,
     norm: NormX,
     lm_head: VocabParallelLinear,
@@ -468,7 +469,7 @@ impl Qwen3_5MoEForCausalLM {
             config.tie_word_embeddings
         };
 
-        let (embed_tokens, vocab_size) = embedding(
+        let (embed_tokens, vocab_size) = token_embedding(
             config.vocab_size,
             config.hidden_size,
             if is_qvar_builder {
@@ -477,6 +478,7 @@ impl Qwen3_5MoEForCausalLM {
                 vb.pp(&format!("{}embed_tokens", prefix))
             },
             dtype,
+            &config.quantization_config,
         )?;
 
         let rotary_emb = Arc::new(ScalingRotaryEmbedding::new(
@@ -526,6 +528,11 @@ impl Qwen3_5MoEForCausalLM {
                 dtype,
             )?;
             layers.push(layer);
+            // GGUF projection packing leaves temporary buffers in Candle's pool.
+            #[cfg(feature = "metal")]
+            if let (true, Device::Metal(dev)) = (is_qvar_builder, vb.device()) {
+                dev.drop_unused_buffers()?;
+            }
             reporter.write().set_progress(i + 1);
         }
 
@@ -552,41 +559,28 @@ impl Qwen3_5MoEForCausalLM {
                     .is_some_and(|q| q.is_mlx_nvfp4),
         )?;
 
-        let is_mlx_nvfp4_tied = tie_word_embeddings.is_some_and(|x| x)
-            && config
-                .quantization_config
-                .as_ref()
-                .is_some_and(|q| q.is_mlx_nvfp4);
-        let lm_head = if is_mlx_nvfp4_tied {
-            VocabParallelLinear::from_weight_bias(
-                embed_tokens.embeddings().clone(),
-                None,
-                comm.clone(),
-                vocab_size,
-                dtype,
-            )?
-        } else {
-            let lm_head_vb = if tie_word_embeddings.is_some_and(|x| x) {
-                if is_qvar_builder {
-                    vb.pp(&format!("{}{}", gguf_prefix, key_map["embed_tokens"]))
-                } else {
-                    vb.pp(&format!("{}embed_tokens", prefix))
-                }
-            } else if is_qvar_builder {
-                vb.pp(key_map["lm_head"])
+        let lm_head_vb = if tie_word_embeddings.is_some_and(|x| x) {
+            if is_qvar_builder {
+                vb.pp(&format!("{}{}", gguf_prefix, key_map["embed_tokens"]))
             } else {
-                vb.pp("lm_head")
-            };
-            VocabParallelLinear::load_no_bias(
-                config.hidden_size,
-                vocab_size,
-                lm_head_vb,
-                comm.clone(),
-                &config.quantization_config,
-                &None,
-                dtype,
-            )?
+                vb.pp(&format!("{}embed_tokens", prefix))
+            }
+        } else if is_qvar_builder {
+            vb.pp(key_map["lm_head"])
+        } else {
+            vb.pp("lm_head")
         };
+        let lm_head = VocabParallelLinear::load_head(
+            config.hidden_size,
+            vocab_size,
+            lm_head_vb,
+            comm.clone(),
+            &config.quantization_config,
+            tie_word_embeddings
+                .is_some_and(|x| x)
+                .then_some(&embed_tokens),
+            dtype,
+        )?;
 
         // Initialize MambaCache
         let world_size = comm.world_size();
@@ -652,8 +646,15 @@ impl Qwen3_5MoEForCausalLM {
         }
     }
 
+    /// Materializes a dense table on demand for packed GGUF models.
     pub fn embed_weight(&self) -> &Tensor {
-        self.embed_tokens.embeddings()
+        self.embed_tokens
+            .dense_weight()
+            .expect("failed to materialize token embeddings")
+    }
+
+    pub(crate) fn token_embedding(&self) -> &TokenEmbedding {
+        &self.embed_tokens
     }
 
     pub fn take_last_hidden_for_mtp(&self) -> Option<Tensor> {

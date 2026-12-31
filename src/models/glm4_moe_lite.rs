@@ -1,11 +1,12 @@
 use crate::models::layers::distributed::{Comm, VocabParallelLinear};
+use crate::models::layers::embedding::TokenEmbedding;
 use crate::models::layers::mask::get_attention_causal_mask;
 use crate::models::layers::mla_attention::{MlaAttention, MlaConfig};
 use crate::models::layers::mlp::MLP;
 use crate::models::layers::moe::{
     FusedMoe, FusedMoeFp8, FusedMoeGGUF, FusedMoeISQ, FusedMoeMxfp4, FusedMoeNvfp4,
 };
-use crate::models::layers::others::{embedding, rms_norm, NormX};
+use crate::models::layers::others::{rms_norm, token_embedding, NormX};
 use crate::models::layers::rotary_emb::{ApplyRotaryEmbedding, ScalingRotaryEmbedding};
 use crate::models::layers::VarBuilderX;
 use crate::utils::config::Config;
@@ -257,7 +258,7 @@ impl GLM4MoeLiteDecoderLayer {
 }
 
 pub struct GLM4MoeLiteForCausalLM {
-    embed_tokens: candle_nn::Embedding,
+    embed_tokens: TokenEmbedding,
     layers: Vec<GLM4MoeLiteDecoderLayer>,
     norm: NormX,
     lm_head: VocabParallelLinear,
@@ -282,7 +283,7 @@ impl GLM4MoeLiteForCausalLM {
         let prefix = "model.";
         let mla_cfg = MlaConfig::from_config(config);
 
-        let (embed_tokens, vocab_size) = embedding(
+        let (embed_tokens, vocab_size) = token_embedding(
             config.vocab_size,
             config.hidden_size,
             if is_qvar_builder {
@@ -291,6 +292,7 @@ impl GLM4MoeLiteForCausalLM {
                 vb.pp(&format!("{}embed_tokens", prefix))
             },
             dtype,
+            &config.quantization_config,
         )?;
 
         let rotary_emb = {
@@ -348,7 +350,7 @@ impl GLM4MoeLiteForCausalLM {
         )?;
 
         let tie_word_embeddings = config.tie_word_embeddings;
-        let lm_head = VocabParallelLinear::load_no_bias(
+        let lm_head = VocabParallelLinear::load_head(
             config.hidden_size,
             vocab_size,
             if tie_word_embeddings.is_some_and(|x| x) {
@@ -364,7 +366,9 @@ impl GLM4MoeLiteForCausalLM {
             },
             comm.clone(),
             &config.quantization_config,
-            &None,
+            tie_word_embeddings
+                .is_some_and(|x| x)
+                .then_some(&embed_tokens),
             dtype,
         )?;
 

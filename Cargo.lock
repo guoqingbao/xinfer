@@ -182,11 +182,12 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "attention-rs"
 version = "0.7.1"
-source = "git+https://github.com/guoqingbao/attention.rs.git?rev=c6c3dea#c6c3dead18f29145f82b5bdc55521f40173aae19"
+source = "git+https://github.com/guoqingbao/attention.rs.git?rev=8db1f59#8db1f59ce8a0af0d60cd62affed9d7b628e5f0ad"
 dependencies = [
  "anyhow",
  "bytemuck",
  "candle-core",
+ "candle-metal-kernels",
  "candle-nn",
  "flashattn-rs",
  "half",
@@ -2697,7 +2698,7 @@ dependencies = [
 [[package]]
 name = "kernels"
 version = "0.7.1"
-source = "git+https://github.com/guoqingbao/attention.rs.git?rev=c6c3dea#c6c3dead18f29145f82b5bdc55521f40173aae19"
+source = "git+https://github.com/guoqingbao/attention.rs.git?rev=8db1f59#8db1f59ce8a0af0d60cd62affed9d7b628e5f0ad"
 dependencies = [
  "anyhow",
  "cudaforge",
@@ -3007,7 +3008,7 @@ dependencies = [
 [[package]]
 name = "metal-kernels"
 version = "0.2.6"
-source = "git+https://github.com/guoqingbao/attention.rs.git?rev=c6c3dea#c6c3dead18f29145f82b5bdc55521f40173aae19"
+source = "git+https://github.com/guoqingbao/attention.rs.git?rev=8db1f59#8db1f59ce8a0af0d60cd62affed9d7b628e5f0ad"
 dependencies = [
  "anyhow",
  "candle-core",

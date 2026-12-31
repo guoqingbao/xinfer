@@ -1,5 +1,6 @@
 use crate::models::layers::attention::Attention;
 use crate::models::layers::distributed::{Comm, ReplicatedLinear, VocabParallelLinear};
+use crate::models::layers::embedding::TokenEmbedding;
 use crate::models::layers::mask::get_attention_causal_mask;
 use crate::models::layers::mlp::MLP;
 use crate::models::layers::moe::{
@@ -7,7 +8,7 @@ use crate::models::layers::moe::{
 };
 #[cfg(feature = "cuda")]
 use crate::models::layers::moe_offload::{experts::host_bytes, host_banks::HostBank};
-use crate::models::layers::others::{embedding, rms_norm, NormX};
+use crate::models::layers::others::{embedding, rms_norm, token_embedding, NormX};
 use crate::models::layers::rotary_emb::{ApplyRotaryEmbedding, RotaryEmbedding};
 use crate::models::layers::VarBuilderX;
 use crate::utils::config::Config;
@@ -608,8 +609,8 @@ impl Gemma4DecoderLayer {
 }
 
 pub struct Gemma4ForCausalLM {
-    embed_tokens: candle_nn::Embedding,
-    embed_tokens_per_layer: Option<candle_nn::Embedding>,
+    embed_tokens: TokenEmbedding,
+    embed_tokens_per_layer: Option<TokenEmbedding>,
     per_layer_model_projection: Option<Linear>,
     per_layer_projection_norm: Option<NormX>,
     layers: Vec<Gemma4DecoderLayer>,
@@ -864,7 +865,7 @@ impl Gemma4ForCausalLM {
             "model.language_model"
         };
 
-        let (embed_tokens, vocab_size) = embedding(
+        let (embed_tokens, vocab_size) = token_embedding(
             config.vocab_size,
             config.hidden_size,
             vb.pp(&gguf_name(
@@ -872,6 +873,7 @@ impl Gemma4ForCausalLM {
                 &format!("{}.embed_tokens", lm_prefix),
             )),
             dtype,
+            &config.quantization_config,
         )?;
 
         #[cfg(feature = "cuda")]
@@ -906,7 +908,7 @@ impl Gemma4ForCausalLM {
                     (Some(w), Device::Cuda(dev)) => {
                         let (w, host) = map_host_table(&w.to_dtype(dtype)?, dev)?;
                         ple_host = Some(host);
-                        candle_nn::Embedding::new(w, total_dim)
+                        TokenEmbedding::Dense(candle_nn::Embedding::new(w, total_dim))
                     }
                     _ => embedding(config.vocab_size, total_dim, emb_vb, dtype)?.0,
                 };
@@ -1095,7 +1097,7 @@ impl Gemma4ForCausalLM {
         )?;
 
         let tie_word_embeddings = config.tie_word_embeddings.unwrap_or(true);
-        let lm_head = VocabParallelLinear::load_no_bias(
+        let lm_head = VocabParallelLinear::load_head(
             config.hidden_size,
             vocab_size,
             if tie_word_embeddings {
@@ -1110,7 +1112,7 @@ impl Gemma4ForCausalLM {
             },
             comm.clone(),
             &config.quantization_config,
-            &None,
+            tie_word_embeddings.then_some(&embed_tokens),
             dtype,
         )?;
 

@@ -81,10 +81,10 @@ xinfer --m /path/to/target \
   --prompts "What is the capital of France?" --max-tokens 32
 ```
 
-The `metal` build uses Candle projections. Enable `metal-kernels` for MM8 projections and direct convolution slot updates from the pinned attention.rs revision.
+The standard `metal` build uses attention.rs for supported Q3_K, Q4_K and Q6_K prompt and verification projections, eight-row BF16 projections, and single-sequence convolution updates. Other shapes fall back to Candle. The `metal-kernels` feature remains available as an alias.
 
 ```bash
-cargo build --release --features metal-kernels
+cargo build --release --features metal
 ```
 
 On Metal, single-sequence prefill projects only the target rows inside the draft context window. The attention.rs kernels include tiled GGUF prompt projections and a recurrent scan for 128-wide Gated DeltaNet heads. Long causal chunks and verification blocks can use matrix attention directly on the paged F16 or BF16 cache for 256-wide heads. Set `XINFER_METAL_TILED_PREFILL=0` to compare with the vector path. The two kernels use different reduction orders, which can change greedy output near a tie.
@@ -97,7 +97,7 @@ Metal checks the cost per emitted token during single-request decoding. After fo
 
 Metal runners perform a short greedy prefill before reporting readiness. When the context has space, a decoding runner warms ordinary decode and, if enabled, one DFlash2 draft and verification step. Warmup releases the temporary sequence and synchronizes the device. It contributes no proposals to acceptance statistics. Startup takes longer while the GPU prepares the kernels.
 
-The `metal-graph` feature includes `metal-kernels` and enables graph replay in attention.rs.
+The `metal-graph` feature adds graph replay in attention.rs.
 
 ```bash
 cargo build --release --features metal-graph

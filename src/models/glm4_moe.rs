@@ -1,10 +1,11 @@
 // src/models/glm4_moe.rs
 use crate::models::layers::attention::Attention;
 use crate::models::layers::distributed::{Comm, VocabParallelLinear};
+use crate::models::layers::embedding::TokenEmbedding;
 use crate::models::layers::mask::get_attention_causal_mask;
 use crate::models::layers::mlp::MLP;
 use crate::models::layers::moe::{FusedMoe, FusedMoeGGUF, FusedMoeISQ};
-use crate::models::layers::others::{embedding, rms_norm, NormX};
+use crate::models::layers::others::{rms_norm, token_embedding, NormX};
 use crate::models::layers::rotary_emb::{ApplyRotaryEmbedding, ScalingRotaryEmbedding};
 use crate::models::layers::VarBuilderX;
 use crate::utils::config::Config;
@@ -227,7 +228,7 @@ impl GLM4DecoderLayer {
 }
 
 pub struct GLM4MoEForCausalLM {
-    embed_tokens: candle_nn::Embedding,
+    embed_tokens: TokenEmbedding,
     layers: Vec<GLM4DecoderLayer>,
     norm: NormX,
     lm_head: VocabParallelLinear,
@@ -300,7 +301,7 @@ impl GLM4MoEForCausalLM {
             config.tie_word_embeddings
         };
 
-        let (embed_tokens, vocab_size) = embedding(
+        let (embed_tokens, vocab_size) = token_embedding(
             config.vocab_size,
             config.hidden_size,
             if is_qvar_builder {
@@ -309,6 +310,7 @@ impl GLM4MoEForCausalLM {
                 vb.pp(&format!("{}embed_tokens", prefix))
             },
             dtype,
+            &config.quantization_config,
         )?;
         let rotary_emb = Arc::new(ScalingRotaryEmbedding::new(
             if is_qvar_builder || config.higher_precision_required() {
@@ -357,7 +359,7 @@ impl GLM4MoEForCausalLM {
             false,
         )?;
 
-        let lm_head = VocabParallelLinear::load_no_bias(
+        let lm_head = VocabParallelLinear::load_head(
             config.hidden_size,
             vocab_size,
             if tie_word_embeddings.is_some_and(|x| x) {
@@ -375,7 +377,9 @@ impl GLM4MoEForCausalLM {
             },
             comm.clone(),
             &config.quantization_config,
-            &None,
+            tie_word_embeddings
+                .is_some_and(|x| x)
+                .then_some(&embed_tokens),
             dtype,
         )?;
 
