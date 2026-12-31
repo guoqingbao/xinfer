@@ -416,9 +416,12 @@ pub fn token_embedding(
                 None => vb.get_no_shape("weight")?,
             };
             let (rows, width) = table.shape().dims2()?;
-            if width == hidden_size
-                && attention_rs::gguf_embedding::supported(vb.device(), table.dtype(), width)
-            {
+            if width != hidden_size {
+                candle_core::bail!(
+                    "Unexpected GGUF embedding width {width}, expected {hidden_size}"
+                )
+            }
+            if attention_rs::gguf_embedding::supported(vb.device(), table.dtype(), width) {
                 return Ok((
                     TokenEmbedding::Packed {
                         table,

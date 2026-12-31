@@ -134,6 +134,28 @@ impl TokenEmbedding {
         }
     }
 
+    // Padding prevents the usual checkpoint shard load. Decode only this
+    // rank's rows, bounding the temporary FP32 workspace for scaled tables.
+    pub(super) fn padded_head_shard(
+        &self,
+        start: usize,
+        len: usize,
+        vocab: usize,
+        width: usize,
+        dtype: DType,
+    ) -> Result<Tensor> {
+        let device = self.device();
+        let weight = Tensor::zeros((len, width), dtype, &device)?;
+        let end = vocab.min(start + len);
+        const CHUNK: usize = 1024;
+        for row in (start..end).step_by(CHUNK) {
+            let ids = Tensor::arange(row as u32, end.min(row + CHUNK) as u32, &device)?;
+            let rows = self.forward(&ids)?.to_dtype(dtype)?.contiguous()?;
+            weight.slice_set(&rows, 0, row - start)?;
+        }
+        Ok(weight)
+    }
+
     pub fn dense_weight(&self) -> Result<&Tensor> {
         match self {
             Self::Dense(emb) | Self::NativeGguf(emb) => Ok(emb.embeddings()),
@@ -221,6 +243,12 @@ mod tests {
                 expected.flatten_all()?.to_vec1::<f32>()?
             );
         }
+        let shard = packed.padded_head_shard(4, 4, 7, width, DType::F32)?;
+        assert_eq!(
+            shard.narrow(0, 0, 3)?.to_vec2::<f32>()?,
+            dense.embeddings().narrow(0, 4, 3)?.to_vec2::<f32>()?
+        );
+        assert_eq!(shard.get(3)?.to_vec1::<f32>()?, vec![0.; width]);
         assert!(cache.get().is_none());
         Ok(())
     }
@@ -275,6 +303,12 @@ mod tests {
             assert_eq!(
                 rows.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
                 vec![1f32; 384],
+                "{kind}"
+            );
+            let shard = emb.padded_head_shard(2, 2, 3, 128, DType::BF16)?;
+            assert_eq!(
+                shard.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                vec![vec![1.; 128], vec![0.; 128]],
                 "{kind}"
             );
             let head = emb.tied_linear(DType::BF16)?;

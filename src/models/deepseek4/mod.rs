@@ -10,6 +10,7 @@ use crate::{
         progress::ProgressLike,
     },
 };
+use attention_rs::deepseek_v4::decoder::{index_source, DSPARK_TAPS};
 use attention_rs::InputMetadata;
 use candle_core::{Device, Result, Tensor};
 use parking_lot::RwLock;
@@ -18,7 +19,6 @@ use std::{path::PathBuf, sync::Arc};
 // Use the checkpoint's fullwidth vertical bars in the special tokens.
 pub(crate) const CHAT_TEMPLATE: &str = include_str!("chat_template.jinja");
 
-const DEFAULT_CONTEXT: usize = 16384;
 pub use attention_rs::deepseek_v4::decoder::MAX_CONTEXT;
 const V: usize = 129280;
 
@@ -51,14 +51,15 @@ struct Settings {
     draft: Option<PathBuf>,
 }
 impl Settings {
-    fn read(engine: &EngineConfig) -> Result<Self> {
+    fn read(engine: &EngineConfig, depth: usize) -> Result<Self> {
         Self::read_with_skip(
             engine,
+            depth,
             std::env::var("XINFER_V4_PROMPT_SKIP").as_deref() == Ok("1"),
         )
     }
 
-    fn read_with_skip(engine: &EngineConfig, allow_skip: bool) -> Result<Self> {
+    fn read_with_skip(engine: &EngineConfig, depth: usize, allow_skip: bool) -> Result<Self> {
         let number = |key: &str| {
             std::env::var(key)
                 .ok()
@@ -71,9 +72,9 @@ impl Settings {
         };
         let enabled =
             |key: &str| std::env::var(key).is_ok_and(|v| matches!(v.as_str(), "1" | "true"));
-        let layers = number("XINFER_V4_LAYERS")?.unwrap_or(40);
-        if !(1..=40).contains(&layers) {
-            candle_core::bail!("XINFER_V4_LAYERS must be in 1..=40");
+        let layers = number("XINFER_V4_LAYERS")?.unwrap_or(depth);
+        if !(1..=depth).contains(&layers) {
+            candle_core::bail!("XINFER_V4_LAYERS must be in 1..={depth}");
         }
         let width = engine
             .num_speculative_tokens
@@ -82,8 +83,8 @@ impl Settings {
             candle_core::bail!("DSpark-3 supports 1 through 5 speculative tokens");
         }
         let draft = if width > 0 {
-            if layers != 40 || engine.device_ids.as_ref().is_some_and(|v| v.len() != 1) {
-                candle_core::bail!("DSpark-3 requires all 40 layers on one GPU");
+            if layers != depth || layers < DSPARK_TAPS {
+                candle_core::bail!("DSpark-3 requires all {depth} target layers");
             }
             Some(PathBuf::from(
                 engine
@@ -104,6 +105,20 @@ impl Settings {
         } else {
             None
         };
+        let devices = engine.device_ids.as_deref().unwrap_or(&[0]);
+        if devices.is_empty()
+            || (devices.len() > 1 && !cfg!(all(feature = "cuda", feature = "nccl")))
+            || devices
+                .iter()
+                .enumerate()
+                .any(|(i, id)| devices[..i].contains(id))
+        {
+            candle_core::bail!("V4.1 requires one GPU or distinct GPUs with CUDA and NCCL");
+        }
+        partitions(layers, devices.len(), draft.is_some())?;
+        if layers < depth {
+            crate::log_warn!("Partial V4.1 diagnostic run with {layers} of {depth} layers");
+        }
         let ngram_cache_mib = host_cache::resolve(engine.prompt_ngram_cache)
             .map_err(|e| candle_core::Error::msg(e.to_string()))?;
         Ok(Self {
@@ -112,8 +127,7 @@ impl Settings {
             skip_unused_rows: allow_skip && engine.prefix_cache == Some(false),
             draft,
             gguf: engine.weight_file.as_ref().map(PathBuf::from),
-            auto_context: engine.max_model_len.is_none()
-                && engine.device_ids.as_ref().map_or(true, |v| v.len() <= 1),
+            auto_context: engine.max_model_len.is_none(),
             max_context: context_len(engine),
             parallelism: parallelism(engine),
             layers,
@@ -128,14 +142,46 @@ impl Settings {
         })
     }
 }
+// A stage can start where the checkpoint recomputes the key selection.
+// Choose the closest legal cut to each proportional boundary, reserving
+// enough cuts for later ranks and keeping all DSpark taps on the last one.
+fn partitions(layers: usize, ranks: usize, draft: bool) -> Result<Vec<std::ops::Range<usize>>> {
+    let tail = if draft { DSPARK_TAPS } else { 1 };
+    if ranks == 0 || layers < tail || layers > i32::MAX as usize {
+        candle_core::bail!("invalid V4.1 depth or rank count");
+    }
+    if ranks == 1 {
+        return Ok(std::iter::once(0..layers).collect());
+    }
+    let cuts = (1..=layers - tail)
+        .filter(|&i| index_source(i))
+        .collect::<Vec<_>>();
+    if ranks > cuts.len() + 1 {
+        candle_core::bail!(
+            "V4.1 layout with {layers} layers supports at most {} ranks",
+            cuts.len() + 1
+        );
+    }
+    let mut start = 0;
+    let mut next = 0;
+    let mut stages = Vec::with_capacity(ranks);
+    for rank in 1..ranks {
+        let last = cuts.len() - (ranks - rank);
+        let distance = |i: usize| (cuts[i] * ranks).abs_diff(layers * rank);
+        while next < last && distance(next + 1) <= distance(next) {
+            next += 1;
+        }
+        let end = cuts[next];
+        stages.push(start..end);
+        start = end;
+        next += 1;
+    }
+    stages.push(start..layers);
+    Ok(stages)
+}
+
 fn context_len(engine: &EngineConfig) -> usize {
-    // Independent ranks must agree on physical page numbering at init.
-    let limit = if engine.device_ids.as_ref().is_some_and(|v| v.len() > 1) {
-        DEFAULT_CONTEXT
-    } else {
-        MAX_CONTEXT
-    };
-    engine.max_model_len.unwrap_or(limit).min(MAX_CONTEXT)
+    engine.max_model_len.unwrap_or(MAX_CONTEXT).min(MAX_CONTEXT)
 }
 fn parallelism(engine: &EngineConfig) -> usize {
     engine.max_num_seqs.clamp(1, 4)
@@ -253,7 +299,7 @@ impl DeepSeekV4ForCausalLM {
                 if active { width } else { 0 },
             )
             .map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
-        let result = crate::speculative::verify_draft_greedy(&logits, &draft)?;
+        let result = state.verify_result(&logits, &draft)?;
         if width > 0 {
             state.policy.observe(start.elapsed(), result.num_accepted);
         }
@@ -324,18 +370,7 @@ pub(crate) fn configure(mut config: Config, engine: &EngineConfig) -> Result<Con
     if engine.weight_file.is_none() {
         candle_core::bail!("DeepSeek V4.1 on Metal requires --m <GGUF backbone> --ngram <Engram GGUF or directory>");
     }
-    let settings = Settings::read(engine)?;
-    let devices = engine.device_ids.as_deref().unwrap_or(&[0]);
-    if devices.len() > 1
-        && (!cfg!(feature = "nccl")
-            || devices.len() != 2
-            || devices[0] == devices[1]
-            || settings.layers <= 20)
-    {
-        candle_core::bail!(
-            "V4.1 layer sharding requires cuda,nccl, two distinct GPUs and more than 20 layers"
-        );
-    }
+    let settings = Settings::read(engine, config.num_hidden_layers)?;
     config.extra_config_json =
         Some(serde_json::to_string(&settings).map_err(candle_core::Error::wrap)?);
     config.is_multi_model = Some(false);
@@ -347,7 +382,6 @@ pub(crate) fn configure(mut config: Config, engine: &EngineConfig) -> Result<Con
         crate::log_warn!("Capping DeepSeek V4.1 context to {MAX_CONTEXT} tokens");
     }
     if config.hidden_size != 5120
-        || config.num_hidden_layers != 40
         || config.num_attention_heads != 64
         || config.vocab_size != Some(V)
         || config.head_dim != Some(512)
@@ -359,11 +393,9 @@ pub(crate) fn configure(mut config: Config, engine: &EngineConfig) -> Result<Con
     Ok(config)
 }
 
-pub(crate) fn page_bytes() -> usize {
-    attention_rs::deepseek_v4::decoder::page_bytes()
-}
+pub(crate) use attention_rs::deepseek_v4::decoder::page_bytes;
 
-pub(crate) fn plan_cache(engine: &mut EngineConfig) {
+pub(crate) fn plan_cache(engine: &mut EngineConfig, layers: usize) {
     // The model settings already own this path. Use the engine's native
     // MTP scheduler and avoid loading a second, generic DFlash model.
     if engine.draft_model.take().is_some() {
@@ -379,15 +411,24 @@ pub(crate) fn plan_cache(engine: &mut EngineConfig) {
     engine.num_blocks = len.div_ceil(engine.block_size) * parallelism(engine);
     engine.max_kv_cache_tokens = engine.num_blocks * engine.block_size;
     // Upper bound until the runner has measured free VRAM after dense weights.
-    engine.kvcache_memory_bytes = engine.num_blocks * page_bytes();
+    engine.kvcache_memory_bytes = engine.num_blocks * page_bytes(layers);
     engine.max_num_batched_tokens = engine
         .effective_prefill_chunk_size()
         .min(engine.max_kv_cache_tokens);
 }
 
 #[cfg(test)]
+fn test_gguf_depth() -> anyhow::Result<usize> {
+    let path = PathBuf::from(std::env::var("XINFER_TEST_GGUF")?);
+    let mut file = std::fs::File::open(&gguf_files(&path)?[0])?;
+    let header = candle_core::quantized::gguf_file::Content::read(&mut file)?;
+    Ok(header.metadata["deepseek41.block_count"].to_u32()? as usize)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    const FIXTURE_DEPTH: usize = 40;
     #[test]
     #[ignore = "compare a cached DeepSeek metadata shard with its reference tokenizer"]
     fn embedded_gguf_tokenizer_matches_reference() -> anyhow::Result<()> {
@@ -449,22 +490,64 @@ mod tests {
             num_speculative_tokens: Some(3),
             ..Default::default()
         };
-        assert_eq!(Settings::read(&cfg)?.draft, Some(PathBuf::from("original")));
+        assert_eq!(
+            Settings::read(&cfg, FIXTURE_DEPTH)?.draft,
+            Some(PathBuf::from("original"))
+        );
         cfg.draft_model = Some("dspark.gguf".into());
         cfg.num_speculative_tokens = None;
         assert_eq!(
-            Settings::read(&cfg)?.draft,
+            Settings::read(&cfg, FIXTURE_DEPTH)?.draft,
             Some(PathBuf::from("dspark.gguf"))
         );
-        plan_cache(&mut cfg);
+        plan_cache(&mut cfg, FIXTURE_DEPTH);
         assert_eq!(cfg.num_speculative_tokens, Some(5));
         assert!(crate::speculative::uses_builtin_mtp(&cfg));
         assert!(!crate::speculative::uses_dflash(&cfg));
         cfg.num_speculative_tokens = Some(6);
-        assert!(Settings::read(&cfg).is_err());
+        assert!(Settings::read(&cfg, FIXTURE_DEPTH).is_err());
         cfg.num_speculative_tokens = Some(3);
         cfg.device_ids = Some(vec![0, 1]);
-        assert!(Settings::read(&cfg).is_err());
+        assert_eq!(
+            Settings::read(&cfg, FIXTURE_DEPTH).is_ok(),
+            cfg!(feature = "nccl")
+        );
+        for invalid in [vec![], vec![1, 1], vec![0, 1, 0]] {
+            cfg.device_ids = Some(invalid);
+            assert!(Settings::read(&cfg, FIXTURE_DEPTH).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partitions_follow_checkpoint_depth() -> Result<()> {
+        assert_eq!(partitions(40, 2, true)?, [0..20, 20..40]);
+        assert_eq!(partitions(40, 4, true)?, [0..8, 8..20, 20..32, 32..40]);
+        assert_eq!(
+            partitions(40, 8, true)?,
+            [0..8, 8..14, 14..20, 20..24, 24..28, 28..32, 32..36, 36..40]
+        );
+        for depth in [36, 40, 43, 48, 72] {
+            for ranks in 1..=8 {
+                let stages = partitions(depth, ranks, true)?;
+                assert_eq!(stages.len(), ranks);
+                assert!(stages.last().unwrap().len() >= DSPARK_TAPS);
+                assert!(stages.iter().skip(1).all(|s| index_source(s.start)));
+                assert!(stages.into_iter().flatten().eq(0..depth));
+            }
+        }
+        assert!(partitions(22, 8, true).is_err());
+        assert!(partitions(2, 1, true).is_err());
+        assert!(partitions(40, 0, true).is_err());
+        let cfg = EngineConfig {
+            draft_model: Some("test.gguf".into()),
+            ..Default::default()
+        };
+        assert_eq!(Settings::read(&cfg, 48)?.layers, 48);
+        assert_eq!(
+            page_bytes(48) - page_bytes(FIXTURE_DEPTH),
+            64 * 8 * 512 * if cfg!(feature = "cuda") { 2 } else { 4 }
+        );
         Ok(())
     }
 
@@ -477,20 +560,20 @@ mod tests {
             ..Default::default()
         };
         cfg.max_num_seqs = 2;
-        assert!(!Settings::read_with_skip(&cfg, true)?.uncached_single);
+        assert!(!Settings::read_with_skip(&cfg, FIXTURE_DEPTH, true)?.uncached_single);
         cfg.max_num_seqs = 1;
-        let full = Settings::read_with_skip(&cfg, false)?;
+        let full = Settings::read_with_skip(&cfg, FIXTURE_DEPTH, false)?;
         assert!(!full.skip_unused_rows);
         assert!(full.uncached_single);
-        assert!(Settings::read_with_skip(&cfg, true)?.skip_unused_rows);
+        assert!(Settings::read_with_skip(&cfg, FIXTURE_DEPTH, true)?.skip_unused_rows);
         cfg.prefix_cache = Some(true);
-        assert!(!Settings::read_with_skip(&cfg, true)?.uncached_single);
-        assert!(!Settings::read_with_skip(&cfg, true)?.skip_unused_rows);
+        assert!(!Settings::read_with_skip(&cfg, FIXTURE_DEPTH, true)?.uncached_single);
+        assert!(!Settings::read_with_skip(&cfg, FIXTURE_DEPTH, true)?.skip_unused_rows);
         cfg.prefix_cache = Some(false);
         cfg.num_speculative_tokens = Some(5);
-        assert!(Settings::read_with_skip(&cfg, true)?.skip_unused_rows);
+        assert!(Settings::read_with_skip(&cfg, FIXTURE_DEPTH, true)?.skip_unused_rows);
         cfg.prefix_cache = Some(true);
-        assert!(!Settings::read_with_skip(&cfg, true)?.skip_unused_rows);
+        assert!(!Settings::read_with_skip(&cfg, FIXTURE_DEPTH, true)?.skip_unused_rows);
         Ok(())
     }
 
@@ -502,10 +585,10 @@ mod tests {
             max_model_len: Some(131072),
             ..Default::default()
         };
-        let mut settings = Settings::read(&cfg)?;
+        let mut settings = Settings::read(&cfg, FIXTURE_DEPTH)?;
         settings.prefill_rows = None;
         settings.ngram_gpu_cache_mib = None;
-        let mut plan = settings.plan(0..40);
+        let mut plan = settings.plan(0..FIXTURE_DEPTH);
         for (tokens, budget, compact) in [
             (131072, 12400, true),
             (131072, 30720, true),
@@ -520,8 +603,13 @@ mod tests {
         }
         settings.ngram_gpu_cache_mib = Some(1024);
         let settings: Settings = serde_json::from_str(&serde_json::to_string(&settings)?)?;
-        assert_eq!(settings.plan(0..40).engram_cache_bytes()?, 1024 << 20);
-        assert_eq!(settings.plan(20..40).engram_cache_bytes()?, 0);
+        assert_eq!(
+            settings.plan(0..FIXTURE_DEPTH).engram_cache_bytes()?,
+            1024 << 20
+        );
+        assert_eq!(settings.plan(0..8).engram_cache_bytes()?, 512 << 20);
+        assert_eq!(settings.plan(8..20).engram_cache_bytes()?, 512 << 20);
+        assert_eq!(settings.plan(20..FIXTURE_DEPTH).engram_cache_bytes()?, 0);
         plan.engram_cache_mib = Some(0);
         assert_eq!(plan.engram_cache_bytes()?, 0);
         plan.engram_cache_mib = Some(usize::MAX);
@@ -540,7 +628,9 @@ mod tests {
             prefix_cache: Some(false),
             ..Default::default()
         };
-        let mut plan = Settings::read(&cfg).unwrap().plan(0..40);
+        let mut plan = Settings::read(&cfg, FIXTURE_DEPTH)
+            .unwrap()
+            .plan(0..FIXTURE_DEPTH);
         plan.vram_mib = Some(27744);
         plan.prefill_rows = None;
         assert!(plan.compact(true, true, 27744 << 20));
@@ -549,10 +639,13 @@ mod tests {
         let (target, draft) = plan.kv_bytes(true, true);
         // Three pair sources and one per-token source. Each packed
         // 512-value key plus its 128-value index occupies 368 bytes.
-        assert_eq!(page_bytes(), 64 * 54720);
+        assert_eq!(page_bytes(FIXTURE_DEPTH), 64 * 54720);
         assert_eq!(target, 1152 * 54720 + 131072 * 920);
         assert_eq!(draft, 1152 * 3 * 512 * 4);
-        assert_eq!(plan.kv_bytes(false, true), (2048 * page_bytes(), 768 * mib));
+        assert_eq!(
+            plan.kv_bytes(false, true),
+            (2048 * page_bytes(FIXTURE_DEPTH), 768 * mib)
+        );
         let mut half = plan.clone();
         half.num_blocks /= 2;
         half.max_context /= 2;
@@ -579,18 +672,21 @@ mod tests {
             max_num_seqs: 1,
             ..Default::default()
         };
-        let settings = Settings::read(&cfg)?;
+        let settings = Settings::read(&cfg, FIXTURE_DEPTH)?;
         assert_eq!(settings.gguf, Some(PathBuf::from("IQ2_XXS")));
-        plan_cache(&mut cfg);
+        plan_cache(&mut cfg, FIXTURE_DEPTH);
         assert_eq!(cfg.block_size, 64);
         assert_eq!(cfg.num_blocks, 3);
-        assert_eq!(cfg.kvcache_memory_bytes, 3 * page_bytes());
-        assert!(page_bytes() > 0);
+        assert_eq!(cfg.kvcache_memory_bytes, 3 * page_bytes(FIXTURE_DEPTH));
+        assert!(page_bytes(FIXTURE_DEPTH) > 0);
         cfg.num_speculative_tokens = Some(1);
-        assert!(Settings::read(&cfg).is_err());
+        assert!(Settings::read(&cfg, FIXTURE_DEPTH).is_err());
         cfg.draft_model = Some("dspark.gguf".into());
-        assert_eq!(Settings::read(&cfg)?.draft, Some("dspark.gguf".into()));
-        plan_cache(&mut cfg);
+        assert_eq!(
+            Settings::read(&cfg, FIXTURE_DEPTH)?.draft,
+            Some("dspark.gguf".into())
+        );
+        plan_cache(&mut cfg, FIXTURE_DEPTH);
         assert!(crate::speculative::uses_builtin_mtp(&cfg));
         assert!(!crate::speculative::uses_dflash(&cfg));
         Ok(())
@@ -613,8 +709,8 @@ mod tests {
                 prefill_chunk_size: 8192,
                 ..Default::default()
             };
-            let settings = Settings::read(&cfg).unwrap();
-            plan_cache(&mut cfg);
+            let settings = Settings::read(&cfg, FIXTURE_DEPTH).unwrap();
+            plan_cache(&mut cfg, FIXTURE_DEPTH);
             assert_eq!(
                 cfg.num_blocks,
                 settings.max_context.div_ceil(cfg.block_size) * settings.parallelism

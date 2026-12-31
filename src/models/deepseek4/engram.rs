@@ -82,7 +82,7 @@ fn primes() -> [u64; 48] {
         }
     })
 }
-fn array(w: &Weights, key: &str) -> Result<Vec<u64>> {
+pub(super) fn array(w: &Weights, key: &str) -> Result<Vec<u64>> {
     w.metadata
         .get(key)
         .with_context(|| format!("missing {key}"))?
@@ -378,6 +378,7 @@ pub(super) enum Lookup {
     Reading(EngramKey, Receiver<Box<EngramPacket>>),
 }
 pub(super) struct Engram {
+    pub(super) first_table: usize,
     tables: Vec<Arc<Table>>,
     ids: Vec<u64>,
     sizes: [u64; 48],
@@ -431,7 +432,7 @@ impl Engram {
     pub fn new(
         w: &Weights,
         checkpoint: &std::path::Path,
-        layers: usize,
+        layers: std::ops::Range<usize>,
         cache_mib: Option<usize>,
     ) -> Result<Self> {
         let sizes = primes();
@@ -448,9 +449,11 @@ impl Engram {
         let mut tables = vec![];
         // Any budget larger than the actual packed tensors means full preload.
         let bytes = cache_mib.map(|mib| mib.saturating_mul(MIB));
-        for (li, i) in [1, 14].into_iter().enumerate() {
-            if i >= layers {
-                break;
+        use attention_rs::deepseek_v4::decoder::ENGRAM_LAYERS;
+        let first_table = ENGRAM_LAYERS.partition_point(|&i| i < layers.start);
+        for (li, i) in ENGRAM_LAYERS.into_iter().enumerate() {
+            if !layers.contains(&i) {
+                continue;
             }
             let table = if let Some(codes) = w.packed_table(i, ROWS[li])? {
                 Table {
@@ -495,6 +498,7 @@ impl Engram {
         Ok(Self {
             ids,
             sizes,
+            first_table,
             tables: tables.into_iter().map(Arc::new).collect(),
             resident,
             preload_bytes,
@@ -569,6 +573,7 @@ impl Engram {
             .iter()
             .enumerate()
             .map(|(li, table)| {
+                let li = self.first_table + li;
                 let mut key = [li as u32; 5];
                 for j in 0..4 {
                     key[j + 1] =
@@ -694,6 +699,7 @@ mod tests {
             scale.data = Arc::new(resident_copy(scale.bytes())?);
             scale.range = 0..8 * n;
             let engram = Engram {
+                first_table: 0,
                 tables: vec![Arc::new(table)],
                 ids: vec![0; 4],
                 sizes: [1; 48],

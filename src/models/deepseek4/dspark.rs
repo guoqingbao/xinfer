@@ -1,13 +1,28 @@
 //! Flash 1017 DSpark-3 checkpoint handling. The trunk supplies the embedding and LM head.
 use super::weights::map;
 use anyhow::{ensure, Context, Result};
-use attention_rs::deepseek_v4::decoder::Weights;
+use attention_rs::deepseek_v4::decoder::{Weights, DSPARK_TAPS};
 use candle_core::quantized::GgmlDType;
 use std::{collections::BTreeSet, fs::File, path::Path};
 
-pub(super) fn load(path: &Path) -> Result<Weights> {
+fn check_targets(ids: [usize; DSPARK_TAPS], layers: usize) -> Result<()> {
+    ensure!(
+        layers >= DSPARK_TAPS && ids.into_iter().eq(layers - DSPARK_TAPS..layers),
+        "DSpark targets {ids:?} do not match the final {DSPARK_TAPS} of {layers} layers"
+    );
+    Ok(())
+}
+
+pub(super) fn load(path: &Path, layers: usize) -> Result<Weights> {
     if path.is_file() {
-        return gguf(path);
+        return gguf(path, layers);
+    }
+    if path.join("config.json").is_file() {
+        let config: serde_json::Value =
+            serde_json::from_reader(File::open(path.join("config.json"))?)?;
+        if let Some(ids) = config["text_config"].get("dspark_target_layer_ids") {
+            check_targets(serde_json::from_value(ids.clone())?, layers)?;
+        }
     }
     let index: serde_json::Value =
         serde_json::from_reader(File::open(path.join("model.safetensors.index.json"))?)?;
@@ -74,7 +89,7 @@ impl<'a> Header<'a> {
         Ok(())
     }
 }
-fn gguf(path: &Path) -> Result<Weights> {
+fn gguf(path: &Path, layers: usize) -> Result<Weights> {
     let data = map(path)?;
     let mut h = Header(&data);
     ensure!(
@@ -96,10 +111,12 @@ fn gguf(path: &Path) -> Result<Weights> {
             ("dflash.block_size", 4 | 5) => ensure!(h.u32()? == 5),
             ("dflash.expert_count", 4 | 5) => ensure!(h.u32()? == 128),
             ("dflash.target_layers", 9) => {
-                ensure!(matches!(h.u32()?, 4 | 5) && h.size()? == 3);
-                for i in 37..40 {
-                    ensure!(h.u32()? == i);
+                ensure!(matches!(h.u32()?, 4 | 5) && h.size()? == DSPARK_TAPS);
+                let mut ids = [0; DSPARK_TAPS];
+                for id in &mut ids {
+                    *id = h.u32()? as usize;
                 }
+                check_targets(ids, layers)?;
             }
             _ => h.skip(ty)?,
         }
@@ -203,6 +220,15 @@ impl Policy {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn targets_must_match_backbone_depth() -> Result<()> {
+        check_targets([40, 41, 42], 43)?;
+        assert!(check_targets([37, 38, 39], 43).is_err());
+        assert!(check_targets([40, 42, 41], 43).is_err());
+        assert!(check_targets([0, 1, 2], 2).is_err());
+        Ok(())
+    }
+
     #[test]
     fn slow_drafts_back_off_only_for_the_current_request() {
         let mut policy = Policy::default();

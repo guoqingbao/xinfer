@@ -1189,7 +1189,7 @@ impl KVCacheAllocator {
             0
         } else if self.kv_backend.is_deepseek_v4() {
             // Hybrid page pool (SWA + compressed + residual + indexer).
-            crate::models::deepseek4::page_bytes()
+            crate::models::deepseek4::page_bytes(self.num_hidden_layers)
         } else if self.is_mla {
             self.block_size
                 * (self.mla_kv_lora_rank + self.mla_qk_rope_head_dim)

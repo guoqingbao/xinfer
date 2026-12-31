@@ -2725,7 +2725,7 @@ pub fn prepare_engine_config(
             .and_then(ModelType::from_architectures),
         Some(ModelType::DeepSeekV4)
     ) {
-        crate::models::deepseek4::plan_cache(&mut econfig);
+        crate::models::deepseek4::plan_cache(&mut econfig, config.num_hidden_layers);
     }
     let local_num_gpus = device_ids.len();
     let num_shards = local_num_gpus * econfig.num_nodes;

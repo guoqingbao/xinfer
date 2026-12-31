@@ -4,7 +4,7 @@ These examples use [DeepSeek V4.1 Flash 1214](https://huggingface.co/deepseek-ai
 
 ## GGUF setup
 
-CUDA and Metal use the same GGUF launch command and options. Run xInfer on one GPU with the installed CLI. If you build from source, see the [CUDA](get_started.md#build-cuda) or [Metal](get_started.md#build-metal) build instructions.
+CUDA and Metal use the same GGUF launch command and options. The examples use one GPU. CUDA also supports [multiple GPUs](#dspark-3). If you build from source, see the [CUDA](get_started.md#build-cuda) or [Metal](get_started.md#build-metal) build instructions.
 
 ```bash
 xinfer --m ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF
@@ -148,7 +148,7 @@ Check the CLI logs or the agent’s **Logs → N-gram** and session status for m
 
 ## Memory budgets
 
-The single-sequence CUDA GGUF runner uses packed KV by default for long contexts with all 40 layers on one device. It keeps recent rows in BF16 and stores shared long-range keys in the model’s native four-bit E2M1 format with scales. This storage is independent of the Engram caches.
+The single-sequence CUDA GGUF runner uses packed KV by default for long contexts on each device. It keeps recent rows in BF16 and stores shared long-range keys in the model’s native four-bit E2M1 format with scales. This storage is independent of the Engram caches.
 
 `XINFER_V4_VRAM_MIB` sets the model’s GPU memory budget in MiB. Omit it to size automatically from available memory. CUDA and other process allocations can push `nvidia-smi` above the model budget. Leave headroom and check startup logs for the actual context length.
 
@@ -168,7 +168,13 @@ On Apple silicon, the Metal working set includes dense projections, paged KV and
 
 DSpark shares the target model’s embedding and vocabulary head. Its three layers keep separate context keys. Metal verifies proposed positions sequentially, so throughput depends on how many experts fit in memory and how many tokens the target accepts.
 
-Set `--draft-model` to enable up to five proposals per step. Override with `--num-speculative-tokens 1` through `5`. Use one GPU and greedy sampling (`--temperature 0` in the request or CLI). Concurrent active sequences, constrained generation, nonzero frequency or presence penalties and stochastic sampling use ordinary decoding. To disable DSpark, omit both draft options.
+For multiple CUDA GPUs on one host, build with `cuda,nccl` and add the device list to the [server command](#start-the-server). Use `--d 0,1`, `--d 0,1,2,3` or `--d 0,1,2,3,4,5,6,7` for two, four or eight ranks. Metal uses one GPU.
+
+xInfer reads the checkpoint depth and splits the backbone at layers that recompute the key selection. Each rank runs its local Engram tables. The last rank owns the final three target layers, the vocabulary head and DSpark, with a local copy of the token embedding. The draft must target those three layers. The number of available split points limits the rank count.
+
+Ranks use the smallest context and batch limits reported by any device. `XINFER_V4_VRAM_MIB` applies to each GPU separately. Leave room for CUDA and NCCL outside that model budget. The Engram cache budget is divided between the two tables when different ranks own them.
+
+Set `--draft-model` to enable up to five proposals per step. Override with `--num-speculative-tokens 1` through `5`. Use greedy sampling (`--temperature 0` in the request or CLI). Concurrent active sequences, constrained generation, nonzero frequency or presence penalties and stochastic sampling use ordinary decoding. To disable DSpark, omit both draft options.
 
 ## Official model
 

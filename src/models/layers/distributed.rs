@@ -455,6 +455,40 @@ unsafe impl Sync for AllReduce {}
 unsafe impl Send for AllReduce {}
 
 impl AllReduce {
+    // Pipeline stages pass a contiguous payload to the adjacent rank.
+    // Packed KV bytes in the F32 storage must never undergo arithmetic.
+    #[cfg(all(feature = "cuda", feature = "nccl"))]
+    pub(crate) fn send_f32(&self, xs: &Tensor, peer: usize) -> Result<()> {
+        let (storage, layout) = xs.storage_and_layout();
+        let candle_core::Storage::Cuda(storage) = &*storage else {
+            candle_core::bail!("NCCL send requires CUDA storage");
+        };
+        let Some((start, end)) = layout.contiguous_offsets() else {
+            candle_core::bail!("NCCL send requires contiguous storage");
+        };
+        let data = storage.as_cuda_slice::<f32>()?;
+        self.comm
+            .send(&data.slice(start..end), peer as i32)
+            .map_err(candle_core::Error::debug)
+    }
+
+    #[cfg(all(feature = "cuda", feature = "nccl"))]
+    pub(crate) fn recv_f32(
+        &self,
+        device: &candle_core::Device,
+        shape: (usize, usize),
+        peer: usize,
+    ) -> Result<Tensor> {
+        use candle_core::cuda_backend::WrapErr;
+        let dev = device.as_cuda_device()?;
+        let mut data = dev.alloc_zeros::<f32>(shape.0 * shape.1, false).w()?;
+        self.comm
+            .recv(&mut data, peer as i32)
+            .map_err(candle_core::Error::debug)?;
+        let storage = candle_core::CudaStorage::wrap_cuda_slice(data, dev.clone());
+        Tensor::from_storage(candle_core::Storage::Cuda(storage), shape)
+    }
+
     pub fn new(comm: Rc<Comm>) -> Self {
         Self { comm: comm.clone() }
     }
@@ -1719,6 +1753,19 @@ impl VocabParallelLinear {
                     linear: emb.tied_linear(dtype)?,
                     #[cfg(feature = "nccl")]
                     all_gather: None,
+                    org_vocab_size: out_dim,
+                    dtype,
+                });
+            }
+            let padded = pad_vocab_size(out_dim, comm.world_size());
+            if padded != out_dim {
+                let len = padded / comm.world_size();
+                let weight =
+                    emb.padded_head_shard(comm.rank() * len, len, out_dim, in_dim, dtype)?;
+                return Ok(Self {
+                    linear: Linear::new(weight, None, &None)?,
+                    #[cfg(feature = "nccl")]
+                    all_gather: Some(AllGather::new(comm)),
                     org_vocab_size: out_dim,
                     dtype,
                 });
