@@ -736,6 +736,17 @@ impl Qwen4QSAAttention {
         Tensor::cat(&selected_by_sequence.iter().collect::<Vec<_>>(), 0).map(Some)
     }
 
+    pub(crate) fn forward_single_token_no_cache(
+        &self,
+        xs: &Tensor,
+        rotary: &Arc<dyn crate::models::layers::rotary_emb::ApplyRotaryEmbedding>,
+        positions: &Tensor,
+    ) -> Result<Tensor> {
+        // A cacheless MTP step has a single visible key, so no index selection is needed.
+        self.attention
+            .forward_single_token_no_cache(xs, rotary, positions)
+    }
+
     pub fn forward(
         &self,
         xs: &Tensor,

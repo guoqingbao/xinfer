@@ -6,9 +6,50 @@ use crate::speculative::verify::{mtp_stats_summary, mtp_stats_update, verify_dra
 use candle_core::{Result, Tensor};
 use std::sync::Arc;
 
+#[derive(Clone)]
+pub(crate) enum MtpHead {
+    Qwen35(Arc<Qwen3_5MtpHead>),
+    Qwen4(Arc<crate::models::qwen4::Qwen4MtpHead>),
+}
+
+impl MtpHead {
+    fn draft_with_embedding(
+        &self,
+        initial: &Tensor,
+        anchor: &Tensor,
+        count: usize,
+        embedding: &impl candle_core::Module,
+        lm_head: impl Fn(&Tensor) -> Result<Tensor>,
+        position: usize,
+    ) -> Result<(Vec<u32>, Tensor)> {
+        match self {
+            Self::Qwen35(head) => {
+                head.draft_with_embedding(initial, anchor, count, embedding, lm_head, position)
+            }
+            Self::Qwen4(head) => {
+                let mut hidden = initial.reshape((1, initial.elem_count()))?;
+                let mut token = anchor.clone();
+                let mut tokens = Vec::with_capacity(count);
+                for step in 0..count {
+                    let pos = Tensor::new(&[(position + step) as i64], initial.device())?;
+                    let (mixed, next) =
+                        head.forward_step(&hidden, &embedding.forward(&token)?, &pos)?;
+                    hidden = next;
+                    token = lm_head(&mixed)?
+                        .argmax(candle_core::D::Minus1)?
+                        .reshape(1)?;
+                    tokens.push(token.clone());
+                }
+                Ok((Tensor::cat(&tokens, 0)?.to_vec1()?, hidden.squeeze(0)?))
+            }
+        }
+    }
+}
+
 impl ModelRunner {
     fn mtp_token_embedding(&self) -> &crate::models::layers::embedding::TokenEmbedding {
         match self.model() {
+            Model::Qwen4(m) => m.token_embedding(),
             Model::Qwen3_5(m) => m.token_embedding(),
             Model::Qwen3_5MoE(m) => m.token_embedding(),
             Model::Qwen3VL(m) => m
@@ -45,6 +86,7 @@ impl ModelRunner {
                 };
 
                 let hidden_states = match self.model() {
+                    Model::Qwen4(model) => model.take_last_hidden_for_mtp(),
                     Model::Qwen3_5(model) => model.take_last_hidden_for_mtp(),
                     Model::Qwen3_5MoE(model) => model.take_last_hidden_for_mtp(),
                     Model::Qwen3VL(model) => model.take_last_hidden_for_mtp(),
@@ -106,6 +148,14 @@ impl ModelRunner {
         let kv_cache = self.get_kv_cache();
         let kv_pairs = kv_cache.as_pairs();
         let (logits, hidden_states) = match self.model() {
+            Model::Qwen4(model) => {
+                let logits =
+                    model.forward(&input_ids, &positions, kv_pairs, &input_metadata, false)?;
+                let hidden = model
+                    .take_last_hidden_for_mtp()
+                    .ok_or_else(|| candle_core::Error::Msg("Missing Qwen4 MTP residual".into()))?;
+                (logits, hidden)
+            }
             Model::Qwen3_5(model) => model.forward_with_hidden(
                 &input_ids,
                 &positions,
@@ -129,7 +179,7 @@ impl ModelRunner {
             )?,
             _ => {
                 drop(kv_cache);
-                candle_core::bail!("MTP Step 1 requires Qwen3.5 model");
+                candle_core::bail!("MTP Step 1 requires a supported Qwen model");
             }
         };
         drop(kv_cache);
@@ -234,6 +284,22 @@ impl ModelRunner {
             }
         };
 
+        // Qwen4 verifies the target's sampled rows. Guided requests and
+        // penalties must advance their state one committed token at a time.
+        let sampling = if matches!(mtp_head, MtpHead::Qwen4(_)) {
+            let strategy = (batch_size == 1)
+                .then(|| self.block_sampling(&seqs))
+                .flatten();
+            if strategy.is_none() {
+                return self
+                    .run(seqs, false)
+                    .map(|ids| ids.into_iter().map(|id| vec![id]).collect());
+            }
+            strategy
+        } else {
+            None
+        };
+
         if batch_size != 1 {
             return self.run_mtp_decode_batch(seqs, &seq_infos, mtp_head);
         }
@@ -248,6 +314,7 @@ impl ModelRunner {
         let token_embedding = self.mtp_token_embedding();
         let lm_head_fn = |hidden: &Tensor| -> Result<Tensor> {
             match self.model() {
+                Model::Qwen4(m) => m.forward_lm_head(hidden),
                 Model::Qwen3_5(m) => m.forward_lm_head(hidden),
                 Model::Qwen3_5MoE(m) => m.forward_lm_head(hidden),
                 Model::Qwen3VL(m) => m.forward_lm_head(hidden),
@@ -279,6 +346,13 @@ impl ModelRunner {
             let kv_cache = self.get_kv_cache();
             let kv_pairs = kv_cache.as_pairs();
             let res = match self.model() {
+                Model::Qwen4(model) => model.forward(
+                    &block.ids,
+                    &block.positions,
+                    kv_pairs,
+                    &block.metadata,
+                    false,
+                ),
                 Model::Qwen3_5(model) => model.forward(
                     &block.ids,
                     &block.positions,
@@ -306,7 +380,12 @@ impl ModelRunner {
             res?
         };
 
-        let verify_result = verify_draft_greedy(&all_logits, &draft_tokens)?;
+        let verify_result = if let Some(strategy) = sampling {
+            let tokens = self.sample_block(&all_logits, &strategy)?;
+            crate::speculative::verify::verify_sampled_block(&tokens, &draft_tokens)?
+        } else {
+            verify_draft_greedy(&all_logits, &draft_tokens)?
+        };
 
         if verify_result.num_accepted < verify_result.num_proposed {
             let commit_len = 1 + verify_result.num_accepted;
@@ -324,6 +403,12 @@ impl ModelRunner {
             }
         }
 
+        #[cfg(all(feature = "cuda", feature = "graph"))]
+        if block.use_graph && verify_result.num_accepted == verify_result.num_proposed {
+            if let Model::Qwen4(model) = self.model() {
+                model.commit_graph_ple(seq_info.id, 1 + verify_result.num_accepted)?;
+            }
+        }
         let mut result_tokens = Vec::with_capacity(2 + verify_result.num_accepted);
         result_tokens.push(anchor_token);
         result_tokens.extend_from_slice(&verify_result.accepted_tokens);
@@ -340,7 +425,7 @@ impl ModelRunner {
         &self,
         seqs: Seqs,
         seq_infos: &[SpecSeqInfo],
-        mtp_head: Arc<Qwen3_5MtpHead>,
+        mtp_head: MtpHead,
     ) -> Result<Vec<Vec<u32>>> {
         let token_embedding = self.mtp_token_embedding();
         let lm_head_fn = |hidden: &Tensor| -> Result<Tensor> {

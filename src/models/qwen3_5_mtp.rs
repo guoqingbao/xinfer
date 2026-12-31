@@ -102,6 +102,13 @@ fn detect_mtp_weight_format(vb: &VarBuilderX) -> MtpWeightFormat {
     MtpWeightFormat::Unquantized
 }
 
+pub(crate) fn head_quant_config(
+    vb: &VarBuilderX,
+    main: Option<&QuantConfig>,
+) -> Option<QuantConfig> {
+    mtp_quant_config(detect_mtp_weight_format(vb), main)
+}
+
 fn mtp_quant_config(
     format: MtpWeightFormat,
     main_quant: Option<&QuantConfig>,
@@ -228,9 +235,7 @@ impl Qwen3_5MtpHead {
         } else {
             vb.pp("mtp")
         };
-        let mtp_weight_format = detect_mtp_weight_format(&mtp_vb);
-        let mtp_quant_config =
-            mtp_quant_config(mtp_weight_format, config.quantization_config.as_ref());
+        let mtp_quant_config = head_quant_config(&mtp_vb, config.quantization_config.as_ref());
         let mut mtp_config = config.clone();
         mtp_config.quantization_config = mtp_quant_config.clone();
         // MTP supports only native BF16 or checkpoint FP8 weights. It does

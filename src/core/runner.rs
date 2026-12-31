@@ -9,6 +9,7 @@ use crate::models::layers::linear::set_linear_is_prefill;
 use crate::models::layers::VarBuilderX;
 use crate::models::qwen3_5_mtp::Qwen3_5MtpHead;
 use crate::server::EmbeddingStrategy;
+use crate::speculative::mtp::MtpHead;
 use crate::transfer::Transfer;
 #[cfg(all(feature = "cuda", feature = "graph"))]
 use crate::utils::graph::{
@@ -325,8 +326,8 @@ pub struct ModelRunner {
     is_first_rank: bool,
     pub(crate) warming_up: bool,
     pub(crate) model_type: ModelType,
-    /// MTP head for speculative decoding (Qwen3.5 only for now)
-    pub(crate) mtp_head: Option<Arc<Qwen3_5MtpHead>>,
+    /// Built-in Qwen MTP head for speculative decoding.
+    pub(crate) mtp_head: Option<MtpHead>,
     /// Number of speculative tokens to draft per step
     pub(crate) mtp_num_speculative: usize,
     /// Optional external DFlash2 drafter.
@@ -921,20 +922,23 @@ impl ModelRunner {
                 } else if matches!(model, Model::DeepSeekV4(_)) {
                     (None, num_spec)
                 } else if builtin_mtp_enabled {
-                    match crate::models::qwen3_5_mtp::Qwen3_5MtpHead::new(
-                        vb,
-                        comm.clone(),
-                        config,
-                        dtype,
-                        is_rope_i,
-                        &device,
-                    ) {
+                    let head = match &model {
+                        Model::Qwen4(target) => {
+                            crate::models::qwen4::Qwen4MtpHead::new(target, vb, comm.clone())
+                                .map(|head| MtpHead::Qwen4(Arc::new(head)))
+                        }
+                        _ => {
+                            Qwen3_5MtpHead::new(vb, comm.clone(), config, dtype, is_rope_i, &device)
+                                .map(|head| MtpHead::Qwen35(Arc::new(head)))
+                        }
+                    };
+                    match head {
                         Ok(head) => {
                             crate::log_info!(
                                 "MTP head loaded: {} speculative tokens per step",
                                 num_spec
                             );
-                            (Some(Arc::new(head)), num_spec)
+                            (Some(head), num_spec)
                         }
                         Err(e) => {
                             crate::log_warn!("Failed to load MTP head: {}. MTP disabled.", e);
@@ -1057,7 +1061,7 @@ impl ModelRunner {
         mtp_head: Arc<Qwen3_5MtpHead>,
         num_speculative: usize,
     ) -> Result<()> {
-        self.mtp_head = Some(mtp_head);
+        self.mtp_head = Some(MtpHead::Qwen35(mtp_head));
         self.mtp_num_speculative = num_speculative;
         crate::log_info!(
             "MTP initialized: {} speculative tokens per step",
