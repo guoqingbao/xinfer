@@ -38,7 +38,15 @@ pub(crate) fn config(path: &Path) -> Result<DFlashModelConfig> {
     let ids = field("dflash.target_layers")?
         .to_vec()?
         .iter()
-        .map(|v| parse_uint(v, "target_layers"))
+        // GGUF indexes hidden states including the embedding at position 0.
+        // xInfer collects the output of zero-based decoder layer i instead.
+        .map(|v| {
+            parse_uint(v, "target_layers")?
+                .checked_sub(1)
+                .ok_or_else(|| {
+                    candle_core::Error::Msg("DFlash GGUF target layer 0 is the embedding".into())
+                })
+        })
         .collect::<Result<Vec<_>>>()?;
     let rank = dim("selector_rank")?;
     let vocab_size = header
@@ -176,7 +184,7 @@ fn packed_assistant_uses_shared_dflash2() -> Result<()> {
         ("dflash.block_size", Value::U32(4)),
         ("dflash.conv_group_size", Value::U32(64)),
         ("dflash.conv_kernel_size", Value::U32(3)),
-        ("dflash.target_layers", Value::Array(vec![Value::I32(0)])),
+        ("dflash.target_layers", Value::Array(vec![Value::I32(1)])),
         ("dflash.rope.freq_base", Value::F32(10000.)),
         ("dflash.context_length", Value::U32(64)),
         ("dflash.attention.sliding_window", Value::U32(32)),
@@ -278,7 +286,16 @@ fn dflash_config_accepts_u64_and_optional_sliding_window() -> Result<()> {
         ("dflash.block_size", Value::U64(4)),
         ("dflash.conv_group_size", Value::U64(64)),
         ("dflash.conv_kernel_size", Value::U64(3)),
-        ("dflash.target_layers", Value::Array(vec![Value::U64(0)])),
+        (
+            "dflash.target_layers",
+            Value::Array(vec![
+                Value::U64(2),
+                Value::U64(14),
+                Value::U64(26),
+                Value::U64(38),
+                Value::U64(50),
+            ]),
+        ),
         ("dflash.rope.freq_base", Value::F32(10000.)),
         ("dflash.context_length", Value::U64(64)),
         ("dflash.attention.causal", Value::Bool(true)),
@@ -296,6 +313,7 @@ fn dflash_config_accepts_u64_and_optional_sliding_window() -> Result<()> {
     )?;
     let cfg = config(&path)?;
     std::fs::remove_file(&path)?;
+    assert_eq!(cfg.target_layer_ids(), [1, 13, 25, 37, 49]);
     assert_eq!(cfg.sliding_window, None);
     assert_eq!(cfg.hidden_size, 256);
     assert_eq!(cfg.dflash_config.unwrap().mask_token_id, Some(31));

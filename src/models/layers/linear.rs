@@ -636,6 +636,8 @@ pub enum LinearX {
     Linear(Linear),
     QLinear(QLinear),
     #[cfg(feature = "cuda")]
+    VerifyTiles(QLinear, attention_rs::gguf_verify::VerifyTiles),
+    #[cfg(feature = "cuda")]
     Iq3Tiles(attention_rs::gguf_linear::Iq3Tiles),
     LnFp8(LnFp8),
     LnMxfp4(LnMxfp4),
@@ -648,6 +650,11 @@ impl Module for LinearX {
             Self::Linear(ln) => ln.forward(x),
             Self::QLinear(ln) => ln.forward(x),
             #[cfg(feature = "cuda")]
+            Self::VerifyTiles(base, tiles) => match tiles.try_forward(x)? {
+                Some(out) => Ok(out),
+                None => base.forward(x),
+            },
+            #[cfg(feature = "cuda")]
             Self::Iq3Tiles(tiles) => tiles.forward(x, linear_is_prefill(), gguf_fp8_prefill()),
             Self::LnMxfp4(ln) => ln.forward(x),
             Self::LnNvfp4(ln) => ln.forward(x),
@@ -657,11 +664,32 @@ impl Module for LinearX {
 }
 
 impl LinearX {
+    pub(super) fn with_verify_tiles(self) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if let Self::QLinear(linear) = self {
+            if linear.bias.is_none()
+                && matches!(
+                    std::env::var("XINFER_GGUF_VERIFY_TILES").as_deref(),
+                    Ok("1" | "true")
+                )
+            {
+                if let Some(w) = linear.qtensor() {
+                    if let Some(tiles) = attention_rs::gguf_verify::VerifyTiles::new(w)? {
+                        return Ok(Self::VerifyTiles(linear, tiles));
+                    }
+                }
+            }
+            return Ok(Self::QLinear(linear));
+        }
+        Ok(self)
+    }
+
     /// Convert finalized dense matrices only. The source stays in GGUF
     /// format until sharding and concatenation have finished.
     pub(super) fn repack_gguf(self) -> Result<Self> {
+        let linear = self.with_verify_tiles()?;
         #[cfg(feature = "cuda")]
-        if let Self::QLinear(linear) = &self {
+        if let Self::QLinear(linear) = &linear {
             if let Some(w) = linear.qtensor() {
                 if linear.bias.is_none()
                     && w.dtype() == GgmlDType::IQ3_S
@@ -675,11 +703,13 @@ impl LinearX {
                 }
             }
         }
-        Ok(self)
+        Ok(linear)
     }
 
     pub fn as_qtensor(&self) -> Option<&Arc<QTensor>> {
         match self {
+            #[cfg(feature = "cuda")]
+            Self::VerifyTiles(linear, _) => linear.qtensor(),
             Self::QLinear(linear) => linear.qtensor(),
             _ => None,
         }
@@ -729,7 +759,9 @@ impl LinearX {
             }
             Self::QLinear(ln) => ln.indexed_moe_forward(x, ids),
             #[cfg(feature = "cuda")]
-            Self::Iq3Tiles(_) => candle_core::bail!("IQ3_S tiles require a dense projection"),
+            Self::VerifyTiles(_, _) | Self::Iq3Tiles(_) => {
+                candle_core::bail!("GGUF tiles require a dense projection")
+            }
             Self::LnFp8(_) => panic!("LnFp8 does not support indexed_moe_forward yet"),
             Self::LnMxfp4(_) => panic!("LnMxfp4 does not support indexed_moe_forward yet"),
             Self::LnNvfp4(_) => panic!("LnNvfp4 does not support indexed_moe_forward yet"),
@@ -757,6 +789,8 @@ impl LinearX {
             Self::Linear(_) => {
                 panic!("Unquantized tensor unable to be dequantized!")
             }
+            #[cfg(feature = "cuda")]
+            Self::VerifyTiles(ln, _) => ln.dequantize(),
             Self::QLinear(ln) => ln.dequantize(),
             #[cfg(feature = "cuda")]
             Self::Iq3Tiles(_) => {

@@ -1346,6 +1346,19 @@ impl Qwen4Ple {
         let key = key.reshape((t, hc, h))?;
         let query = hidden.reshape((t, hc, h))?;
 
+        #[cfg(feature = "cuda")]
+        if self.dtype == DType::BF16 {
+            if let Some(outputs) = attention_rs::qwen4::try_ple_gate(
+                &key,
+                value,
+                &query,
+                [&self.norm_key_w, &self.norm_query_w, &self.norm_conv_w],
+                self.rms_norm_eps as f32,
+            )? {
+                return Ok(outputs);
+            }
+        }
+
         let k_n = self.grouped_norm(&key, &self.norm_key_w)?;
         let q_n = self.grouped_norm(&query, &self.norm_query_w)?;
         // Reference rounding: products and the dot are rounded to model dtype.

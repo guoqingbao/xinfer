@@ -731,7 +731,13 @@ impl MLP {
                 }
             }
         }
-        candle_nn::ops::sigmoid(&router.forward(xs)?)?.broadcast_mul(&self.forward(xs)?)
+        let gate = candle_nn::ops::sigmoid(&router.forward(xs)?)?;
+        let output = self.forward(xs)?;
+        #[cfg(feature = "cuda")]
+        if let Some(scaled) = attention_rs::qwen4::try_prefill_row(&output, Some(&gate))? {
+            return Ok(scaled);
+        }
+        gate.broadcast_mul(&output)
     }
 
     #[cfg(feature = "metal-graph")]

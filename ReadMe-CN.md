@@ -120,6 +120,30 @@ xinfer --m /data/Qwen4-35B-A3B-FP8 --d 0 \
 
 ---
 
+<a id="muse-glimmer-cuda"></a>
+
+### ⚡ Muse Glimmer 1.5 30B（CUDA）
+
+使用 [Q4_K 草稿模型](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/tree/910b6e20c9764098ef08b708df2e2be98a3c8394) 启用 DFlash2。
+
+```bash
+xinfer --m /data/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
+  --draft-model ~/.cache/xinfer/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf
+```
+
+单张 Hopper 80G，每步提议 15 个 token，单位为 token/s。
+
+| 输入 token 数 | xInfer 预填充 | Strata 预填充 | xInfer 解码 | Strata 解码 |
+|---:|---:|---:|---:|---:|
+| 1,024 | **5,069.3 (+28.6%)** | 3,941.6 | 207.53 (+0.3%) | 206.99 |
+| 4,096 | **5,785.3 (+5.2%)** | 5,497.5 | **215.11 (+4.7%)** | 205.41 |
+| 8,192 | **5,591.8 (+3.2%)** | 5,418.9 | **171.57 (+18.6%)** | 144.62 |
+| 15,872 | **5,454.3 (+4.7%)** | 5,209.9 | **209.33 (+1.9%)** | 205.48 |
+
+[运行配置和完整对比](docs/speculative_decoding.md#muse-glimmer-on-cuda)
+
+---
+
 ### 🧩 MoE 专家卸载
 
 MoE 专家卸载仅支持 CUDA。将大型 MoE 模型的专家权重卸载到主机内存。该值使用比例表示：`0.2` 表示每层 20% 的专家保留在 GPU，`auto` 表示自动选择缓存大小。张量并行需要 NCCL。

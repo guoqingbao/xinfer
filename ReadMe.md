@@ -119,6 +119,30 @@ This draft model proposes up to seven tokens per step by default. For a single r
 
 ---
 
+<a id="muse-glimmer-cuda"></a>
+
+### ⚡ Muse Glimmer 1.5 30B on CUDA
+
+Enable DFlash2 with the [Q4_K draft model](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/tree/910b6e20c9764098ef08b708df2e2be98a3c8394).
+
+```bash
+xinfer --m /data/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
+  --draft-model ~/.cache/xinfer/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf
+```
+
+Throughput in tokens/s on one Hopper 80G with 15 draft tokens per step.
+
+| Input tokens | xInfer prefill | Strata prefill | xInfer decode | Strata decode |
+|---:|---:|---:|---:|---:|
+| 1,024 | **5,069.3 (+28.6%)** | 3,941.6 | 207.53 (+0.3%) | 206.99 |
+| 4,096 | **5,785.3 (+5.2%)** | 5,497.5 | **215.11 (+4.7%)** | 205.41 |
+| 8,192 | **5,591.8 (+3.2%)** | 5,418.9 | **171.57 (+18.6%)** | 144.62 |
+| 15,872 | **5,454.3 (+4.7%)** | 5,209.9 | **209.33 (+1.9%)** | 205.48 |
+
+[Setup and full comparison](docs/speculative_decoding.md#muse-glimmer-on-cuda)
+
+---
+
 ### 🧩 MoE Expert Offloading
 
 MoE expert offloading is supported on CUDA only. Run a large MoE model with expert weights offloaded to host RAM. The value is a fraction: `0.2` keeps 20% of each layer's experts on the GPU; `auto` selects the cache size automatically. Tensor parallelism requires NCCL.

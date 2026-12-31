@@ -904,7 +904,7 @@ pub struct Args {
     #[arg(long, visible_alias = "p")]
     pub port: Option<usize>,
 
-    #[arg(long, default_value = None, help = "KV cache dtype: auto (default, uses model dtype), fp8, turbo8, turbo4, turbo3, nvfp4, q8_0 (Metal or CUDA Neutrino2)")]
+    #[arg(long, default_value = None, help = "KV cache dtype: auto (default, uses model dtype), fp8, turbo8, turbo4, turbo3, nvfp4, q8_0 (Metal, CUDA Neutrino2 or SM80+ GGUF)")]
     pub kvcache_dtype: Option<String>,
 
     // After model loading, the percentage of the remaining gpu memory for kvcache

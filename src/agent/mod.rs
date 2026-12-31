@@ -731,6 +731,12 @@ async fn git(State(app): State<App>, Param(id): Param<String>, Json(args): Json<
         ensure!(call.args["confirmed"] == true, "Confirm this Git operation");
         let mut jobs = app.jobs.lock();
         ensure!(
+            !app.control
+                .closing
+                .load(std::sync::atomic::Ordering::Acquire),
+            "Server shutting down"
+        );
+        ensure!(
             !jobs.contains_key(&id),
             "Wait for the current turn to finish"
         );

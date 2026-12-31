@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 /// Keeps temporary GPU allocations O(1) regardless of context length.
 pub(crate) const MAX_QSA_SCORE_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
 /// Number of compressed key groups processed per K-chunk in 2D streaming top-k
-/// selection (`8192 * 128 * 4 B = 4 MiB`, L2-resident across query tiles).
-const QSA_PREFILL_K_TILE_GROUPS: usize = 8192;
+/// selection (`16384 * 128 * 2 B = 4 MiB for BF16`, L2-resident across query tiles).
+const QSA_PREFILL_K_TILE_GROUPS: usize = 16384;
 /// Maximum `topk` supported by `qsa_merge_topk_chunk`'s shared-memory bitonic
 /// merge (`2 * topk <= 4096` -> 32 KiB shared memory).
 const QSA_STREAMING_MERGE_MAX_TOPK: usize = 2048;
@@ -438,20 +438,26 @@ impl Qwen4QSAAttention {
                 sources.push((page * page_groups + within_page) as u32);
             }
             let sources = Tensor::from_vec(sources, (k_len,), cache.device())?;
-            let gathered = attention_rs::qwen4::qsa_gather_groups(cache, &sources, head_dim)?;
-            // Cast to F32 immediately so the lower-precision gather buffer is dropped before scoring.
-            gathered.to_dtype(DType::F32)?.transpose(0, 1)
+            attention_rs::qwen4::qsa_gather_groups(cache, &sources, head_dim)
         };
 
-        let q = q.to_dtype(DType::F32)?;
+        let dots = |queries: &Tensor, keys: &Tensor| -> Result<Tensor> {
+            #[cfg(feature = "cuda")]
+            if queries.device().is_cuda() {
+                return attention_rs::qwen4::qsa_prefill_dots(queries, keys);
+            }
+            queries
+                .to_dtype(DType::F32)?
+                .matmul(&keys.to_dtype(DType::F32)?.t()?)
+        };
         let score_scale = 1.0f32 / (head_dim as f32).sqrt();
         let k_tile = QSA_PREFILL_K_TILE_GROUPS.max(topk);
 
-        // Single K-chunk fast path (contexts up to ~32k tokens, or fallback if
+        // Single K-chunk fast path (contexts up to ~64k tokens, or fallback if
         // topk exceeds the shared-memory merge limit): tile query rows to keep
         // peak scratch within MAX_QSA_SCORE_SCRATCH_BYTES without merge overhead.
         if visible_end <= k_tile || topk > QSA_STREAMING_MERGE_MAX_TOPK {
-            let k_chunk_t = gather_key_chunk(0, visible_end)?;
+            let k_chunk = gather_key_chunk(0, visible_end)?;
             let tile_q = qsa_query_tile_rows(seq_len, n_heads, visible_end);
             let mut tiles = Vec::with_capacity(seq_len.div_ceil(tile_q));
             for row_start in (0..seq_len).step_by(tile_q) {
@@ -460,7 +466,7 @@ impl Qwen4QSAAttention {
                     .narrow(0, row_start, rows)?
                     .reshape((rows * n_heads, head_dim))?;
                 let pos_tile = positions.narrow(0, row_start, rows)?;
-                let raw_dots = q_tile.matmul(&k_chunk_t)?;
+                let raw_dots = dots(&q_tile, &k_chunk)?;
                 let scores = attention_rs::qwen4::qsa_relu_sum_mask_scores(
                     &raw_dots,
                     &pos_tile,
@@ -480,13 +486,13 @@ impl Qwen4QSAAttention {
         }
 
         // 2D tiled streaming top-k across K-chunks (outer) and Q-tiles (inner).
-        // Each K-chunk gathers only `k_tile` compressed keys (4 MiB in F32) so
+        // Each K-chunk gathers only `k_tile` compressed keys (4 MiB in BF16) so
         // both gathered keys and score scratch stay O(1) at arbitrary context lengths.
         let running_scores = Tensor::zeros((seq_len, topk), DType::F32, cache.device())?;
         let running_indices = Tensor::zeros((seq_len, topk), DType::U32, cache.device())?;
         for (chunk_idx, k_start) in (0..visible_end).step_by(k_tile).enumerate() {
             let k_len = k_tile.min(visible_end - k_start);
-            let k_chunk_t = gather_key_chunk(k_start, k_len)?;
+            let k_chunk = gather_key_chunk(k_start, k_len)?;
             let tile_q = qsa_query_tile_rows(seq_len, n_heads, k_len);
             let running_k = if chunk_idx == 0 { 0 } else { topk };
             for row_start in (0..seq_len).step_by(tile_q) {
@@ -495,7 +501,7 @@ impl Qwen4QSAAttention {
                     .narrow(0, row_start, rows)?
                     .reshape((rows * n_heads, head_dim))?;
                 let pos_tile = positions.narrow(0, row_start, rows)?;
-                let raw_dots = q_tile.matmul(&k_chunk_t)?;
+                let raw_dots = dots(&q_tile, &k_chunk)?;
                 let scores = attention_rs::qwen4::qsa_relu_sum_mask_scores(
                     &raw_dots,
                     &pos_tile,

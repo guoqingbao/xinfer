@@ -219,6 +219,7 @@ pub struct KVCacheAllocator {
     /// Number of layers that need KV cache (excludes GDN/Mamba layers)
     num_kv_layers: usize,
     neutrino2: bool,
+    cuda_q8: bool,
     qsa_bytes_per_block: usize,
     qsa_fixed_bytes: u64,
     qsa_bytes_per_token: u64,
@@ -289,7 +290,8 @@ fn uses_flashinfer(config: &Config, world: usize, cache: KvCacheDtype, is_mla: b
         .and_then(|v| v.first())
         .map(String::as_str)
         .unwrap_or("");
-    if cache.is_turboquant()
+    if cache == KvCacheDtype::Q8_0
+        || cache.is_turboquant()
         || matches!(
             arch,
             "Gemma3ForConditionalGeneration"
@@ -723,6 +725,13 @@ impl KVCacheAllocator {
             num_hidden_layers: config.num_hidden_layers,
             num_kv_layers,
             neutrino2,
+            cuda_q8: if qsa_bytes_per_block > 0 {
+                dtype == DType::BF16
+                    && head_dim == 256
+                    && config.num_attention_heads == 8 * config.num_key_value_heads
+            } else {
+                econfig.weight_file.is_some() && matches!(dtype, DType::BF16 | DType::F16)
+            },
             qsa_bytes_per_block,
             qsa_fixed_bytes,
             qsa_bytes_per_token,
@@ -1672,7 +1681,19 @@ impl KVCacheAllocator {
 
     /// Keep the Agent's cache controls in sync with the allocation checks.
     pub(crate) fn supports_q8_0(&self, device: &Device, pd: bool) -> bool {
-        (device.is_metal() || (self.neutrino2 && device.is_cuda()))
+        #[cfg(feature = "cuda")]
+        let cuda = device.is_cuda()
+            && (self.neutrino2
+                || (self.cuda_q8
+                    && device
+                        .as_cuda_device()
+                        .ok()
+                        .and_then(|d| attention_rs::cuda_utils::sm_version(d))
+                        .unwrap_or(0)
+                        >= 80));
+        #[cfg(not(feature = "cuda"))]
+        let cuda = false;
+        (device.is_metal() || cuda)
             && self.kv_backend.is_flash()
             && !pd
             && self.num_kv_layers > 0
@@ -1736,7 +1757,7 @@ impl KVCacheAllocator {
 
         let q8 = self.kvcache_dtype == crate::utils::config::KvCacheDtype::Q8_0;
         if q8 && !self.supports_q8_0(device, pd_config.is_some()) {
-            candle_core::bail!("Q8_0 KV requires CUDA Neutrino2 or local Metal flash attention with head dimensions divisible by 32 up to 256");
+            candle_core::bail!("Q8_0 KV requires CUDA Neutrino2, local SM80+ GGUF (BF16 8:1 GQA for Qwen4), or Metal flash attention with head dimensions divisible by 32 up to 256");
         }
         let cache_dtype = if self.kvcache_dtype.is_fp8_keys() || q8 {
             DType::U8

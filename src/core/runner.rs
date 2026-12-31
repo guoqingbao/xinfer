@@ -218,6 +218,27 @@ impl Model {
         embeded_inputs: bool,
         target_layer_ids: &[usize],
     ) -> Result<(Tensor, Vec<Tensor>)> {
+        self.forward_collecting_layers_with_images(
+            input_ids,
+            positions,
+            kv_caches,
+            input_metadata,
+            embeded_inputs,
+            target_layer_ids,
+            None,
+        )
+    }
+
+    fn forward_collecting_layers_with_images(
+        &self,
+        input_ids: &Tensor,
+        positions: &Tensor,
+        kv_caches: Option<&Vec<(Tensor, Tensor)>>,
+        input_metadata: &InputMetadata,
+        embeded_inputs: bool,
+        target_layer_ids: &[usize],
+        images: Option<&crate::utils::image::ImageData>,
+    ) -> Result<(Tensor, Vec<Tensor>)> {
         match self {
             Model::MuseGlimmer(m) => m.forward_collecting_layers(
                 input_ids,
@@ -225,6 +246,7 @@ impl Model {
                 kv_caches,
                 input_metadata,
                 target_layer_ids,
+                images,
             ),
             Model::Qwen3_5(m) => m.forward_collecting_layers(
                 input_ids,
@@ -559,7 +581,11 @@ impl ModelRunner {
         // Verification graphs require target-owned buffers for the requested taps.
         let graph_taps = matches!(
             &model,
-            Model::Qwen3_5(_) | Model::Qwen3_5MoE(_) | Model::Qwen4(_) | Model::Qwen3VL(_)
+            Model::Qwen3_5(_)
+                | Model::Qwen3_5MoE(_)
+                | Model::Qwen4(_)
+                | Model::Qwen3VL(_)
+                | Model::MuseGlimmer(_)
         );
         #[cfg(all(feature = "cuda", feature = "graph"))]
         let mtp_wrapper =
@@ -572,7 +598,7 @@ impl ModelRunner {
                         Qwen3MoE => EmbedInputs,
                         Qwen3_5 => EmbedInputs,
                         Qwen3_5MoE => EmbedInputs,
-                    Qwen4 => EmbedInputs,
+                        Qwen4 => EmbedInputs,
                         LLaMa => EmbedInputs,
                         LLaMa4 => NoneArg,
                         Phi4 => EmbedInputs,
@@ -952,6 +978,9 @@ impl ModelRunner {
                     Model::Qwen3_5MoE(m) => {
                         m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?
                     }
+                    Model::MuseGlimmer(m) => {
+                        m.allocate_verify_taps(layer_ids, verify_len, config.hidden_size)?
+                    }
                     Model::Qwen4(m) => m.allocate_verify_taps(layer_ids, verify_len)?,
                     Model::Qwen3VL(m) => {
                         m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?
@@ -1321,7 +1350,9 @@ impl ModelRunner {
             {
                 return false;
             }
-            if !self.device.is_metal() {
+            if !self.device.is_metal()
+                && !(is_prefill && matches!(self.model_type, ModelType::MuseGlimmer))
+            {
                 return true;
             }
             if is_prefill {
@@ -1344,13 +1375,14 @@ impl ModelRunner {
         });
         let logits = if let Some(drafter) = collect {
             let target_layer_ids = drafter.target_layer_ids();
-            let (logits, hidden_states) = self.model.forward_collecting_layers(
+            let (logits, hidden_states) = self.model.forward_collecting_layers_with_images(
                 &input_ids,
                 &positions,
                 kv_pairs,
                 &input_metadata,
                 false,
                 target_layer_ids,
+                images,
             )?;
             let projected = if skip > 0 {
                 let suffix = hidden_states
@@ -2316,11 +2348,13 @@ impl ModelRunner {
         }
         let kv_cache_lock = self.gpu_kv_cache.lock().unwrap();
         let kv_pairs = kv_cache_lock.as_pairs();
-        if self.dflash_drafter.is_none() || !matches!(self.model_type, ModelType::Qwen4) {
+        if self.dflash_drafter.is_none()
+            || !matches!(self.model_type, ModelType::Qwen4 | ModelType::MuseGlimmer)
+        {
             self.decode_capturer.capture(&self.device, kv_pairs)?;
         }
 
-        self.capture_qwen4_draft()?;
+        self.capture_dflash_draft()?;
         if self.mtp_num_speculative > 0 {
             // self.decode_capturer.model.sync()?;
             if let Some(mtp_cap) = &mut self.mtp_capturer {

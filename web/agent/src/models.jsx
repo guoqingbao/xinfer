@@ -581,8 +581,8 @@ export function ServerSettings({ db, notify }) {
           <div>
             {action === 'stop'
               ? t(
-                  'Stop inference, chat and the agent workspace? You’ll need to start xInfer again from the terminal.',
-                  '确定停止推理、聊天和智能体工作区吗？需要在终端中重新启动 xInfer。',
+                  'Stop inference, chat and the agent workspace? This cancels pending approvals without running the tools. Start xInfer again from the terminal to reconnect.',
+                  '确定停止推理、聊天和智能体工作区吗？所有待审批的操作都将取消，相关工具不会执行。请在终端中重新启动 xInfer 后再连接。',
                 )
               : action === 'set_engram'
                 ? pending.enabled
