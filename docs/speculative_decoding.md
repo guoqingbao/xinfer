@@ -36,7 +36,7 @@ Typical values: **3–7** draft tokens. Higher values increase acceptance varian
 ### Requirements
 
 - Target weights must include MTP layers (`mtp.*` or GGUF `nextn.*` tensors).
-- Model types with MTP support today: **Qwen3.5**, **Qwen3.5 MoE**, **Qwen3-VL** (Qwen3.5 text backbone).
+- Built-in MTP works with **Qwen3.5**, **Qwen3.5 MoE**, **Qwen3-VL** with a Qwen3.5 text backbone, and **Qwen4** safetensors with an MTP head.
 - Recommended build: `./build.sh --release --features cuda,nccl,flashinfer,cutlass`
 
 ---
@@ -83,7 +83,7 @@ XINFER_GGUF_VERIFY_TILES=1 xinfer --m /data/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
   --draft-model ~/.cache/xinfer/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf \
   --num-speculative-tokens 15 --dtype f16 --max-num-seqs 1 \
   --max-model-len 16384 --prefill-chunk-size 4096 --disable-prefix-cache \
-  --disable-reasoning --server 127.0.0.1:8000
+  --server 127.0.0.1:8000
 ```
 
 xInfer and [Strata](https://github.com/Niko1221/Strata/tree/60ae5d102c20aa51bde0eeb77ab4cb21d935973b) ran the [same workload](../bench/bench_muse.py) on one Hopper 80G with FP16 KV, greedy sampling and FP8 prefill disabled. Rates are in tokens/s.
