@@ -62,6 +62,8 @@ pub struct GpuMemoryBudget {
     pub moe_pool_bytes: u64,
     /// Per-layer Flash split-K workspace total
     pub flash_splitk_bytes: u64,
+    /// Qwen4 QSA tile scratch and selection buffers for one prefill chunk
+    pub qsa_workspace_bytes: u64,
     /// Transient activation overhead (largest forward-pass intermediate)
     pub transient_bytes: u64,
     /// MLA prefill tensors retained per token (query absorption and attention output)
@@ -95,6 +97,12 @@ impl GpuMemoryBudget {
             parts.push(format!(
                 "SplitK {:.0}M",
                 self.flash_splitk_bytes as f64 / SIZE_IN_MB
+            ));
+        }
+        if self.qsa_workspace_bytes > 0 {
+            parts.push(format!(
+                "QSA {:.0}M",
+                self.qsa_workspace_bytes as f64 / SIZE_IN_MB
             ));
         }
         parts.push(format!(
@@ -190,6 +198,8 @@ pub struct KVCacheAllocator {
     num_kv_layers: usize,
     neutrino2: bool,
     qsa_bytes_per_block: usize,
+    qsa_fixed_bytes: u64,
+    qsa_bytes_per_token: u64,
     num_kv_heads: usize,
     head_dim: usize,
     num_shards: usize,
@@ -521,26 +531,45 @@ impl KVCacheAllocator {
 
         // QSA retains a compressed index and one FP32 pending sum per
         // page per sparse layer. The index follows the rotary table dtype.
-        let qsa_bytes_per_block = if config
+        let qsa = config
             .architectures
             .as_ref()
             .and_then(|v| v.first())
-            .is_some_and(|arch| crate::utils::is_qwen4_arch_name(arch))
-        {
-            crate::utils::resolve_qwen4_config(config).map_or(0, |qsa| {
-                let index_size =
-                    if econfig.weight_file.is_some() || config.higher_precision_required() {
-                        DType::F32.size_in_bytes()
-                    } else {
-                        dtype.size_in_bytes()
-                    };
-                let groups = econfig.block_size / qsa.indexer_compress_ratio.max(1);
-                num_kv_layers
-                    * qsa.indexer_head_dim
-                    * (groups * index_size + DType::F32.size_in_bytes())
-            })
+            .filter(|arch| crate::utils::is_qwen4_arch_name(arch))
+            .and_then(|_| crate::utils::resolve_qwen4_config(config).ok());
+        let qsa_bytes_per_block = qsa.as_ref().map_or(0, |qsa| {
+            let index_size = if econfig.weight_file.is_some() || config.higher_precision_required()
+            {
+                DType::F32.size_in_bytes()
+            } else {
+                dtype.size_in_bytes()
+            };
+            let groups = econfig.block_size / qsa.indexer_compress_ratio.max(1);
+            num_kv_layers
+                * qsa.indexer_head_dim
+                * (groups * index_size + DType::F32.size_in_bytes())
+        });
+        let (qsa_fixed_bytes, qsa_bytes_per_token) = if qsa_bytes_per_block == 0 {
+            (0, 0)
+        } else if cfg!(feature = "cuda") {
+            // CUDA selects one sequence at a time. Allow for the gathered keys
+            // and running top-k buffers in addition to the fused scoring tile.
+            let scores = crate::models::layers::qwen4::qsa_attention::MAX_QSA_SCORE_SCRATCH_BYTES;
+            (scores as u64 + (48 << 20), 0)
         } else {
-            0
+            #[cfg(feature = "metal")]
+            {
+                // Metal selects the whole packed batch in one call.
+                qsa.map_or((0, 0), |qsa| {
+                    let ratio = qsa.indexer_compress_ratio.max(1);
+                    attention_rs::qwen4::qsa_metal_workspace(
+                        qsa.indexer_budget / ratio,
+                        econfig.max_model_len.unwrap_or(config_model_len) / ratio,
+                    )
+                })
+            }
+            #[cfg(not(feature = "metal"))]
+            (0, 0)
         };
 
         let (hybrid_mamba_slot_bytes, hybrid_num_gdn_layers) = if let Some(block_types) =
@@ -673,6 +702,8 @@ impl KVCacheAllocator {
             num_kv_layers,
             neutrino2,
             qsa_bytes_per_block,
+            qsa_fixed_bytes,
+            qsa_bytes_per_token,
             num_kv_heads: config.num_key_value_heads,
             head_dim,
             num_shards,
@@ -792,6 +823,11 @@ impl KVCacheAllocator {
             0
         };
 
+        let qsa_workspace_bytes = self.qsa_fixed_bytes.saturating_add(
+            self.qsa_bytes_per_token
+                .saturating_mul(self.prefill_chunk_size as u64),
+        );
+
         // Transient activation overhead: largest intermediate tensor during forward pass.
         // Approximately 2 × prefill_chunk_size × hidden_size × dtype_size (for gate+up projections).
         let transient_bytes =
@@ -816,6 +852,7 @@ impl KVCacheAllocator {
             + cutlass_bytes
             + moe_pool_bytes
             + flash_splitk_bytes
+            + qsa_workspace_bytes
             + transient_bytes
             + mla_attention_bytes;
         let total_bytes = total_bytes.max(MIN_ACTIVATION_RESERVE_BYTES);
@@ -825,6 +862,7 @@ impl KVCacheAllocator {
             cutlass_bytes,
             moe_pool_bytes,
             flash_splitk_bytes,
+            qsa_workspace_bytes,
             transient_bytes,
             mla_attention_bytes_per_token,
             total_bytes,
@@ -838,12 +876,13 @@ impl KVCacheAllocator {
             .flashinfer_bytes
             .saturating_add(workspace.cutlass_bytes)
             .saturating_add(workspace.flash_splitk_bytes)
+            .saturating_add(self.qsa_fixed_bytes)
             .saturating_add(MIN_ACTIVATION_RESERVE_BYTES)
     }
 
     fn prefill_bytes_per_token(&self, workspace: &GpuMemoryBudget) -> u64 {
         let chunk = self.prefill_chunk_size.max(1) as u64;
-        workspace
+        let per_token = workspace
             .transient_bytes
             .saturating_add(workspace.moe_pool_bytes)
             .saturating_add(
@@ -852,7 +891,8 @@ impl KVCacheAllocator {
                     .saturating_mul(chunk),
             )
             .saturating_add(chunk - 1)
-            / chunk
+            / chunk;
+        per_token.saturating_add(self.qsa_bytes_per_token)
     }
 
     /// Estimate buffers retained by CUDA graph capture for a decode batch.
@@ -2045,6 +2085,64 @@ impl KVCacheAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_qsa_workspace_tracks_packed_rows_and_topk() {
+        let mut model: Config = serde_json::from_value(serde_json::json!({
+            "architectures": ["Qwen4ForCausalLM"], "num_attention_heads": 16,
+            "num_key_value_heads": 4, "max_position_embeddings": 131072,
+            "hidden_size": 2048, "num_hidden_layers": 1, "rms_norm_eps": 1e-6,
+            "hidden_act": "silu"
+        }))
+        .unwrap();
+        model.extra_config_json = Some(r#"{"layers_block_type":["qwen_sparse_attention"]}"#.into());
+        let mut engine = EngineConfig {
+            prefill_chunk_size: 16384, // Metal uses 8192 rows
+            block_size: 32,
+            ..Default::default()
+        };
+        let allocator = KVCacheAllocator::new(&engine, &model, DType::F16);
+        let budget = allocator.compute_workspace_budget();
+        assert_eq!(budget.qsa_workspace_bytes, 48 << 20);
+        assert_eq!(
+            allocator.fixed_workspace_bytes(&budget),
+            MIN_ACTIVATION_RESERVE_BYTES + (16 << 20)
+        );
+        assert_eq!(
+            allocator.prefill_bytes_per_token(&budget),
+            2 * 2048 * 2 + 512 * 8
+        );
+        let two_chunks = allocator.runtime_reserve_bytes(2, 131072);
+        assert_eq!(
+            two_chunks,
+            MIN_ACTIVATION_RESERVE_BYTES + (16 << 20) + 2 * (96 << 20)
+        );
+        assert_eq!(
+            allocator.compute_scheduling_token_budget(4, two_chunks - 1),
+            8192
+        );
+        assert_eq!(
+            allocator.compute_scheduling_token_budget(4, two_chunks),
+            16384
+        );
+
+        let reserve = |engine: &EngineConfig, model: &Config| {
+            KVCacheAllocator::new(engine, model, DType::F16)
+                .compute_workspace_budget()
+                .qsa_workspace_bytes
+        };
+        engine.prefill_chunk_size = 8192;
+        assert_eq!(reserve(&engine, &model), 32 << 20);
+        model.extra_config_json =
+            Some(r#"{"layers_block_type":["qwen_sparse_attention"],"indexer_budget":4096}"#.into());
+        assert_eq!(reserve(&engine, &model), 48 << 20);
+        engine.max_model_len = Some(4096);
+        assert_eq!(reserve(&engine, &model), 0);
+        engine.max_model_len = None;
+        model.architectures = Some(vec!["LlamaForCausalLM".into()]);
+        assert_eq!(reserve(&engine, &model), 0);
+    }
 
     #[test]
     fn workspace_follows_selected_kernels() {
