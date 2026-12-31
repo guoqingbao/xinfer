@@ -107,16 +107,27 @@ xinfer --m ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF
 
 ---
 
-### 使用 DFlash2 加速 Qwen4
+### 使用 DFlash2 加速 Qwen4-35B-A3B
 
-在 GPU 0 上使用 Qwen4-35B-A3B-FP8 和配套的 [DFlash2 草稿模型](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 启动智能体。请将以下两个路径替换为本地模型目录。
+在 GPU 0 上启动智能体。将两个 GGUF 分片放在同一目录，指定第一个分片和配套的 Q8_0 草稿模型即可。
 
 ```bash
-xinfer --m /data/Qwen4-35B-A3B-FP8 --d 0 \
-  --draft-model /data/Qwen4-35B-A3B-Dflash2 --agent
+xinfer --m /data/qwen4_unsloth_gguf/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --draft-model /data/qwen4_unsloth_gguf/dflash-Q8_0.gguf --d 0 --agent
 ```
 
-该草稿模型默认每步最多预测 7 个 token。启用 CUDA Graph 后，处理单个请求时，Qwen4 会根据草稿的置信度选择验证 2、4 或 7 个 token。如需将每步预测上限调低至 4 个 token，可添加 `--num-speculative-tokens 4`。详见[推测解码指南](docs/speculative_decoding.md)。
+xInfer 和 [Strata](https://github.com/Niko1221/Strata/tree/60ae5d102c20aa51bde0eeb77ab4cb21d935973b) 在单张 Hopper 80G 上使用相同的 UD-Q4_K_XL GGUF 主模型、Q8_0 DFlash2 草稿模型和 BF16 KV 缓存。单请求贪心解码，每步最多预测 7 个 token，预填充分块为 4,096 个 token，关闭前缀复用，生成 192 个 token。吞吐量单位为 token/s。
+
+| 上下文上限 | 输入长度 | xInfer 预填充 | Strata 预填充 | xInfer 解码 | Strata 解码 |
+|---:|---:|---:|---:|---:|---:|
+| 16K | 1,024 | **8,000.0 (+3.4%)** | 7,734.1 | **371.37 (+11.3%)** | 333.68 |
+| 16K | 4,096 | **11,804.0 (+16.2%)** | 10,158.7 | **348.46 (+0.5%)** | 346.57 |
+| 16K | 8,192 | **11,702.9 (+10.2%)** | 10,616.9 | 298.60 (-5.2%) | **315.12** |
+| 16K | 15,872 | **11,568.5 (+7.3%)** | 10,779.0 | 290.91 (-3.6%) | **301.65** |
+| 64K | 4,096 | **11,838.1 (+17.2%)** | 10,101.1 | 345.32 (-0.04%) | **345.45** |
+| 64K | 15,872 | **11,593.9 (+7.6%)** | 10,770.2 | 290.03 (-3.6%) | **300.99** |
+| 64K | 32,256 | **11,377.8 (+5.7%)** | 10,764.9 | **329.33 (+10.3%)** | 298.51 |
+| 64K | 65,024 | **10,961.6 (+3.4%)** | 10,600.1 | **312.20 (+11.1%)** | 280.91 |
 
 ---
 

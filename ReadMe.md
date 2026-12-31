@@ -106,16 +106,27 @@ The benchmarks below were run with DeepSeek V4.1 Flash 1017.
 
 ---
 
-### Qwen4 with DFlash2
+### Qwen4-35B-A3B with DFlash2
 
-Start the agent on GPU 0 with Qwen4-35B-A3B-FP8 and its matching [DFlash2 draft model](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). Replace the two paths with your local checkpoint directories.
+Start the agent on GPU 0. Keep both GGUF shards together and pass the first shard and the matching Q8_0 draft.
 
 ```bash
-xinfer --m /data/Qwen4-35B-A3B-FP8 --d 0 \
-  --draft-model /data/Qwen4-35B-A3B-Dflash2 --agent
+xinfer --m /data/qwen4_unsloth_gguf/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --draft-model /data/qwen4_unsloth_gguf/dflash-Q8_0.gguf --d 0 --agent
 ```
 
-This draft model proposes up to seven tokens per step by default. For a single request, CUDA graphs let Qwen4 verify two, four, or seven proposals based on draft confidence. To lower the maximum, add `--num-speculative-tokens 4`. See [Speculative decoding](docs/speculative_decoding.md) for details.
+xInfer and [Strata](https://github.com/Niko1221/Strata/tree/60ae5d102c20aa51bde0eeb77ab4cb21d935973b) used the same UD-Q4_K_XL GGUF target, Q8_0 DFlash2 draft and BF16 KV cache on one Hopper 80G. Both generated 192 tokens with one sequence, greedy sampling, up to seven proposals, 4,096-token prefill chunks and no prefix reuse. Rates are in tokens/s.
+
+| Context | Input | xInfer prefill | Strata prefill | xInfer decode | Strata decode |
+|---:|---:|---:|---:|---:|---:|
+| 16K | 1,024 | **8,000.0 (+3.4%)** | 7,734.1 | **371.37 (+11.3%)** | 333.68 |
+| 16K | 4,096 | **11,804.0 (+16.2%)** | 10,158.7 | **348.46 (+0.5%)** | 346.57 |
+| 16K | 8,192 | **11,702.9 (+10.2%)** | 10,616.9 | 298.60 (-5.2%) | **315.12** |
+| 16K | 15,872 | **11,568.5 (+7.3%)** | 10,779.0 | 290.91 (-3.6%) | **301.65** |
+| 64K | 4,096 | **11,838.1 (+17.2%)** | 10,101.1 | 345.32 (-0.04%) | **345.45** |
+| 64K | 15,872 | **11,593.9 (+7.6%)** | 10,770.2 | 290.03 (-3.6%) | **300.99** |
+| 64K | 32,256 | **11,377.8 (+5.7%)** | 10,764.9 | **329.33 (+10.3%)** | 298.51 |
+| 64K | 65,024 | **10,961.6 (+3.4%)** | 10,600.1 | **312.20 (+11.1%)** | 280.91 |
 
 ---
 
