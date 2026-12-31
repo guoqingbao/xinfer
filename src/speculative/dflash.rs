@@ -114,20 +114,16 @@ impl DFlashDrafter {
             );
         }
 
-        let draft_vb = unsafe {
-            candle_nn::var_builder::ShardedSafeTensors::var_builder(
-                draft_weight_files,
-                dtype,
-                device,
-            )?
+        let paths = crate::utils::downloader::ModelPaths {
+            filenames: draft_weight_files.to_vec(),
+            ..Default::default()
         };
-        let draft_vb = VarBuilderX(
-            either::Either::Left(draft_vb),
-            String::new(),
-            None,
-            None,
-            Some(draft_weight_files.to_vec()),
-        );
+        let is_gguf = paths
+            .filenames
+            .first()
+            .and_then(|p| p.extension())
+            .is_some_and(|s| s.eq_ignore_ascii_case("gguf"));
+        let draft_vb = VarBuilderX::new(&paths, is_gguf, dtype, device)?;
 
         let target_layer_ids = draft_config.target_layer_ids();
         let block_size =
@@ -584,8 +580,9 @@ impl ModelRunner {
                 Model::Qwen3_5(model) => model.embed_forward(tokens),
                 Model::Qwen3_5MoE(model) => model.embed_forward(tokens),
                 Model::Qwen3VL(model) => model.embed_forward(tokens),
+                Model::MuseGlimmer(model) => model.embed_forward(tokens),
                 Model::Qwen4(model) => model.embed_forward(tokens),
-                _ => candle_core::bail!("DFlash2 supports Qwen3.5, Qwen3-VL and Qwen4 targets"),
+                _ => candle_core::bail!("target does not support DFlash2"),
             }
         };
         let lm_head_fn = |hidden: &Tensor| -> Result<Tensor> {
@@ -593,8 +590,9 @@ impl ModelRunner {
                 Model::Qwen3_5(model) => model.forward_lm_head(hidden),
                 Model::Qwen3_5MoE(model) => model.forward_lm_head(hidden),
                 Model::Qwen3VL(model) => model.forward_lm_head(hidden),
+                Model::MuseGlimmer(model) => model.forward_lm_head(hidden),
                 Model::Qwen4(model) => model.forward_lm_head(hidden),
-                _ => candle_core::bail!("DFlash2 supports Qwen3.5, Qwen3-VL and Qwen4 targets"),
+                _ => candle_core::bail!("target does not support DFlash2"),
             }
         };
         drafter.draft_tokens_for_seq(
@@ -666,7 +664,10 @@ impl ModelRunner {
         // Metal can verify the existing anchor in the same pass as the
         // proposals, including for hybrid Qwen3 targets. Sample every row
         // with the request strategy and emit only newly committed tokens.
-        let anchor_token = if self.device().is_metal() || matches!(self.model(), Model::Qwen4(_)) {
+        let anchor_token = if self.device().is_metal()
+            || !self.model().uses_hybrid_mamba()
+            || matches!(self.model(), Model::Qwen4(_))
+        {
             block_sampling = self.block_sampling(&seqs);
             if block_sampling.is_none() || drafter.build_draft_context(seq_info.id)?.is_none() {
                 return self
@@ -822,6 +823,7 @@ impl ModelRunner {
         let sample_time = t.elapsed();
         let commit_len = 1 + verify_result.num_accepted;
         if verify_result.num_accepted < verify_result.num_proposed
+            && self.model().uses_hybrid_mamba()
             && !self.rollback_mamba(seq_info.id, commit_len)?
         {
             candle_core::bail!(
@@ -1019,6 +1021,7 @@ impl ModelRunner {
             let verify_result = verify_draft_greedy(&per_seq_logits, drafts)?;
             let commit_len = 1 + verify_result.num_accepted;
             if verify_result.num_accepted < verify_result.num_proposed
+                && self.model().uses_hybrid_mamba()
                 && !self.rollback_mamba_at(seq_info.id, commit_len, offset)?
             {
                 candle_core::bail!(
@@ -1057,14 +1060,14 @@ pub(crate) fn prepare_dflash(
     let loader = crate::utils::downloader::Downloader::new(model_id, weight_path, None);
     let (draft_paths, is_gguf) = loader
         .prepare_draft_model_weights(econfig.hf_token.clone(), econfig.hf_token_path.clone())?;
-    if is_gguf {
-        candle_core::bail!("DFlash2 draft models must use safetensors weights");
-    }
-
-    let config_data = std::fs::read(draft_paths.get_config_filename())
-        .map_err(|e| candle_core::Error::Msg(format!("Failed to read DFlash2 config: {e}")))?;
-    let draft_config: DFlashModelConfig = serde_json::from_slice(&config_data)
-        .map_err(|e| candle_core::Error::Msg(format!("Failed to parse DFlash2 config: {e}")))?;
+    let draft_config: DFlashModelConfig = if is_gguf {
+        crate::utils::gguf_dflash::config(&draft_paths.filenames[0])?
+    } else {
+        let data = std::fs::read(draft_paths.get_config_filename())
+            .map_err(|e| candle_core::Error::Msg(format!("Failed to read DFlash2 config: {e}")))?;
+        serde_json::from_slice(&data)
+            .map_err(|e| candle_core::Error::Msg(format!("Failed to parse DFlash2 config: {e}")))?
+    };
     let proposals = draft_config.validate_target(
         target.num_hidden_layers,
         target.hidden_size,

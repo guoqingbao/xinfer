@@ -3,6 +3,7 @@ pub mod command;
 pub mod config;
 pub mod downloader;
 pub mod env;
+pub(crate) mod gguf_dflash;
 pub mod gguf_helper;
 pub mod gguf_varbuilder;
 pub mod gptq;

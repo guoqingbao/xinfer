@@ -26,6 +26,28 @@ use crate::utils::config::{Config, EngineConfig};
 use candle_core::{DType, Device, Result, Tensor};
 use std::fmt;
 
+// Metal's working-set recommendation does not account for other apps.
+// In disk mode constrain KV growth by both limits and allow room for I/O,
+// activations, and the OS even when the user raises the cache fraction.
+#[cfg(feature = "metal")]
+fn metal_available_bytes(system: u64, working_set: u64, disk_cache: bool) -> u64 {
+    if disk_cache {
+        working_set.min(system.saturating_sub(1 << 30))
+    } else {
+        working_set.max(system)
+    }
+}
+
+#[cfg(all(test, feature = "metal"))]
+#[test]
+fn disk_cache_limits_kv_to_remaining_unified_memory() {
+    let gib = 1 << 30;
+    assert_eq!(metal_available_bytes(gib / 2, 8 * gib, true), 0);
+    assert_eq!(metal_available_bytes(3 * gib, 8 * gib, true), 2 * gib);
+    assert_eq!(metal_available_bytes(8 * gib, 2 * gib, true), 2 * gib);
+    assert_eq!(metal_available_bytes(3 * gib, 8 * gib, false), 8 * gib);
+}
+
 /// Reserved memory constants - used for post-allocation warnings
 const CUDA_RESERVED_BYTES: u64 = 512 * 1024 * 1024; // 512 MB recommended minimum remaining memory
 /// Minimum activation reserve when model-aware computation yields a very small value.
@@ -1329,21 +1351,7 @@ impl KVCacheAllocator {
     /// Query available GPU memory for a single device (non-CUDA platforms)
     #[cfg(not(feature = "cuda"))]
     pub fn get_rank_available_memory(&self, _device_id: usize) -> Result<u64> {
-        use sysinfo::System;
-
-        let mut sys = System::new_all();
-        sys.refresh_all();
-
-        #[cfg(feature = "metal")]
-        let avail_mem = {
-            let device = metal::Device::system_default().expect("No Metal device found");
-            let max_mem = device.recommended_max_working_set_size();
-            let alloc_mem = device.current_allocated_size();
-            std::cmp::max(max_mem.saturating_sub(alloc_mem), sys.available_memory())
-        };
-
-        #[cfg(not(feature = "metal"))]
-        let avail_mem = sys.available_memory();
+        let avail_mem = self.get_rank_free_memory(_device_id)?;
 
         // Apply kv_fraction only - reserved memory check is done post-allocation
         let usable = (avail_mem as f64 * self.kv_fraction) as u64;
@@ -1371,7 +1379,11 @@ impl KVCacheAllocator {
             let device = metal::Device::system_default().expect("No Metal device found");
             let max_mem = device.recommended_max_working_set_size();
             let alloc_mem = device.current_allocated_size();
-            std::cmp::max(max_mem.saturating_sub(alloc_mem), sys.available_memory())
+            metal_available_bytes(
+                sys.available_memory(),
+                max_mem.saturating_sub(alloc_mem),
+                std::env::var_os("XINFER_METAL_DISK_CACHE_MB").is_some(),
+            )
         };
 
         #[cfg(not(feature = "metal"))]

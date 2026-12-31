@@ -530,6 +530,9 @@ impl Module for QLinear {
             #[cfg(feature = "cuda")]
             let rows = xs.elem_count() / xs.dim(candle_core::D::Minus1)?;
             let xs = match inner {
+                QMatMul::QTensor(w) if w.dtype().is_extended_gguf() && !xs.device().is_cpu() => {
+                    attention_rs::gguf_linear::gguf_matmul(&xs, w)?
+                }
                 #[cfg(feature = "metal")]
                 QMatMul::QTensor(w) if xs.device().is_metal() => {
                     match attention_rs::metal_mm8::try_gguf_projection(&xs, w)? {

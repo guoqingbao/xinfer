@@ -9,6 +9,14 @@ pub enum TokenEmbedding {
     Dense(candle_nn::Embedding),
     // GGUF consumers expect FP32 activations. Keep native weights for a tied head.
     NativeGguf(candle_nn::Embedding),
+    #[cfg(feature = "metal")]
+    MappedGguf {
+        data: memmap2::Mmap,
+        width: usize,
+        storage: DType,
+        device: Device,
+        dense: once_cell::sync::OnceCell<Tensor>,
+    },
     Scaled {
         rows: Box<ScaledEmbedding>,
         head: Box<LinearX>,
@@ -105,6 +113,8 @@ impl TokenEmbedding {
 
     pub fn device(&self) -> Device {
         match self {
+            #[cfg(feature = "metal")]
+            Self::MappedGguf { device, .. } => device.clone(),
             Self::Scaled { rows, .. } => rows.device().clone(),
             Self::Dense(emb) | Self::NativeGguf(emb) => emb.embeddings().device().clone(),
             Self::Packed { table, .. } => table.device(),
@@ -113,6 +123,8 @@ impl TokenEmbedding {
 
     pub fn dtype(&self) -> DType {
         match self {
+            #[cfg(feature = "metal")]
+            Self::MappedGguf { .. } => DType::F32,
             Self::Scaled { rows, .. } => rows.dtype(),
             Self::Dense(emb) => emb.embeddings().dtype(),
             Self::Packed { .. } | Self::NativeGguf(_) => DType::F32,
@@ -124,6 +136,8 @@ impl TokenEmbedding {
             Self::Dense(emb) | Self::NativeGguf(emb) => {
                 LinearX::new(emb.embeddings().clone(), None, &None)
             }
+            #[cfg(feature = "metal")]
+            Self::MappedGguf { .. } => LinearX::new(self.dense_weight()?.clone(), None, &None),
             Self::Scaled { head, .. } => Ok((**head).clone()),
             Self::Packed { table, .. } => Ok(LinearX::QLinear(super::linear::QLinear {
                 inner: Some(candle_core::quantized::QMatMul::from_arc(table.clone())?),
@@ -159,6 +173,21 @@ impl TokenEmbedding {
     pub fn dense_weight(&self) -> Result<&Tensor> {
         match self {
             Self::Dense(emb) | Self::NativeGguf(emb) => Ok(emb.embeddings()),
+            #[cfg(feature = "metal")]
+            Self::MappedGguf {
+                data,
+                width,
+                storage,
+                device,
+                dense,
+            } => dense.get_or_try_init(|| {
+                Tensor::from_raw_buffer(
+                    data,
+                    *storage,
+                    &[data.len() / storage.size_in_bytes() / width, *width],
+                    device,
+                )
+            }),
             // Only materialize the full table for callers explicitly requesting
             // the legacy embed_weight() accessor. Drafting uses forward().
             Self::Scaled { rows, dense, .. } => dense.get_or_try_init(|| {
@@ -175,6 +204,32 @@ impl TokenEmbedding {
 impl Module for TokenEmbedding {
     fn forward(&self, ids: &Tensor) -> Result<Tensor> {
         match self {
+            #[cfg(feature = "metal")]
+            Self::MappedGguf {
+                data,
+                width,
+                storage,
+                device,
+                ..
+            } => {
+                use rayon::prelude::*;
+                let indices = ids.flatten_all()?.to_dtype(DType::U32)?.to_vec1::<u32>()?;
+                let stride = width * storage.size_in_bytes();
+                let mut selected = vec![0; indices.len() * stride];
+                selected.par_chunks_mut(stride).zip(&indices).try_for_each(
+                    |(row, &id)| -> Result<()> {
+                        if id as usize >= data.len() / stride {
+                            candle_core::bail!("embedding id {id} outside GGUF table")
+                        }
+                        let start = id as usize * stride;
+                        row.copy_from_slice(&data[start..start + stride]);
+                        Ok(())
+                    },
+                )?;
+                let mut dims = ids.dims().to_vec();
+                dims.push(*width);
+                Tensor::from_raw_buffer(&selected, *storage, &dims, device)?.to_dtype(DType::F32)
+            }
             Self::Scaled { rows, .. } => rows.forward(ids),
             Self::Dense(emb) => emb.forward(ids),
             Self::NativeGguf(emb) => emb.forward(ids)?.to_dtype(DType::F32),

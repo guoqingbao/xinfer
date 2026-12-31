@@ -288,7 +288,9 @@ impl DFlashGroupedConv {
                 hidden_size
             );
         }
-        let base_kernel = vb.get((2, taps, hidden_size), "base_kernel")?;
+        let base_kernel = vb
+            .get((2, taps, hidden_size), "base_kernel")?
+            .to_dtype(dtype)?;
         let num_groups = hidden_size / group_size;
         let kernel_projection = ReplicatedLinear::load_no_bias(
             hidden_size,
@@ -308,9 +310,12 @@ impl DFlashGroupedConv {
     }
 
     fn convolve(&self, hidden_states: &Tensor, delta: &Tensor, side: usize) -> Result<Tensor> {
+        // Packed projections accumulate in F32. Grouped convolution expects
+        // its activations and coefficients in the base kernel's F16/BF16 dtype.
+        let dtype = self.base_kernel.dtype();
         attention_rs::topk::dflash_grouped_conv(
-            hidden_states,
-            delta,
+            &hidden_states.to_dtype(dtype)?,
+            &delta.to_dtype(dtype)?,
             &self.base_kernel,
             self.block_size,
             side,
@@ -624,7 +629,8 @@ impl DFlashAttention {
 
         let q = self.q_proj.forward(hidden_states)?;
         let q = q.reshape((1, q_len, self.num_heads, self.head_dim))?;
-        let q = self.q_norm.forward(&q)?;
+        // RoPE and the attention mask use the draft activation dtype.
+        let q = self.q_norm.forward(&q)?.to_dtype(cos.dtype())?;
         let q = q.transpose(1, 2)?;
 
         let (k, v) = if let Some((prev_k, prev_v)) = cache {
@@ -653,9 +659,10 @@ impl DFlashAttention {
         };
         let kv_len = ctx_len + q_len;
         let k = k.reshape((1, kv_len, self.num_kv_heads, self.head_dim))?;
-        let k = self.k_norm.forward(&k)?;
+        let k = self.k_norm.forward(&k)?.to_dtype(cos.dtype())?;
         let k = k.transpose(1, 2)?;
         let v = v
+            .to_dtype(cos.dtype())?
             .reshape((1, kv_len, self.num_kv_heads, self.head_dim))?
             .transpose(1, 2)?;
 

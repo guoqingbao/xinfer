@@ -7,7 +7,13 @@ use std::sync::Mutex;
 
 struct GgufShard {
     content: candle_core::quantized::gguf_file::Content,
-    file: File,
+    file: Arc<File>,
+}
+
+impl GgufShard {
+    fn tensor(&mut self, path: &str, device: &Device) -> Result<QTensor> {
+        self.content.tensor(&mut self.file.as_ref(), path, device)
+    }
 }
 
 #[derive(Clone)]
@@ -18,6 +24,8 @@ pub struct VarBuilder {
     path: Vec<String>,
     device: Device,
     file_path: Arc<String>,
+    #[cfg(feature = "metal")]
+    pub(crate) disk: Option<Arc<crate::models::layers::moe_offload::disk::Plan>>,
 }
 
 impl VarBuilder {
@@ -33,12 +41,17 @@ impl VarBuilder {
 
         for (shard_idx, path) in paths.iter().enumerate() {
             let mut file = File::open(path)?;
-            let mut content = candle_core::quantized::gguf_file::Content::read(&mut file)?;
-            // Some Glimmer exporters pad GGML vectors and matrices to four
-            // dimensions. Candle reverses GGML dimensions on read.
-            if matches!(content.metadata.get("general.architecture"),
-                Some(candle_core::quantized::gguf_file::Value::String(arch)) if arch == "muse-glimmer")
-            {
+            let mut content = candle_core::quantized::gguf_file::Content::read(
+                &mut std::io::BufReader::new(&mut file),
+            )?;
+            use candle_core::quantized::gguf_file::Value;
+            let arch = match content.metadata.get("general.architecture") {
+                Some(Value::String(s)) => s.as_str(),
+                _ => "",
+            };
+            let draft = arch == "dflash";
+            // GGML exporters may pad these tensors to four dimensions.
+            if matches!(arch, "muse-glimmer" | "dflash") {
                 for info in content.tensor_infos.values_mut() {
                     let mut dims = info.shape.dims();
                     while dims.len() > 1 && dims[0] == 1 {
@@ -47,10 +60,16 @@ impl VarBuilder {
                     info.shape = Shape::from(dims.to_vec());
                 }
             }
+            if draft {
+                super::gguf_dflash::normalize(&mut content)?;
+            }
             for name in content.tensor_infos.keys() {
                 tensor_to_shard.insert(name.clone(), shard_idx);
             }
-            shards.push(GgufShard { content, file });
+            shards.push(GgufShard {
+                content,
+                file: Arc::new(file),
+            });
         }
 
         if paths.len() > 1 {
@@ -61,14 +80,56 @@ impl VarBuilder {
             );
         }
 
-        Ok(Self {
+        let builder = Self {
             shards: Arc::new(Mutex::new(shards)),
             tensor_to_shard: Arc::new(tensor_to_shard),
             cache: Arc::new(Mutex::new(None)),
             path: Vec::new(),
             device: device.clone(),
             file_path: Arc::new(file_path),
-        })
+            #[cfg(feature = "metal")]
+            disk: None,
+        };
+        #[cfg(feature = "metal")]
+        let builder = if device.is_metal() {
+            let disk = crate::models::layers::moe_offload::disk::Plan::from_env(
+                &builder,
+                builder.tensor_to_shard.keys(),
+            )?;
+            Self { disk, ..builder }
+        } else {
+            builder
+        };
+        Ok(builder)
+    }
+
+    /// Retain an open shard, never the full tensor. Positional reads do not
+    /// disturb the builder's seek cursor or reopen a replaced checkpoint.
+    #[cfg(feature = "metal")]
+    pub(crate) fn disk_tensor(
+        &self,
+        name: &str,
+    ) -> Result<(Arc<File>, u64, GgmlDType, Vec<usize>)> {
+        let idx = self.resolve_shard(name)?;
+        let shards = self.shards.lock().unwrap();
+        let shard = &shards[idx];
+        let info = &shard.content.tensor_infos[name];
+        let offset = shard
+            .content
+            .tensor_data_offset
+            .checked_add(info.offset)
+            .ok_or_else(|| candle::Error::Msg(format!("invalid GGUF offset for {name}")))?;
+        Ok((
+            shard.file.clone(),
+            offset,
+            info.ggml_dtype,
+            info.shape.dims().to_vec(),
+        ))
+    }
+
+    #[cfg(feature = "metal")]
+    pub(crate) fn has_separate_head(&self) -> bool {
+        self.tensor_to_shard.contains_key("output.weight")
     }
 
     pub fn gguf_path(&self) -> &str {
@@ -85,6 +146,8 @@ impl VarBuilder {
             path,
             device: self.device.clone(),
             file_path: self.file_path.clone(),
+            #[cfg(feature = "metal")]
+            disk: self.disk.clone(),
         }
     }
 
@@ -139,7 +202,11 @@ impl VarBuilder {
         let shard_idx = self.resolve_shard(&path)?;
         let mut shards = self.shards.lock().unwrap();
         let shard = &mut shards[shard_idx];
-        let tensor = shard.content.tensor(&mut shard.file, &path, &self.device)?;
+        let tensor = shard.tensor(&path, &self.device)?;
+        #[cfg(feature = "metal")]
+        if let (Some(plan), Device::Metal(dev)) = (&self.disk, &self.device) {
+            plan.track_upload(dev, tensor.storage_size_in_bytes())?;
+        }
         let tensor = Arc::new(tensor);
         *self.cache.lock().unwrap() = Some((path.clone(), tensor.clone()));
 
@@ -186,7 +253,7 @@ impl VarBuilder {
         let mut shards = self.shards.lock().unwrap();
         let shard = &mut shards[shard_idx];
         let Some(tensor) = shard.content.tensor_shard(
-            &mut shard.file,
+            &mut shard.file.as_ref(),
             &path,
             dim,
             rank,
@@ -211,7 +278,11 @@ impl VarBuilder {
         let shard_idx = self.resolve_shard(&path)?;
         let mut shards = self.shards.lock().unwrap();
         let shard = &mut shards[shard_idx];
-        let tensor = shard.content.tensor(&mut shard.file, &path, &self.device)?;
+        let tensor = shard.tensor(&path, &self.device)?;
+        #[cfg(feature = "metal")]
+        if let (Some(plan), Device::Metal(dev)) = (&self.disk, &self.device) {
+            plan.track_upload(dev, tensor.storage_size_in_bytes())?;
+        }
         Ok(Arc::new(tensor))
     }
 
@@ -272,7 +343,7 @@ impl VarBuilder {
             memmap2::MmapOptions::new()
                 .offset(offset)
                 .len(len)
-                .map(&shard.file)?
+                .map(shard.file.as_ref())?
         };
         Ok((data, dtype, rows, cols))
     }

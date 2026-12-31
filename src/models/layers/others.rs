@@ -405,6 +405,24 @@ pub fn token_embedding(
                 if width != hidden_size || vocab_size.is_some_and(|n| n != rows) {
                     candle_core::bail!("Unexpected GGUF embedding shape {rows} x {width}")
                 }
+                #[cfg(feature = "metal")]
+                if vb.disk.is_some() && vb.device().is_metal() && vb.has_separate_head() {
+                    data.advise(memmap2::Advice::Random)?;
+                    crate::log_info!(
+                        "Metal GGUF: mapping {} MiB of native embeddings for row lookup",
+                        data.len() >> 20
+                    );
+                    return Ok((
+                        TokenEmbedding::MappedGguf {
+                            data,
+                            width,
+                            storage,
+                            device: vb.device().clone(),
+                            dense: Default::default(),
+                        },
+                        rows,
+                    ));
+                }
                 let weight = Tensor::from_raw_buffer(&data, storage, &[rows, width], vb.device())?;
                 return Ok((
                     TokenEmbedding::NativeGguf(Embedding::new(weight, width)),

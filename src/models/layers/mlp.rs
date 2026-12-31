@@ -32,6 +32,8 @@ enum GateUpProjection {
 }
 
 pub struct MLP {
+    #[cfg(feature = "metal")]
+    disk: Option<super::moe_offload::disk::Dense>,
     lora: Option<[crate::core::lora::Site; 3]>,
     #[cfg(feature = "metal-graph")]
     graph: super::metal_graph::MlpGraph,
@@ -71,6 +73,8 @@ impl MLP {
             dtype,
         )?;
         Ok(Self {
+            #[cfg(feature = "metal")]
+            disk: None,
             lora: None,
             #[cfg(feature = "metal-graph")]
             graph: Default::default(),
@@ -507,6 +511,67 @@ impl MLP {
         dtype: DType,
         suffix: &str,
     ) -> Result<Self> {
+        use crate::core::lora::Site;
+        let path = vb.module_path();
+        let col = shard(0, comm.rank(), comm.world_size());
+        let lora = (|| {
+            Some([
+                Site::new(path, "gate_proj", hidden_size, intermediate_size, col)?,
+                Site::new(path, "up_proj", hidden_size, intermediate_size, col)?,
+                Site::new(
+                    path,
+                    "down_proj",
+                    intermediate_size,
+                    hidden_size,
+                    shard(1, comm.rank(), comm.world_size()),
+                )?,
+            ])
+        })();
+        #[cfg(feature = "metal")]
+        if let either::Either::Right(v) = &vb.0 {
+            if comm.world_size() == 1 && !gate_up_merged && suffix.is_empty() {
+                if let Some(disk) =
+                    super::moe_offload::disk::Dense::new(v, hidden_size, intermediate_size)?
+                {
+                    use super::linear::{LinearX, QLinear};
+                    let linear = |i: usize| {
+                        LinearX::QLinear(QLinear {
+                            inner: Some(candle_core::quantized::QMatMul::QTensor(
+                                disk.weights[i].clone(),
+                            )),
+                            dtype,
+                            bias: None,
+                            wna16: None,
+                        })
+                    };
+                    let gate_up_proj = if std::sync::Arc::ptr_eq(&disk.weights[0], &disk.weights[1])
+                    {
+                        GateUpProjection::Packed(
+                            MergedParallelColumnLinear::from_packed_local_qlinear(
+                                linear(0),
+                                None,
+                                vec![intermediate_size; 2],
+                            )?,
+                        )
+                    } else {
+                        GateUpProjection::Separate {
+                            gate_proj: TensorParallelColumnLinear::new(linear(0)),
+                            up_proj: TensorParallelColumnLinear::new(linear(1)),
+                        }
+                    };
+                    return Ok(Self {
+                        lora,
+                        #[cfg(feature = "metal-graph")]
+                        graph: Default::default(),
+                        gate_up_proj,
+                        down_proj: TensorParallelRowLinear::new(linear(2), comm, dtype),
+                        activation: *activation,
+                        swiglu_limit: 0.,
+                        disk: Some(disk),
+                    });
+                }
+            }
+        }
         let is_qvar_builder = vb.is_qvar_builder();
         let key_map = collect_key_map(
             is_qvar_builder,
@@ -626,23 +691,9 @@ impl MLP {
             dtype,
         )?;
 
-        use crate::core::lora::Site;
-        let path = vb.module_path();
-        let col = shard(0, comm.rank(), comm.world_size());
-        let lora = (|| {
-            Some([
-                Site::new(path, "gate_proj", hidden_size, intermediate_size, col)?,
-                Site::new(path, "up_proj", hidden_size, intermediate_size, col)?,
-                Site::new(
-                    path,
-                    "down_proj",
-                    intermediate_size,
-                    hidden_size,
-                    shard(1, comm.rank(), comm.world_size()),
-                )?,
-            ])
-        })();
         Ok(Self {
+            #[cfg(feature = "metal")]
+            disk: None,
             lora,
             #[cfg(feature = "metal-graph")]
             graph: Default::default(),
@@ -688,7 +739,10 @@ impl MLP {
         &self,
         x: &Tensor,
     ) -> Option<parking_lot::MutexGuard<'_, attention_rs::metal_mlp::SwiGluGraph>> {
-        if self.swiglu_limit > 0. || !matches!(self.activation, Activation::Silu) {
+        if self.disk.is_some()
+            || self.swiglu_limit > 0.
+            || !matches!(self.activation, Activation::Silu)
+        {
             return None;
         }
         let GateUpProjection::Packed(gate) = &self.gate_up_proj else {
@@ -716,6 +770,10 @@ impl MLP {
     }
 
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if let Some(disk) = &self.disk {
+            disk.load(xs.device())?;
+        }
         // Fused SiLU-and-mul on the packed gate/up projection.  The packed
         // path previously narrowed the output into two contiguous tensors and
         // ran `silu(gate) * up` (two more launches); the fused kernel reads the

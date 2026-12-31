@@ -299,6 +299,7 @@ impl MuseGlimmerForConditionalGeneration {
         meta: &InputMetadata,
         images: Option<&ImageData>,
         hidden: bool,
+        mut taps: Option<(&[usize], &mut Vec<Tensor>)>,
     ) -> Result<Tensor> {
         let mut xs = self.embeddings.forward(ids)?;
         if let Some(images) = images {
@@ -309,6 +310,9 @@ impl MuseGlimmerForConditionalGeneration {
         }
         // Both text embeddings and projected image features use scaleless RMSNorm.
         let mut xs = self.embed_norm.forward(&xs)?;
+        if let Some((_, out)) = taps.as_mut() {
+            out.push(xs.clone())
+        }
         let lengths = meta.seqlens.clone().unwrap_or_default();
         let mask = |window| {
             get_attention_causal_mask(
@@ -338,15 +342,45 @@ impl MuseGlimmerForConditionalGeneration {
                 cache,
                 meta,
             )?;
+            if let Some((indices, out)) = taps.as_mut() {
+                if indices.contains(&i) {
+                    out.push(xs.clone())
+                }
+            }
         }
         if hidden {
             return self.norm.forward(&xs)?.to_dtype(DType::F32);
         }
-        if !lengths.is_empty() {
-            let last = lengths.iter().map(|l| l - 1).collect::<Vec<_>>();
-            xs = xs.index_select(&Tensor::from_vec(last, lengths.len(), xs.device())?, 0)?;
-        }
-        let xs = self.norm.forward(&xs)?;
+        let xs = crate::models::layers::logit_rows(&xs, &lengths, meta.is_mtp_verify)?;
+        self.forward_lm_head(&self.norm.forward(&xs)?)
+    }
+
+    pub(crate) fn forward_collecting_layers(
+        &self,
+        ids: &Tensor,
+        positions: &Tensor,
+        caches: Option<&Vec<(Tensor, Tensor)>>,
+        meta: &InputMetadata,
+        layers: &[usize],
+    ) -> Result<(Tensor, Vec<Tensor>)> {
+        let mut taps = Vec::with_capacity(layers.len() + 1);
+        let logits = self.run(
+            ids,
+            positions,
+            caches,
+            meta,
+            None,
+            false,
+            Some((layers, &mut taps)),
+        )?;
+        Ok((logits, taps))
+    }
+
+    pub(crate) fn embed_forward(&self, tokens: &Tensor) -> Result<Tensor> {
+        self.embeddings.forward(&tokens.to_dtype(DType::U32)?)
+    }
+
+    pub(crate) fn forward_lm_head(&self, xs: &Tensor) -> Result<Tensor> {
         let logits = self.head.forward(&xs)?.to_dtype(DType::F32)?;
         (logits * (self.multiplier / self.cap))?.tanh()? * self.cap
     }
@@ -359,7 +393,7 @@ impl MuseGlimmerForConditionalGeneration {
         meta: &InputMetadata,
         images: Option<&ImageData>,
     ) -> Result<Tensor> {
-        self.run(ids, positions, caches, meta, images, false)
+        self.run(ids, positions, caches, meta, images, false, None)
     }
     pub fn forward_embedding(
         &self,
@@ -369,7 +403,7 @@ impl MuseGlimmerForConditionalGeneration {
         meta: &InputMetadata,
         images: Option<&ImageData>,
     ) -> Result<Tensor> {
-        self.run(ids, positions, caches, meta, images, true)
+        self.run(ids, positions, caches, meta, images, true, None)
     }
     pub fn get_vocab_size(&self) -> usize {
         self.vocab

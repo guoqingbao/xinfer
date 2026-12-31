@@ -200,6 +200,14 @@ pub enum Model {
 }
 
 impl Model {
+    pub(crate) fn uses_hybrid_mamba(&self) -> bool {
+        match self {
+            Model::Qwen3_5(_) | Model::Qwen3_5MoE(_) | Model::Qwen4(_) => true,
+            Model::Qwen3VL(m) => m.uses_hybrid_mamba_text_model(),
+            _ => false,
+        }
+    }
+
     /// Collect intermediate layer hiddens for DFlash2 prefill/decode context.
     pub fn forward_collecting_layers(
         &self,
@@ -211,6 +219,13 @@ impl Model {
         target_layer_ids: &[usize],
     ) -> Result<(Tensor, Vec<Tensor>)> {
         match self {
+            Model::MuseGlimmer(m) => m.forward_collecting_layers(
+                input_ids,
+                positions,
+                kv_caches,
+                input_metadata,
+                target_layer_ids,
+            ),
             Model::Qwen3_5(m) => m.forward_collecting_layers(
                 input_ids,
                 positions,
@@ -243,9 +258,7 @@ impl Model {
                 embeded_inputs,
                 target_layer_ids,
             ),
-            _ => candle_core::bail!(
-                "forward_collecting_layers only supported for Qwen3.5 / Qwen3.5 MoE / Qwen3-VL / Qwen4"
-            ),
+            _ => candle_core::bail!("target does not expose DFlash2 hidden states"),
         }
     }
 }
@@ -543,38 +556,45 @@ impl ModelRunner {
         );
 
         #[cfg(all(feature = "cuda", feature = "graph"))]
-        let mtp_wrapper = if uses_dflash || (uses_builtin_mtp && requested_num_speculative > 0) {
-            Some(crate::graph_wrapper!(
-                &model,
-                device,
-                {
-                    Qwen3 => EmbedInputs,
-                    Qwen3MoE => EmbedInputs,
-                    Qwen3_5 => EmbedInputs,
-                    Qwen3_5MoE => EmbedInputs,
-                Qwen4 => EmbedInputs,
-                    LLaMa => EmbedInputs,
-                    LLaMa4 => NoneArg,
-                    Phi4 => EmbedInputs,
-                    GLM4 => EmbedInputs,
-                    GLM4MoE => EmbedInputs,
-                    GLM4MoeLite => EmbedInputs,
-                    DeepSeek => EmbedInputs,
-                    DeepSeekV4 => EmbedInputs,
-                    GLM5 => EmbedInputs,
-                    Mistral3VL => NoneArg,
-                    Gemma3 => NoneArg,
-                    HyV4Flash => NoneArg,
-                    Neutrino2 => EmbedInputs,
-                    MuseGlimmer => NoneArg,
-                    Gemma4 => EmbedInputs,
-                    Qwen3VL => NoneArg,
-                    MiniMax => EmbedInputs,
-                }
-            ))
-        } else {
-            None
-        };
+        // Verification graphs require target-owned buffers for the requested taps.
+        let graph_taps = matches!(
+            &model,
+            Model::Qwen3_5(_) | Model::Qwen3_5MoE(_) | Model::Qwen4(_) | Model::Qwen3VL(_)
+        );
+        #[cfg(all(feature = "cuda", feature = "graph"))]
+        let mtp_wrapper =
+            if (uses_dflash && graph_taps) || (uses_builtin_mtp && requested_num_speculative > 0) {
+                Some(crate::graph_wrapper!(
+                    &model,
+                    device,
+                    {
+                        Qwen3 => EmbedInputs,
+                        Qwen3MoE => EmbedInputs,
+                        Qwen3_5 => EmbedInputs,
+                        Qwen3_5MoE => EmbedInputs,
+                    Qwen4 => EmbedInputs,
+                        LLaMa => EmbedInputs,
+                        LLaMa4 => NoneArg,
+                        Phi4 => EmbedInputs,
+                        GLM4 => EmbedInputs,
+                        GLM4MoE => EmbedInputs,
+                        GLM4MoeLite => EmbedInputs,
+                        DeepSeek => EmbedInputs,
+                        DeepSeekV4 => EmbedInputs,
+                        GLM5 => EmbedInputs,
+                        Mistral3VL => NoneArg,
+                        Gemma3 => NoneArg,
+                        HyV4Flash => NoneArg,
+                        Neutrino2 => EmbedInputs,
+                        MuseGlimmer => NoneArg,
+                        Gemma4 => EmbedInputs,
+                        Qwen3VL => NoneArg,
+                        MiniMax => EmbedInputs,
+                    }
+                ))
+            } else {
+                None
+            };
 
         // Finish weight uploads and discard temporary dequantization and
         // conversion buffers before sizing KV from the remaining Metal memory.
@@ -646,11 +666,7 @@ impl ModelRunner {
             max_kv_cache_tokens: econfig.max_kv_cache_tokens,
         };
 
-        let is_hybrid_mamba_model = match &model {
-            Model::Qwen3_5(_) | Model::Qwen3_5MoE(_) | Model::Qwen4(_) => true,
-            Model::Qwen3VL(m) => m.uses_hybrid_mamba_text_model(),
-            _ => false,
-        };
+        let is_hybrid_mamba_model = model.uses_hybrid_mamba();
         let mamba_cache_capacity = if is_hybrid_mamba_model {
             econfig
                 .mamba_cache_capacity

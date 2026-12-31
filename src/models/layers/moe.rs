@@ -1143,6 +1143,8 @@ impl FusedMoeWNA16 {
 }
 
 pub struct FusedMoeGGUF {
+    #[cfg(feature = "metal")]
+    disk: Option<super::moe_offload::disk::Experts>,
     gate: Linear,
     gate_experts: Arc<QTensor>,
     up_experts: Arc<QTensor>,
@@ -1172,24 +1174,25 @@ fn can_quantize_to(dtype: GgmlDType) -> bool {
 /// Dtypes supported natively by the CUDA `moe_gemm_gguf` kernel (no requant
 /// needed). The IQ formats are decoded directly from their GGUF block layout.
 pub(crate) fn moe_gemm_gguf_supports(dtype: GgmlDType) -> bool {
-    matches!(
-        dtype,
-        GgmlDType::Q2K
-            | GgmlDType::Q3K
-            | GgmlDType::Q4K
-            | GgmlDType::Q5K
-            | GgmlDType::Q6K
-            | GgmlDType::Q8_0
-            | GgmlDType::IQ2_XXS
-            | GgmlDType::IQ2_XS
-            | GgmlDType::IQ3_XXS
-            | GgmlDType::IQ1_S
-            | GgmlDType::IQ4_NL
-            | GgmlDType::IQ3_S
-            | GgmlDType::IQ2_S
-            | GgmlDType::IQ4_XS
-            | GgmlDType::IQ1_M
-    )
+    dtype.is_extended_gguf()
+        || matches!(
+            dtype,
+            GgmlDType::Q2K
+                | GgmlDType::Q3K
+                | GgmlDType::Q4K
+                | GgmlDType::Q5K
+                | GgmlDType::Q6K
+                | GgmlDType::Q8_0
+                | GgmlDType::IQ2_XXS
+                | GgmlDType::IQ2_XS
+                | GgmlDType::IQ3_XXS
+                | GgmlDType::IQ1_S
+                | GgmlDType::IQ4_NL
+                | GgmlDType::IQ3_S
+                | GgmlDType::IQ2_S
+                | GgmlDType::IQ4_XS
+                | GgmlDType::IQ1_M
+        )
 }
 
 fn closest_quantizable_dtype(orig: GgmlDType) -> GgmlDType {
@@ -1567,6 +1570,8 @@ impl FusedMoeGGUF {
         let bias = try_load_e_score_correction_bias(&vb, num_experts);
 
         Ok(Self {
+            #[cfg(feature = "metal")]
+            disk: None,
             gate,
             gate_experts,
             up_experts,
@@ -1670,9 +1675,23 @@ impl FusedMoeGGUF {
         let offload =
             crate::models::layers::moe_offload::gguf::GgufExpertOffload::from_env(&vb, cfg)?;
 
+        #[cfg(feature = "metal")]
+        let disk = match &vb.0 {
+            Either::Right(v) => super::moe_offload::disk::Experts::new(
+                v,
+                cfg.hidden_size,
+                moe_cfg.moe_intermediate_size,
+                num_experts,
+                moe_cfg.num_experts_per_tok,
+            )?,
+            _ => None,
+        };
+
         let (gate_experts, up_experts, down_experts) = match &vb.0 {
             #[cfg(feature = "cuda")]
             Either::Right(_) if offload.is_some() => offload.as_ref().unwrap().placeholders()?,
+            #[cfg(feature = "metal")]
+            Either::Right(_) if disk.is_some() => disk.as_ref().unwrap().weights.clone().into(),
             Either::Right(v) => {
                 let packed_result = v.pp("ffn_gate_up_exps").get(
                     (
@@ -1784,6 +1803,8 @@ impl FusedMoeGGUF {
         let bias = try_load_e_score_correction_bias(&vb, num_experts);
 
         Ok(Self {
+            #[cfg(feature = "metal")]
+            disk,
             gate,
             gate_experts,
             up_experts,
@@ -1823,42 +1844,62 @@ impl FusedMoeGGUF {
         };
         #[cfg(not(feature = "cuda"))]
         let [gate_w, up_w, down_w] = resident();
-        let (expert_ids, sorted_token_ids) = sort_expert_assignments(&topk_ids, is_prefill)?;
+        let compute =
+            |xs: &Tensor, topk_weights: Tensor, topk_ids: Tensor, k: usize| -> Result<Tensor> {
+                let (expert_ids, sorted_token_ids) =
+                    sort_expert_assignments(&topk_ids, is_prefill)?;
 
-        let ys = {
-            let gate = moe::moe_gemm_gguf(
-                &xs,
-                &gate_w,
-                &None,
-                &sorted_token_ids,
-                &expert_ids,
-                self.routing.num_experts_per_tok,
-                is_prefill,
-                self.dtype,
-            )?;
-            let up = moe::moe_gemm_gguf(
-                &xs,
-                &up_w,
-                &None,
-                &sorted_token_ids,
-                &expert_ids,
-                self.routing.num_experts_per_tok,
-                is_prefill,
-                self.dtype,
-            )?;
+                let gate = moe::moe_gemm_gguf(
+                    xs,
+                    &gate_w,
+                    &None,
+                    &sorted_token_ids,
+                    &expert_ids,
+                    k,
+                    is_prefill,
+                    self.dtype,
+                )?;
+                let up = moe::moe_gemm_gguf(
+                    xs,
+                    &up_w,
+                    &None,
+                    &sorted_token_ids,
+                    &expert_ids,
+                    k,
+                    is_prefill,
+                    self.dtype,
+                )?;
 
-            let down_inputs = (up * gate.apply(&self.act)?)?;
-            moe::moe_gemm_gguf(
-                &down_inputs,
-                &down_w,
-                &Some(topk_weights),
-                &sorted_token_ids,
-                &expert_ids,
+                let down_inputs = (up * gate.apply(&self.act)?)?;
+                moe::moe_gemm_gguf(
+                    &down_inputs,
+                    &down_w,
+                    &Some(topk_weights),
+                    &sorted_token_ids,
+                    &expert_ids,
+                    k,
+                    is_prefill,
+                    self.dtype,
+                )
+            };
+        #[cfg(feature = "metal")]
+        let ys = if let Some(disk) = &self.disk {
+            disk.run(&xs, &topk_ids, topk_weights, compute)?
+        } else {
+            compute(
+                &xs,
+                topk_weights,
+                topk_ids,
                 self.routing.num_experts_per_tok,
-                is_prefill,
-                self.dtype,
             )?
         };
+        #[cfg(not(feature = "metal"))]
+        let ys = compute(
+            &xs,
+            topk_weights,
+            topk_ids,
+            self.routing.num_experts_per_tok,
+        )?;
         let mut ys = moe::sum_experts(&ys.reshape((num_tokens, (), hidden_dim))?)?;
         if self.world_size > 1 {
             // AllReduce in the current dtype (F32 from moe_gemm_gguf) to preserve

@@ -613,10 +613,10 @@ impl Request<'_> {
             && self
                 .vision
                 .is_none_or(|n| n == "none" || auxiliary("--mmproj", n, &cat.vision).is_ok())
-            && (!native
-                || self
-                    .draft
-                    .is_none_or(|n| auxiliary("--draft-model", n, &cat.draft).is_ok()))
+            && self.draft.is_none_or(|n| {
+                (!native && !Downloader::has_gguf_extension(Path::new(n)))
+                    || auxiliary("--draft-model", n, &cat.draft).is_ok()
+            })
     }
 
     fn is_v4(&self, cat: &Catalog, first: &str) -> bool {
@@ -792,17 +792,30 @@ impl Request<'_> {
                 );
             }
         }
-        let draft = if !native {
-            None
-        } else if let Some(s) = self.draft {
-            Some(auxiliary("--draft-model", s, &cat.draft)?)
-        } else if self.speculative && !engram.as_ref().is_some_and(|n| Path::new(n).is_dir()) {
+        // External safetensors IDs and directories are resolved independently.
+        // A GGUF assistant can be a local file or an entry in this repository.
+        let draft = if let Some(name) = self.draft {
+            if native || Downloader::has_gguf_extension(Path::new(name)) {
+                Some(auxiliary("--draft-model", name, &cat.draft)?)
+            } else {
+                None
+            }
+        } else if native
+            && self.speculative
+            && !engram.as_ref().is_some_and(|n| Path::new(n).is_dir())
+        {
             Some(
                 cat.choose("--draft-model", &cat.draft, false, prompt)?
                     .context("Supply --draft-model <DSpark GGUF or checkpoint directory>")?,
             )
         } else if self.selector.is_none() {
-            cat.choose("--draft-model", &cat.draft, true, prompt)?
+            let drafts = cat
+                .draft
+                .iter()
+                .filter(|name| native || basename(name).to_ascii_lowercase().starts_with("dflash"))
+                .cloned()
+                .collect::<Vec<_>>();
+            cat.choose("--draft-model", &drafts, true, prompt)?
         } else {
             None
         };
@@ -1152,6 +1165,30 @@ mod tests {
         assert_eq!(cat.file_progress(PROJECTOR), "75.0%  75 B / 100 B");
         assert!(HubListing::load(&repo, Some(Path::new("snapshots/other"))).is_none());
         fs::remove_dir_all(repo)?;
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_draft_selection_requires_the_requested_file() -> Result<()> {
+        let root = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let target = "target-IQ2_S.gguf";
+        let draft = "dflash-assistant-Q4_K.gguf";
+        fs::create_dir(&root)?;
+        fs::write(root.join(target), b"")?;
+        let request = Request {
+            source: root.to_str().unwrap(),
+            selector: Some(target),
+            draft: Some(draft),
+            vision: Some("none"),
+            ..Default::default()
+        };
+        assert!(request.clone().resolve().is_err());
+        fs::write(root.join(draft), b"")?;
+        let selected = request.resolve()?.unwrap();
+        assert_eq!(selected.draft, Some(root.join(draft)));
+        assert_eq!(selected.primary, root.join(target));
+        assert_eq!(selected.paths.filenames, [root.join(target)]);
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 

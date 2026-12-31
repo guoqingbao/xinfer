@@ -133,7 +133,7 @@ fn is_iq_gguf_dtype(dtype: GgmlDType) -> bool {
 }
 
 fn keep_restored_gguf_dense(dtype: GgmlDType) -> bool {
-    is_dense_gguf_dtype(dtype) || is_iq_gguf_dtype(dtype)
+    is_dense_gguf_dtype(dtype) || is_iq_gguf_dtype(dtype) || dtype.is_extended_gguf()
 }
 
 /// Materialize a small GGUF projection once in the activation dtype. This

@@ -1,4 +1,68 @@
-# MoE expert offload
+# Expert and feed-forward weight offload
+
+## Metal GGUF disk cache
+
+On Apple silicon, set `XINFER_METAL_DISK_CACHE_MB` to the **MiB of packed
+feed-forward weights** to keep resident. Omit the variable for the normal
+resident path. Use a local SSD and keep the original GGUF files available
+and unchanged while the server runs. The loader reads their tensor ranges
+directly, including across shards.
+
+By default, `XINFER_METAL_DISK_IO=pread` uses parallel positional reads and
+disables macOS file caching on the source shards to limit duplicate storage.
+Set `XINFER_METAL_DISK_IO=mmap` to let macOS cache file pages. This can speed
+up repeated reads when the working set fits in spare RAM. The OS may evict
+those pages under memory pressure. Both modes use the same Metal slots.
+
+For Qwen4, start with a 4 GiB expert cache on a 16 GiB Mac.
+
+```bash
+XINFER_METAL_DISK_CACHE_MB=4096 xinfer \
+    --m unsloth/Qwen4-35B-A3B-GGUF --f UD-IQ1_M \
+    --mmproj none --max-model-len 4096 --max-num-seqs 1 --agent
+```
+
+Each routed layer has a share of the budget. Its least recently used slots
+are replaced on cache misses. One step must fit all experts selected by a
+single token. Prefill batches that touch more experts are grouped by expert
+and returned to their original token order before reduction. The Qwen4 PLE
+table defaults to memory mapping in this mode. Leave
+`XINFER_QWEN4_PLE_STORAGE` unset or choose `mmap` on small Macs.
+
+For dense Muse Glimmer, start with a 4 GiB budget and a short context. The
+loader maps the separate BF16 input embedding table and reads only requested
+rows. Raise the budget only if memory pressure stays low. Each streamed dense layer
+is read again on **every** step, so this can significantly slow decode.
+
+```bash
+XINFER_METAL_DISK_CACHE_MB=4096 xinfer \
+    --m ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF \
+    --f Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf \
+    --mmproj none --max-model-len 2048 --max-num-seqs 1 --prefill-chunk-size 256 --agent
+```
+
+The IQ2_S checkpoint mixes quantization types. Its 16 Q2_0 matrices stay in their original packed format, including when streamed from disk.
+
+GGUF and safetensors assistants use the same DFlash2 implementation.
+Test the target alone first. If you have room for the assistant and its
+working buffers, add
+`--draft-model dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf --num-speculative-tokens 3`
+to the Muse command. You can also pass the local GGUF paths directly to
+`--m` and `--draft-model`. For interactive Hugging Face selection, omit
+`--f` and choose the target and optional assistant from the repository.
+Use `HF_HUB_CACHE` to place the download on a volume with enough space.
+
+The budget applies separately to each GGUF checkpoint. It excludes
+attention weights, output head, shared experts, KV and
+recurrent state, staging and scratch buffers, mapped pages and optional draft
+or vision models. In disk mode KV planning respects the Metal working-set
+limit and leaves at least 1 GiB of currently available system memory outside
+the KV budget. This does not limit total process memory. Watch the startup
+summary for the number of streamed layers and the disk cache counters during
+generation. A zero budget streams all supported dense feed-forward layers.
+For MoE models a budget below the minimum returns a startup error.
+
+## CUDA host offload
 
 Run Mixture-of-Experts models whose weights do not fit in VRAM. The routed
 experts stay in pinned host RAM; each MoE layer keeps a fraction of its experts

@@ -675,9 +675,9 @@ pub struct Qwen4Ple {
 }
 
 impl Qwen4Ple {
-    fn ram_backed() -> Result<bool> {
+    fn ram_backed(disk: bool) -> Result<bool> {
         let ple_storage = std::env::var("XINFER_QWEN4_PLE_STORAGE")
-            .unwrap_or_else(|_| "ram".to_string())
+            .unwrap_or_else(|_| if disk { "mmap" } else { "ram" }.to_string())
             .to_ascii_lowercase();
         match ple_storage.as_str() {
             "mmap" => Ok(false),
@@ -799,7 +799,7 @@ impl Qwen4Ple {
         let weight_files = vb.weight_paths().ok_or_else(|| {
             candle_core::Error::wrap("PLE requires safetensors weight file paths".to_string())
         })?;
-        let ram_backed = Self::ram_backed()?;
+        let ram_backed = Self::ram_backed(false)?;
         if ram_backed {
             crate::log_info!(
                 "Loading Qwen4 PLE table into CPU RAM from safetensors; this checkpoint's FP8 table is about 20.5 GB"
@@ -909,7 +909,11 @@ impl Qwen4Ple {
         {
             candle_core::bail!("Invalid Qwen4 GGUF PLE hash layout for table [{rows}, {head_dim}]");
         }
-        let (data, ram_bytes) = if Self::ram_backed()? {
+        #[cfg(feature = "metal")]
+        let disk = vb.disk.is_some();
+        #[cfg(not(feature = "metal"))]
+        let disk = false;
+        let (data, ram_bytes) = if Self::ram_backed(disk)? {
             let start = std::time::Instant::now();
             let len = data.len();
             crate::log_info!(
