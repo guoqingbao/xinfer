@@ -16,6 +16,7 @@ pub mod moe_w2_delta;
 pub mod others;
 pub mod qwen4;
 pub mod rotary_emb;
+pub(crate) mod row_cache;
 pub mod wna16;
 use crate::utils::downloader::ModelPaths;
 use crate::utils::gguf_varbuilder::VarBuilder as QVarBuilder;

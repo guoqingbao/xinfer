@@ -69,8 +69,34 @@ use the same file layout. The loader accepts the table in the `ngram/`
 subdirectory without renaming it. Qwen4 hashes token history to select
 16 rows per token. Disk mode maps the table even if all experts fit in
 memory. Only the selected rows are decoded. The OS manages the mapped
-pages independently of the Metal expert cache. The expert budget does
-not cap host memory or total Metal allocations.
+pages independently of the Metal expert cache.
+
+### Qwen4 n-gram reuse
+
+On Metal, mapped Qwen4 GGUF tables also use the same four-way host row
+cache as DeepSeek V4.1. The default budget for Qwen4 is 32 MiB per mapped
+table, allocated on demand. Set `--ngram-cache-mib 0` for uncached lookups
+or specify a positive MiB budget. A full RAM preload is controlled by
+`XINFER_QWEN4_PLE_STORAGE=ram` and requires room for the entire table.
+
+Each lookup uses the hashed row ID within its table. For the 35B model,
+eight heads use the last two tokens and eight use the last three. Repeating
+a token pair can reuse eight rows, even with different preceding context.
+Repeating all three tokens can reuse all 16 if the rows are still cached.
+A new request can reuse these rows even when its prompt prefix differs.
+
+The CPU gathers rows in their original format into shared Metal memory.
+For Q8_0 the 16 rows occupy 2,176 bytes per token before OS page overhead.
+One Metal kernel unpacks Q8_0 or IQ4_NL directly into the activation dtype.
+Matching BF16 activations can use BF16 rows in place. A cache hit saves a
+table read. It still requires filling the shared buffer and computing the
+layer output. Long prompts with little repetition may benefit from disabling
+the row cache when the OS already has the pages in memory.
+
+The host row cache is separate from prefix KV reuse and the Metal expert
+budget. Neither budget caps total memory.
+
+### Muse Glimmer
 
 Muse Glimmer is dense. Every generated token needs every feed-forward layer,
 so each layer left on disk costs another read per token. The IQ2_S checkpoint

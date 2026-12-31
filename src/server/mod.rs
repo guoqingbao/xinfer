@@ -800,7 +800,8 @@ pub struct Args {
     #[arg(long, value_name = "PATH")]
     pub ngram: Option<String>,
 
-    /// Engram host MiB (default 20% of available RAM, -1 preloads all, 0 disables caching).
+    /// Packed n-gram cache in MiB (0 disables). DeepSeek defaults to 20% of available RAM
+    /// and accepts -1 to preload. Mapped Qwen4 GGUF on Metal defaults to 32 MiB.
     #[arg(long, value_name = "MIB", allow_negative_numbers = true, value_parser = clap::value_parser!(i64).range(-1..))]
     pub ngram_cache_mib: Option<i64>,
 
