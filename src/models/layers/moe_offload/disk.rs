@@ -360,6 +360,13 @@ impl Plan {
         if disk_layers == 0 {
             return Ok(None);
         }
+        if !moe {
+            crate::log_info!(
+                "Dense FFN weights: {} MiB resident, {} MiB streamed per forward pass",
+                kept / MIB,
+                (total - kept) / MIB
+            );
+        }
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
             .thread_name(|i| format!("gguf-read-{i}"))
@@ -898,7 +905,10 @@ mod tests {
         let dense = Dense::new(&v.pp("blk.0"), 33, 32)?.unwrap();
         dense.load(&dev)?;
         let loaded = dense.weights[2].dequantize(&dev)?.to_vec2::<f32>()?;
-        let expected = v.get_no_shape(names[2])?.dequantize(&dev)?.to_vec2::<f32>()?;
+        let expected = v
+            .get_no_shape(names[2])?
+            .dequantize(&dev)?
+            .to_vec2::<f32>()?;
         assert_eq!(loaded, expected);
         Ok(())
     }

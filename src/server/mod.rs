@@ -971,7 +971,7 @@ pub struct Args {
     pub disable_cuda_graph: bool,
 
     /// Base prefill chunk size in tokens. Rounded to 1k, clamped to 1k..32k.
-    /// Metal uses half of this value after rounding.
+    /// Metal halves the base with a 1k minimum, or accepts 256 and 512 as exact sizes.
     #[arg(long, default_value_t = crate::utils::config::DEFAULT_PREFILL_CHUNK_SIZE)]
     pub prefill_chunk_size: usize,
 

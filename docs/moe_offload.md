@@ -29,17 +29,26 @@ and returned to their original token order before reduction. The Qwen4 PLE
 table defaults to memory mapping in this mode. Leave
 `XINFER_QWEN4_PLE_STORAGE` unset or choose `mmap` on small Macs.
 
-For dense Muse Glimmer, start with a 4 GiB budget and a short context. The
-loader maps the separate BF16 input embedding table and reads only requested
-rows. Raise the budget only if memory pressure stays low. Each streamed dense layer
-is read again on **every** step, so this can significantly slow decode.
+Muse Glimmer is dense. Every generated token needs every feed-forward layer,
+so each layer left on disk costs another read per token. The IQ2_S checkpoint
+has a separate BF16 input embedding table. The loader maps it and reads only
+the rows requested by the prompt or generated tokens.
 
 ```bash
-XINFER_METAL_DISK_CACHE_MB=4096 xinfer \
+XINFER_METAL_DISK_CACHE_MB=2048 XINFER_KV_BLOCK_MULTIPLIER=1 xinfer \
     --m ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF \
     --f Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf \
-    --mmproj none --max-model-len 2048 --max-num-seqs 1 --prefill-chunk-size 256 --agent
+    --mmproj none --max-model-len 4096 --max-num-seqs 1 --prefill-chunk-size 256 --agent
 ```
+
+With one sequence, `XINFER_KV_BLOCK_MULTIPLIER=1` limits the KV pool to
+one context. For this checkpoint, 4,096 tokens of BF16 KV use 208 MiB.
+On a 16 GiB M4 the example kept 2,013 MiB of feed-forward weights on Metal
+and streamed 4,554 MiB per pass. Metal reported 6.12 GB after warmup and
+reached 6.49 GB during a WebUI tool request. Raising the budget to 4,250 MiB
+reduced reads to 2,322 MiB per pass and raised observed Metal use to 8.70 GB.
+These are measurements on one machine. Memory pressure can still interrupt
+inference below 10 GB of Metal allocations.
 
 The IQ2_S checkpoint mixes quantization types. Its 16 Q2_0 matrices stay in their original packed format, including when streamed from disk.
 
@@ -52,14 +61,20 @@ to the Muse command. You can also pass the local GGUF paths directly to
 `--f` and choose the target and optional assistant from the repository.
 Use `HF_HUB_CACHE` to place the download on a volume with enough space.
 
-The budget applies separately to each GGUF checkpoint. It excludes
+The feed-forward budget applies to the target model. It excludes
 attention weights, output head, shared experts, KV and
 recurrent state, staging and scratch buffers, mapped pages and optional draft
 or vision models. In disk mode KV planning respects the Metal working-set
 limit and leaves at least 1 GiB of currently available system memory outside
-the KV budget. This does not limit total process memory. Watch the startup
-summary for the number of streamed layers and the disk cache counters during
-generation. A zero budget streams all supported dense feed-forward layers.
+the KV budget. The warmup log shows Metal allocations including weights and
+KV at that point. Leave room for temporary buffers during real prompts and
+for macOS and the browser. A longer context, a draft model or more parallel
+sequences can increase the peak. Lower the feed-forward budget if memory
+pressure rises. Metal accepts `--prefill-chunk-size 256` or `512` to reduce
+temporary memory during prefill. Smaller chunks require more passes over the
+streamed weights.
+
+A zero budget streams all supported dense feed-forward layers.
 For MoE models a budget below the minimum returns a startup error.
 
 ## CUDA host offload

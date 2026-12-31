@@ -2294,9 +2294,15 @@ impl ModelRunner {
                 "{path}, {} MLP graphs captured",
                 if decode { CaptureScope::captured() } else { 0 }
             );
+            let allocated = self
+                .device
+                .as_metal_device()?
+                .device()
+                .current_allocated_size();
             crate::log_info!(
-                "Metal warmup complete ({path}, {:.2}s)",
-                start.elapsed().as_secs_f32()
+                "Metal warmup complete ({path}, {:.2}s), {:.2} GB allocated including weights and KV cache",
+                start.elapsed().as_secs_f32(),
+                allocated as f64 / 1e9
             );
         }
         Ok(())
