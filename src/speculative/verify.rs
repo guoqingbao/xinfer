@@ -70,7 +70,7 @@ pub fn verify_draft_greedy(
 /// Compare independently sampled target rows with deterministic proposals.
 pub(crate) fn verify_sampled_block(target: &[u32], draft: &[u32]) -> Result<MtpVerifyResult> {
     if target.len() != draft.len() + 1 {
-        candle_core::bail!("DFlash2 needs one target row per proposal plus a continuation");
+        candle_core::bail!("Verification needs one target row per proposal plus a continuation");
     }
     let accepted = target.iter().zip(draft).take_while(|(a, b)| a == b).count();
     Ok(MtpVerifyResult {
