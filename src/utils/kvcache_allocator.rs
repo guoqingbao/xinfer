@@ -62,6 +62,8 @@ pub struct GpuMemoryBudget {
     pub moe_pool_bytes: u64,
     /// Per-layer Flash split-K workspace total
     pub flash_splitk_bytes: u64,
+    /// Qwen4 QSA tiled prefill indexer workspace (fixed O(1) scratch, 0 for non-QSA models)
+    pub qsa_workspace_bytes: u64,
     /// Transient activation overhead (largest forward-pass intermediate)
     pub transient_bytes: u64,
     /// MLA prefill tensors retained per token (query absorption and attention output)
@@ -95,6 +97,12 @@ impl GpuMemoryBudget {
             parts.push(format!(
                 "SplitK {:.0}M",
                 self.flash_splitk_bytes as f64 / SIZE_IN_MB
+            ));
+        }
+        if self.qsa_workspace_bytes > 0 {
+            parts.push(format!(
+                "QSA {:.0}M",
+                self.qsa_workspace_bytes as f64 / SIZE_IN_MB
             ));
         }
         parts.push(format!(
@@ -792,6 +800,16 @@ impl KVCacheAllocator {
             0
         };
 
+        // Qwen4 QSA tiled prefill indexer scratch (CUDA): bounded O(1) workspace
+        // covering the 64 MiB fused scoring scratch plus per-chunk running top-k
+        // buffers (~32 MiB at 8192-token chunks) and 4 MiB gathered K-chunk.
+        let qsa_workspace_bytes: u64 = if cfg!(feature = "cuda") && self.qsa_bytes_per_block > 0 {
+            (crate::models::layers::qwen4::qsa_attention::MAX_QSA_SCORE_SCRATCH_BYTES as u64)
+                .saturating_add(48 * 1024 * 1024)
+        } else {
+            0
+        };
+
         // Transient activation overhead: largest intermediate tensor during forward pass.
         // Approximately 2 × prefill_chunk_size × hidden_size × dtype_size (for gate+up projections).
         let transient_bytes =
@@ -816,6 +834,7 @@ impl KVCacheAllocator {
             + cutlass_bytes
             + moe_pool_bytes
             + flash_splitk_bytes
+            + qsa_workspace_bytes
             + transient_bytes
             + mla_attention_bytes;
         let total_bytes = total_bytes.max(MIN_ACTIVATION_RESERVE_BYTES);
@@ -825,6 +844,7 @@ impl KVCacheAllocator {
             cutlass_bytes,
             moe_pool_bytes,
             flash_splitk_bytes,
+            qsa_workspace_bytes,
             transient_bytes,
             mla_attention_bytes_per_token,
             total_bytes,
@@ -838,6 +858,7 @@ impl KVCacheAllocator {
             .flashinfer_bytes
             .saturating_add(workspace.cutlass_bytes)
             .saturating_add(workspace.flash_splitk_bytes)
+            .saturating_add(workspace.qsa_workspace_bytes)
             .saturating_add(MIN_ACTIVATION_RESERVE_BYTES)
     }
 
