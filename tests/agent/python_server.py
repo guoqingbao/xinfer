@@ -281,6 +281,12 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(argv, original)
         self.assertEqual(worker(b'ready\n"stop"\n'), (login, None))
 
+    def test_server_help(self):
+        with patch("sys.stdout", new_callable=io.StringIO) as output, self.assertRaises(SystemExit) as exit_info:
+            server.parse_args(["--help"])
+        self.assertEqual(exit_info.exception.code, 0)
+        self.assertIn("20% of available RAM", " ".join(output.getvalue().split()))
+
     def test_engram_host_budget(self):
         for mib in (-1, 0, 8192):
             self.assertEqual(server.parse_args(["--m", str(self.model), "--ngram-cache-mib", str(mib)]).ngram_cache_mib, mib)
