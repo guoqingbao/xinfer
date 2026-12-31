@@ -1,5 +1,7 @@
-//! File-backed feed-forward weights on Apple Silicon. Only packed bytes cross
-//! the disk boundary. All copies and consumers use Candle's same Metal queue.
+//! File-backed feed-forward weights on Apple silicon. Only packed bytes cross
+//! the disk boundary. GPU uploads and consumers share Candle's Metal queue.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod arm;
 use crate::utils::gguf_varbuilder::VarBuilder;
 use candle_core::{
     quantized::{metal::QMetalStorage, GgmlDType, QStorage, QTensor},
@@ -177,6 +179,8 @@ struct Traffic {
     bytes: u64,
 }
 struct Reader {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    arm_decode: bool,
     pool: rayon::ThreadPool,
     traffic: Mutex<Traffic>,
 }
@@ -192,7 +196,7 @@ impl Reader {
     fn upload(&self, dev: &Device, ops: &[Copy<'_>], hits: usize, misses: usize) -> Result<()> {
         let metal = dev.as_metal_device()?;
         let mut traffic = self.traffic.lock();
-        let before = traffic.hits + traffic.misses;
+        let mut bytes = 0;
         let mut pending = ops;
         while !pending.is_empty() {
             let mut size = 0;
@@ -242,19 +246,27 @@ impl Reader {
             }
             blit.end_encoding();
             traffic.pending += size;
-            traffic.bytes += size as u64;
+            bytes += size as u64;
         }
-        traffic.hits += hits as u64;
-        traffic.misses += misses as u64;
-        if before.leading_zeros() != (traffic.hits + traffic.misses).leading_zeros() {
+        traffic.record(bytes, hits, misses);
+        Ok(())
+    }
+}
+
+impl Traffic {
+    fn record(&mut self, bytes: u64, hits: usize, misses: usize) {
+        let before = self.hits + self.misses;
+        self.bytes += bytes;
+        self.hits += hits as u64;
+        self.misses += misses as u64;
+        if before.leading_zeros() != (self.hits + self.misses).leading_zeros() {
             crate::log_info!(
                 "Metal GGUF disk cache: {} hits, {} misses, {} MiB read",
-                traffic.hits,
-                traffic.misses,
-                traffic.bytes / MIB as u64
+                self.hits,
+                self.misses,
+                self.bytes / MIB as u64
             );
         }
-        Ok(())
     }
 }
 
@@ -367,8 +379,12 @@ impl Plan {
                 (total - kept) / MIB
             );
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let workers = if moe { 0 } else { arm::workers(&layers) };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let workers = 0;
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
+            .num_threads(workers.max(4))
             .thread_name(|i| format!("gguf-read-{i}"))
             .build()
             .map_err(candle_core::Error::wrap)?;
@@ -376,6 +392,8 @@ impl Plan {
             uploaded: Default::default(),
             layers,
             reader: Arc::new(Reader {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                arm_decode: workers > 0,
                 pool,
                 traffic: Default::default(),
             }),

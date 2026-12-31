@@ -14,6 +14,19 @@ Set `XINFER_METAL_DISK_IO=mmap` to let macOS cache file pages. This can speed
 up repeated reads when the working set fits in spare RAM. The OS may evict
 those pages under memory pressure. Both modes use the same Metal slots.
 
+On Apple silicon, xInfer automatically uses up to eight CPU workers for
+single-token decode on large, disk-backed dense SiLU layers. This avoids
+copying an entire layer into Metal buffers for one vector. The CPU reads
+packed rows directly and returns the output vector to Metal. No additional
+flag is needed.
+
+The current threshold is 64 MiB of packed weights per layer and at least
+four available CPU threads. Gate, up and down must all use supported formats
+(`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q2_K` or `Q3_K`).
+The startup log reports eligible layers and worker count. Prefill, batches,
+resident layers, routed experts, clipped activations and layers with active
+LoRA adapters continue to use Metal.
+
 For Qwen4, start with a 4 GiB expert cache on a 16 GiB Mac.
 
 ```bash

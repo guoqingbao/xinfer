@@ -772,6 +772,17 @@ impl MLP {
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "metal")]
         if let Some(disk) = &self.disk {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if self.swiglu_limit <= 0.
+                && matches!(self.activation, Activation::Silu)
+                && !self
+                    .lora
+                    .is_some_and(|sites| sites.iter().any(|s| s.selected()))
+            {
+                if let Some(out) = disk.try_decode(xs)? {
+                    return Ok(out);
+                }
+            }
             disk.load(xs.device())?;
         }
         // Fused SiLU-and-mul on the packed gate/up projection.  The packed
