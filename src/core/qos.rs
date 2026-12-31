@@ -188,7 +188,10 @@ impl HardwareFingerprint {
             // Idempotent: initializes the driver for processes that have not
             // touched CUDA yet (the tests). The engine process is already
             // initialized by candle.
-            let _ = lib().cuInit(0).result();
+            if let Err(e) = lib().cuInit(0).result() {
+                crate::log_error!("cuInit(0): {e}");
+                return None;
+            }
             let mut name = [0i8; 100];
             if lib()
                 .cuDeviceGetName(name.as_mut_ptr(), name.len() as i32, ordinal as i32)
@@ -493,6 +496,52 @@ pub fn format_pd_line(seq_id: usize, stats: &PdSeqStats) -> Option<String> {
             stats.local_cached_tokens,
         )),
         PdServed::NotPd => None,
+    }
+}
+
+#[cfg(test)]
+mod pd_tests {
+    use super::*;
+
+    #[test]
+    fn format_pd_line_transferred() {
+        let stats = PdSeqStats {
+            served: PdServed::Transferred,
+            prefiller_url: Some("tcp://127.0.0.1:7711".to_string()),
+            route_reason: "round_robin".to_string(),
+            dispatch_ms: 982,
+            prefill_ms: 14310,
+            transfer_ms: 1316,
+            kv_bytes: 291504128,
+            gdn_bytes: 52690944,
+            ..Default::default()
+        };
+        let line = format_pd_line(4, &stats).unwrap();
+        assert!(line.contains("prefiller=tcp://127.0.0.1:7711"));
+        assert!(line.contains("reason=round_robin"));
+        assert!(line.contains("dispatch=982ms"));
+        assert!(line.contains("prefill=14310ms"));
+        assert!(line.contains("transfer=1316ms"));
+        assert!(line.contains("kv=291504128B"));
+        assert!(line.contains("gdn=52690944B"));
+    }
+
+    #[test]
+    fn format_pd_line_served_local() {
+        let stats = PdSeqStats {
+            served: PdServed::ServedLocal,
+            local_cached_tokens: 512,
+            ..Default::default()
+        };
+        let line = format_pd_line(7, &stats).unwrap();
+        assert!(line.contains("served from D front-end cache"));
+        assert!(line.contains("512 cached tokens"));
+    }
+
+    #[test]
+    fn format_pd_line_not_pd_returns_none() {
+        let stats = PdSeqStats::default();
+        assert!(format_pd_line(1, &stats).is_none());
     }
 }
 
@@ -1039,7 +1088,7 @@ mod tests {
         // Simulate 100 steps of ITL within SLO (30ms < 50ms SLO).
         for _ in 0..100 {
             ctl.record_step(30.0);
-            let _ = ctl.plan(&running, &b);
+            ctl.plan(&running, &b);
         }
         assert!(ctl.suppress() < 0.1, "ITL within SLO must NOT drive suppress, got {}", ctl.suppress());
         let plan = ctl.plan(&running, &b);
@@ -1058,7 +1107,7 @@ mod tests {
         // Drive ITL way over SLO for 1000 steps.
         for _ in 0..1000 {
             ctl.record_step(500.0); // 500ms ITL vs 10ms SLO
-            let _ = ctl.plan(&running, &b);
+            ctl.plan(&running, &b);
         }
         assert!(ctl.suppress() <= 1.0, "suppress must not exceed 1.0");
         assert!(ctl.suppress() >= 0.9, "sustained violation must drive suppress near 1.0");
@@ -1074,14 +1123,14 @@ mod tests {
         // Drive suppress up.
         for _ in 0..100 {
             ctl.record_step(200.0);
-            let _ = ctl.plan(&running, &b);
+            ctl.plan(&running, &b);
         }
         assert!(ctl.suppress() > 0.5);
 
         // Now drive ITL well below SLO. Suppress should decrease.
         for _ in 0..200 {
             ctl.record_step(10.0);
-            let _ = ctl.plan(&running, &b);
+            ctl.plan(&running, &b);
         }
         assert!(ctl.suppress() < 0.2, "suppress must recover when ITL drops below SLO, got {}", ctl.suppress());
     }

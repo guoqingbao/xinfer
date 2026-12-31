@@ -72,9 +72,17 @@ pub struct Sequence {
     /// The QoS class assigned at admission (Latency or Throughput).
     #[serde(default)]
     pub qos_class: crate::core::qos::QosClass,
-    /// Per-sequence PD routing + transfer stats (only populated on PD nodes).
+    /// The PD routing + transfer stats (the `None` when PD was not in play).
     #[serde(default)]
     pub pd_stats: Option<crate::core::qos::PdSeqStats>,
+    /// The awareness-gate NACK retries (the re-dispatch cap: beyond it the D
+    /// serves the seq locally).
+    #[serde(default)]
+    pub pd_nack_retries: u32,
+    /// The epoch-ms when this seq first entered the dispatch queue (the
+    /// bounded queue age; 0 = not queued).
+    #[serde(default)]
+    pub pd_queue_since_ms: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -220,6 +228,8 @@ impl Sequence {
             sched_stats: Default::default(),
             qos_class: Default::default(),
             pd_stats: None,
+            pd_nack_retries: 0,
+            pd_queue_since_ms: 0,
         }
     }
 

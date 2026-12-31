@@ -110,6 +110,143 @@ pub fn stream_as_reasoning_content() -> bool {
     })
 }
 
+pub fn pd_debug() -> bool {
+    static PD_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PD_DEBUG.get_or_init(|| {
+        env::var("XINFER_PD_DEBUG")
+            .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
+pub fn disagpd_debug() -> bool {
+    static DISAGPD_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISAGPD_DEBUG.get_or_init(|| {
+        env::var("XINFER_DISAGPD_DEBUG")
+            .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
+pub fn pd_ship_threshold() -> usize {
+    static PD_SHIP_THRESHOLD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PD_SHIP_THRESHOLD.get_or_init(|| {
+        env::var("XINFER_PD_SHIP_THRESHOLD")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+pub fn pd_max_local_prefill_tokens() -> usize {
+    static PD_MAX_LOCAL_PREFILL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PD_MAX_LOCAL_PREFILL.get_or_init(|| {
+        env::var("XINFER_PD_MAX_LOCAL_PREFILL_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4096)
+    })
+}
+
+pub fn pd_probe_timeout_ms() -> u64 {
+    static PD_PROBE_TIMEOUT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PD_PROBE_TIMEOUT.get_or_init(|| {
+        env::var("XINFER_PD_PROBE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(500)
+    })
+}
+
+/// The ETA ceiling (ms) for a prefiller to be "ready for the next request":
+/// the next-most-ready ranking (`remaining_tokens / prefill_tps` must fit under
+/// it). Static this pass; the SLO-derived budget is the follow-up.
+pub fn pd_ready_threshold_ms() -> u64 {
+    static PD_READY_THRESHOLD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PD_READY_THRESHOLD.get_or_init(|| {
+        env::var("XINFER_PD_READY_THRESHOLD_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(5000)
+    })
+}
+
+/// The per-decision probe wait (ms): dispatch runs under the D's engine write
+/// lock, so this (not the 500 ms liveness budget) bounds the decision. A peer
+/// that has not answered by then is excluded from THIS decision only.
+pub fn pd_dispatch_probe_ms() -> u64 {
+    static PD_DISPATCH_PROBE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PD_DISPATCH_PROBE.get_or_init(|| {
+        env::var("XINFER_PD_DISPATCH_PROBE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(150)
+    })
+}
+
+/// The P's hold window (ms) for a state package (`needs_state` prefill that
+/// has not received its package yet): after it, the P NACKs and the D re-dispatches.
+pub fn pd_state_gate_ms() -> u64 {
+    static PD_STATE_GATE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PD_STATE_GATE.get_or_init(|| {
+        env::var("XINFER_PD_STATE_GATE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2000)
+    })
+}
+
+/// The east-west ship gain: a peer's residence must be at least
+/// `r_target * gain` for the D to relay the holder's package to the target
+/// (the ship cost must beat the prefill it saves).
+pub fn pd_ew_gain() -> f32 {
+    static PD_EW_GAIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *PD_EW_GAIN.get_or_init(|| {
+        env::var("XINFER_PD_EW_GAIN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2.0)
+    })
+}
+
+/// The bound (ms) on waiting for the east-west relay package (holder -> D ->
+/// target): exceeded degrades to a no-ship dispatch to the target (`ew_miss`).
+pub fn pd_ship_wait_ms() -> u64 {
+    static PD_SHIP_WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PD_SHIP_WAIT.get_or_init(|| {
+        env::var("XINFER_PD_SHIP_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(500)
+    })
+}
+
+/// The re-dispatch cap after a P NACK (the state gate timed out / the package
+/// was lost): beyond it the D serves locally (if it fits) or fails the seq.
+/// The bounded queue age (ms): a `Queue` decision re-probes each admission
+/// tick; after this age the D serves the seq LOCALLY regardless of the local
+/// budget (the budget is a preference, not a liveness invariant - an
+/// unsatisfiable request must not spin forever).
+pub fn pd_queue_max_ms() -> u64 {
+    static PD_QUEUE_MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PD_QUEUE_MAX.get_or_init(|| {
+        env::var("XINFER_PD_QUEUE_MAX_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(30000)
+    })
+}
+
+pub fn pd_nack_retries() -> u32 {
+    static PD_NACK_RETRIES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PD_NACK_RETRIES.get_or_init(|| {
+        env::var("XINFER_PD_NACK_RETRIES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(3)
+    })
+}
+
 pub fn mamba_snapshot_block_stride_blocks(default: usize) -> usize {
     let default = default.max(1);
     let Ok(raw) = env::var(MAMBA_SNAPSHOT_BLOCK_STRIDE_ENV) else {

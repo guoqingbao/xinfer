@@ -15,6 +15,7 @@ use super::{
     Usage, UsageQuery,
 };
 use crate::core::engine::LLMEngine;
+use crate::core::qos::SeqStats;
 
 use crate::server::parser::{BufferedFinalizeResult, StreamResult, StreamToolParser, TextChannel};
 use crate::tools::helpers::{
@@ -1194,7 +1195,7 @@ pub async fn chat_completion(
                             let actual = prompt_length.saturating_sub(cached);
                             let gain_start = engine.scheduler.take_qos_gain_at_admission(current_seq_id);
                             let policy = engine.scheduler.policy();
-                            let stats = crate::core::qos::SeqStats {
+                            let stats = SeqStats {
                                 prompt_tokens_total: prompt_length,
                                 prompt_tokens_cached: cached,
                                 prompt_tokens_actual: actual,
@@ -1514,7 +1515,7 @@ pub async fn chat_completion(
                 let mut e = data.engine.write();
                 let cached = e.get_num_cached_tokens_for_seq(output.seq_id).unwrap_or(0);
                 let actual = output.prompt_length.saturating_sub(cached);
-                let stats = crate::core::qos::SeqStats {
+                let stats = SeqStats {
                     prompt_tokens_total: output.prompt_length,
                     prompt_tokens_cached: cached,
                     prompt_tokens_actual: actual,
@@ -1524,6 +1525,8 @@ pub async fn chat_completion(
                     decode_tokens: output.decoded_length,
                     decode_time_s,
                     decode_tps: if decode_time_s > 0.0 { output.decoded_length as f64 / decode_time_s } else { 0.0 },
+                    pd_line: e.scheduler.get_pd_line_for_seq(output.seq_id).unwrap_or_default(),
+                    pd_stats: e.scheduler.get_pd_stats_for_seq(output.seq_id),
                     ..Default::default()
                 };
                 e.metrics.push(stats.clone());

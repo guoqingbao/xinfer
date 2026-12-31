@@ -11,6 +11,8 @@ use crate::models::qwen3_5_mtp::Qwen3_5MtpHead;
 use crate::server::EmbeddingStrategy;
 use crate::speculative::mtp::MtpHead;
 use crate::transfer::Transfer;
+use crate::transfer::{swap::SwapState, DispatchDecision, GdnStateRef, ShipInstruction, ShipSource, gdn_range_blobs_to_cpu};
+use crate::utils::env::{disagpd_debug, pd_debug, pd_ship_wait_ms};
 #[cfg(all(feature = "cuda", feature = "graph"))]
 use crate::utils::graph::{
     planned_graph_capture_batches, CudaGraphFn, CudaGraphWrapper, GraphCapturer, ModelFn,
@@ -303,6 +305,18 @@ pub struct CpuTqLayerCache {
     pub v_quant: Tensor,
 }
 
+/// The ship-instruction outcome (`ModelRunner::execute_ship`).
+enum ShipOutcome {
+    /// The package shipped (the target is `needs_state`).
+    Shipped,
+    /// The north-south package was impossible at execution (the D's cache
+    /// evicted the blocks after the decision - the ship race): the target
+    /// prefills its own delta.
+    MissNs,
+    /// The east-west relay is not wired (degrades to the target's own delta).
+    MissEw,
+}
+
 pub struct ModelRunner {
     pub(crate) lora: Option<crate::core::lora::Catalog>,
     pub(crate) model: Model,
@@ -323,6 +337,10 @@ pub struct ModelRunner {
     restored_prefix_sequences: RwLock<HashSet<usize>>,
     guided_decoding: GuidedDecoding,
     transfer: Option<Arc<Transfer>>,
+    /// The multi-prefiller pool (the D-side router over N prefiller peers). Present only
+    /// when the D is configured with more than one prefiller endpoint; the single-P case
+    /// uses `transfer` directly.
+    prefiller_pool: Option<Arc<crate::transfer::PrefillerPool>>,
     is_first_rank: bool,
     pub(crate) warming_up: bool,
     pub(crate) model_type: ModelType,
@@ -463,6 +481,7 @@ impl ModelRunner {
         device: Device,
         reporter: Arc<RwLock<Box<dyn ProgressLike>>>,
         transfer: Option<Arc<Transfer>>,
+        prefiller_pool: Option<Arc<crate::transfer::PrefillerPool>>,
         llg_factory: Option<Arc<ParserFactory>>,
         stream: Option<LocalStream>,
     ) -> Result<Self> {
@@ -1040,6 +1059,7 @@ impl ModelRunner {
             restored_prefix_sequences: RwLock::new(HashSet::new()),
             guided_decoding: GuidedDecoding::new(llg_factory),
             transfer,
+            prefiller_pool,
             is_first_rank: comm.rank() == 0,
             warming_up: false,
             model_type,
@@ -1145,6 +1165,280 @@ impl ModelRunner {
             Model::Qwen4(model) => model.capture_mamba_prefix_state(seq_id, hash, preserve),
             Model::Qwen3VL(model) => model.capture_mamba_prefix_state(seq_id, hash, preserve),
             _ => return Ok(true),
+        }
+    }
+
+    /// The GDN state pool base tensors (layer-major conv + rec). The empty vec
+    /// when the model has no GDN layers.
+    pub fn gdn_pool_bases(&self) -> Vec<candle_core::Tensor> {
+        match &self.model {
+            Model::Qwen3_5(model) => model.gdn_pool_bases(),
+            Model::Qwen3_5MoE(model) => model.gdn_pool_bases(),
+            Model::Qwen4(model) => model.gdn_pool_bases(),
+            Model::Qwen3VL(model) => model.gdn_pool_bases(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The per-seq GDN state byte ranges into the `gdn_pool_bases` pools.
+    pub fn gdn_pool_ranges(&self, seq_id: usize) -> Vec<attention_rs::GdnPoolRange> {
+        match &self.model {
+            Model::Qwen3_5(model) => model.gdn_pool_ranges(seq_id),
+            Model::Qwen3_5MoE(model) => model.gdn_pool_ranges(seq_id),
+            Model::Qwen4(model) => model.gdn_pool_ranges(seq_id),
+            Model::Qwen3VL(model) => model.gdn_pool_ranges(seq_id),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The seq's MambaCache slot index (the P-side, for the `GdnStateRef.slot`).
+    /// The `None` when the model has no GDN layers or the seq has no slot.
+    pub fn gdn_slot_for_seq(&self, seq_id: usize) -> Result<Option<usize>> {
+        match &self.model {
+            Model::Qwen3_5(model) => {
+                let slots = model.get_mamba_slots_for_sequences(&[seq_id])?;
+                Ok(slots.into_iter().next())
+            }
+            Model::Qwen3_5MoE(model) => {
+                let slots = model.get_mamba_slots_for_sequences(&[seq_id])?;
+                Ok(slots.into_iter().next())
+            }
+            Model::Qwen4(model) => {
+                let slots = model.get_mamba_slots_for_sequences(&[seq_id])?;
+                Ok(slots.into_iter().next())
+            }
+            Model::Qwen3VL(model) => {
+                let slots = model.get_mamba_slots_for_sequences(&[seq_id])?;
+                Ok(slots.and_then(|v| v.into_iter().next()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Write received GDN state bytes into the local pool at the seq's slot.
+    pub fn gdn_write_slot_bytes(
+        &self,
+        seq_id: usize,
+        range_bytes: &[Vec<u8>],
+    ) -> Result<()> {
+        match &self.model {
+            Model::Qwen3_5(model) => model.gdn_write_slot_bytes(seq_id, range_bytes),
+            Model::Qwen3_5MoE(model) => model.gdn_write_slot_bytes(seq_id, range_bytes),
+            Model::Qwen4(model) => model.gdn_write_slot_bytes(seq_id, range_bytes),
+            Model::Qwen3VL(model) => model.gdn_write_slot_bytes(seq_id, range_bytes),
+            _ => Ok(()),
+        }
+    }
+
+    /// Write received GDN state blobs into the seq's local pool slot.
+    pub fn gdn_write_slot_blobs(
+        &self,
+        seq_id: usize,
+        blobs: &[crate::transfer::KvTensorBlob],
+    ) -> Result<()> {
+        match &self.model {
+            Model::Qwen3_5(model) => model.gdn_write_slot_blobs(seq_id, blobs),
+            Model::Qwen3_5MoE(model) => model.gdn_write_slot_blobs(seq_id, blobs),
+            Model::Qwen4(model) => model.gdn_write_slot_blobs(seq_id, blobs),
+            Model::Qwen3VL(model) => model.gdn_write_slot_blobs(seq_id, blobs),
+            _ => Ok(()),
+        }
+    }
+
+    /// Ensure the seq has a Mamba/GDN slot on THIS side (allocate-if-missing).
+    pub fn apply_shipped_gdn(
+        &self,
+        seq_id: usize,
+        gdn_blobs: &[crate::transfer::KvTensorBlob],
+    ) -> Result<bool> {
+        if self.gdn_pool_bases().is_empty() || gdn_blobs.is_empty() {
+            return Ok(true);
+        }
+        self.ensure_gdn_slot(seq_id)?;
+        self.gdn_write_slot_blobs(seq_id, gdn_blobs)?;
+        Ok(true)
+    }
+
+    /// Apply the decoder's shipped state: KV blobs into this prefiller's KV cache
+    /// + GDN blobs into its Mamba slot. The prefill then continues from the shipped state.
+    /// Apply the shipped state package to the seq (the absorb): the KV rows
+    /// land in the seq's ALLOCATED blocks at the package's boundary
+    /// (`delta_start / block_size` - the receiver's own cache holds
+    /// `[0, delta_start)`), and the GDN state (wholesale at the package
+    /// boundary) overwrites the seq's slot.
+    pub fn apply_shipped_state(
+        &self,
+        seq: &Sequence,
+        delta_start: usize,
+        d_block_ids: &[u32],
+        kv_blobs: &[crate::transfer::KvTensorBlob],
+        gdn_blobs: &[crate::transfer::KvTensorBlob],
+    ) -> Result<bool> {
+        if self.gdn_pool_bases().is_empty() {
+            // Non-hybrid: no GDN to apply.
+        } else if gdn_blobs.is_empty() {
+            candle_core::bail!("seq {} is hybrid but ShipState carried 0 GDN blobs", seq.id);
+        } else {
+            self.gdn_write_slot_blobs(seq.id, gdn_blobs)?;
+        }
+        if !kv_blobs.is_empty() {
+            let guard = self.get_kv_cache();
+            let pairs = guard.as_pairs().ok_or_else(|| {
+                candle_core::Error::Msg("shipped-state KV apply needs the KV pairs".into())
+            })?;
+            // The blob rows are the package's block order (row j = the
+            // j-th shipped block = prompt position `offset + j`); the
+            // destination is the seq's allocated block at that position.
+            // (`swap_blocks` maps src-row -> dst-block: the keys are ROW
+            // indices, not the sender's physical block ids.)
+            let offset = delta_start / seq.block_size.max(1);
+            let mapping: std::collections::HashMap<usize, usize> = (0..d_block_ids.len())
+                .filter_map(|j| seq.block_table.get(offset + j).map(|&p_id| (j, p_id as usize)))
+                .collect();
+            if mapping.is_empty() && !d_block_ids.is_empty() {
+                candle_core::bail!(
+                    "seq {} shipped-state apply: no allocated blocks at the package boundary ({})",
+                    seq.id, offset
+                );
+            }
+            for (i, blob) in kv_blobs.iter().enumerate() {
+                if i >= pairs.len() {
+                    break;
+                }
+                let t = blob.to_cpu_tensor()?.to_device(pairs[i].0.device())?;
+                attention_rs::cache::swap_blocks(&t, &pairs[i].0, &mapping)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// The package requeue (the pending hold / the gate service).
+    pub fn requeue_shipped_state(&self, seq_id: usize, pkg: &SwapState) -> Result<bool> {
+        if let Some(transfer) = &self.transfer {
+            transfer.requeue_shipped_state(seq_id, pkg);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// The east-west leg-1 data build (the P runner): the holder's cached
+    /// prefix package (the KV blobs over the master-supplied block ids + the
+    /// GDN state restored from the prefix store into a scratch slot), shipped
+    /// to the D on the PD channel as `ShipState` (the D re-slices it for the
+    /// target prefiller). `Ok(false)`: the state is not shippable here (the
+    /// GDN snapshot is missing, or the KV cache has no pairs).
+    pub fn ship_prefix_state(
+        &self,
+        seq_id: usize,
+        cached_blocks: &[u32],
+        prefix_len: usize,
+        prefix_hash: u64,
+    ) -> Result<bool> {
+        let Some(transfer) = &self.transfer else {
+            return Ok(false);
+        };
+        if !transfer.is_server() {
+            return Ok(false);
+        }
+        if cached_blocks.is_empty() {
+            return Ok(false);
+        }
+        // The KV blobs (the holder's cached blocks, the full [0..prefix_len)
+        // range - the D re-slices for the target's `delta_start`).
+        let guard = self.get_kv_cache();
+        let pairs = guard.as_pairs().ok_or_else(|| {
+            candle_core::Error::Msg("ship-prefix-state blobs need the KV pairs".into())
+        })?;
+        let mapping: std::collections::HashMap<usize, usize> = cached_blocks
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| (b as usize, i))
+            .collect();
+        let num_blocks = cached_blocks.len();
+        let mut kv_blobs = Vec::new();
+        for (k, v) in pairs.iter() {
+            let k_cpu = crate::transfer::copy_blocks_to_cpu(k, &mapping, num_blocks)?;
+            let v_cpu = crate::transfer::copy_blocks_to_cpu(v, &mapping, num_blocks)?;
+            kv_blobs.push(crate::transfer::cpu_tensor_to_blob(&k_cpu)?);
+            kv_blobs.push(crate::transfer::cpu_tensor_to_blob(&v_cpu)?);
+        }
+        // The GDN state (the hybrid case): restore the cached prefix state
+        // into a scratch slot, then export its range blobs.
+        let gdn_blobs = if self.gdn_pool_bases().is_empty() {
+            Vec::new()
+        } else {
+            self.ensure_gdn_slot(seq_id)?;
+            if !self.restore_mamba_prefix_state(seq_id, prefix_hash)? {
+                crate::log_warn!(
+                    "ship_prefix_state: seq {} missing the mamba prefix snapshot (hash {})",
+                    seq_id, prefix_hash
+                );
+                return Ok(false);
+            }
+            let ranges = self.gdn_pool_ranges(seq_id);
+            let slot = self.gdn_slot_for_seq(seq_id)?.ok_or_else(|| {
+                candle_core::Error::Msg(format!("seq {seq_id} is hybrid but has no Mamba slot"))
+            })?;
+            gdn_range_blobs_to_cpu(
+                &GdnStateRef { slot, ranges },
+                &self.gdn_pool_bases(),
+            )?
+        };
+        if pd_debug() {
+            crate::log_info!(
+                "[disag-pd] P shipstate (east-west source): seq={} prefix_len={} blocks={} kv_blobs={} gdn_blobs={}",
+                seq_id, prefix_len, cached_blocks.len(), kv_blobs.len(), gdn_blobs.len(),
+            );
+        }
+        transfer.ship_state(
+            seq_id,
+            &SwapState::new(0, cached_blocks.to_vec(), kv_blobs, gdn_blobs, prefix_hash, prefix_len),
+        )?;
+        Ok(true)
+    }
+
+    /// The awareness-gate NACK (the P runner -> the D on the PD channel): the
+    /// `needs_state` prefill never received its package in time.
+    pub fn send_prefill_nack(&self, seq_id: usize) -> Result<bool> {
+        let Some(transfer) = &self.transfer else {
+            return Ok(false);
+        };
+        transfer.send_prefill_nack(seq_id as u64)
+    }
+
+    /// Retrieve the decoder's shipped state for a sequence (the ShipState absorb path).
+    pub fn take_shipped_state_for_prefix(
+        &self,
+        seq_id: usize,
+    ) -> Result<Option<SwapState>> {
+        if let Some(transfer) = &self.transfer {
+            Ok(transfer.take_shipped_state(seq_id))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Ensure the seq has a Mamba/GDN slot on THIS side (allocate-if-missing).
+    pub fn ensure_gdn_slot(&self, seq_id: usize) -> Result<()> {
+        match &self.model {
+            Model::Qwen3_5(model) => {
+                model.ensure_mamba_slots_for_sequences(&[seq_id])?;
+                Ok(())
+            }
+            Model::Qwen3_5MoE(model) => {
+                model.ensure_mamba_slots_for_sequences(&[seq_id])?;
+                Ok(())
+            }
+            Model::Qwen4(model) => {
+                model.ensure_mamba_slots_for_sequences(&[seq_id])?;
+                Ok(())
+            }
+            Model::Qwen3VL(model) => {
+                model.ensure_mamba_slots_for_sequences(&[seq_id])?;
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -2490,20 +2784,312 @@ impl ModelRunner {
         Ok(true)
     }
 
-    pub fn transfer_prefill(&self, seq: &Sequence) -> Result<bool> {
-        if let Some(transfer) = &self.transfer {
-            if !transfer.is_client() {
-                candle_core::bail!(
-                    "PD server does not support prefill transfer, call this in the client!"
-                )
+    /// The PD transfer handle (the probe answer path reads it).
+    pub fn transfer(&self) -> Option<&Arc<Transfer>> {
+        self.transfer.as_ref()
+    }
+
+    /// Set this side's registration info before sending.
+    pub fn set_register_info(&self, model_sig: crate::transfer::ModelSignature) {
+        if let Some(t) = &self.transfer {
+            let reg_info = t.build_register_info(model_sig.clone());
+            t.set_register_info(reg_info);
+        }
+        if let Some(pool) = &self.prefiller_pool {
+            for peer in pool.peers() {
+                let reg_info = peer.build_register_info(model_sig.clone());
+                peer.set_register_info(reg_info);
             }
-            transfer.transfer_prefill(seq)
-        } else {
-            candle_core::bail!("KV Cache transfer engine is not initialized!")
         }
     }
 
-    pub fn try_receive_prefill(&self, available_tokens: usize) -> Result<(bool, Option<Sequence>)> {
+    /// Send this side's registration to the peer(s).
+    pub fn send_register(&self) -> Result<()> {
+        if let Some(t) = &self.transfer { t.send_register()?; }
+        if let Some(pool) = &self.prefiller_pool {
+            for peer in pool.peers() { peer.send_register()?; }
+        }
+        Ok(())
+    }
+
+    /// The prefill dispatch (the D-side of the PD FSM). The pool path runs the
+    /// instant dispatch decision (`PrefillerPool::dispatch`: the fresh probe
+    /// round + the residence/load weighing) and executes its ship instruction
+    /// (the state package BEFORE the request - the awareness gate's ordering).
+    /// The 1:1 path keeps the master's pre-computed `ship` flag (legacy).
+    pub fn transfer_prefill(
+        &self,
+        seq: &Sequence,
+        d_cached_blocks: &[u32],
+        ship: bool,
+        d_cached_tokens: usize,
+    ) -> Result<crate::runner::TransferPrefillResult> {
+        if let Some(pool) = &self.prefiller_pool {
+            if pool.is_empty() {
+                candle_core::bail!("PD prefiller pool is empty");
+            }
+            // The instant dispatch FSM (the fresh bounded probe round happens
+            // inside `dispatch`; the decision consumes only this round's values).
+            let decision = pool.dispatch(seq.id, &seq.token_ids, seq.len(), d_cached_tokens);
+            match decision {
+                DispatchDecision::Local { reason } => {
+                    return Ok(crate::runner::TransferPrefillResult {
+                        success: true,
+                        route: None,
+                        local: true,
+                        queued: false,
+                        reason: reason.to_string(),
+                    });
+                }
+                DispatchDecision::Queue { reason } => {
+                    return Ok(crate::runner::TransferPrefillResult {
+                        success: false,
+                        route: None,
+                        local: false,
+                        queued: true,
+                        reason: reason.to_string(),
+                    });
+                }
+                DispatchDecision::Target { peer, reason, ship } => {
+                    let mut reason = reason;
+                    let mut needs_state = false;
+                    if let Some(instr) = ship {
+                        match self.execute_ship(pool, seq, peer, d_cached_blocks, instr)? {
+                            ShipOutcome::Shipped => needs_state = true,
+                            ShipOutcome::MissNs => reason = "ship_miss_degrade",
+                            ShipOutcome::MissEw => reason = "ew_miss",
+                        }
+                    }
+                    let url = pool.peer(peer).url().unwrap_or_default();
+                    let ok = pool.peer(peer).transfer_prefill(seq, needs_state, d_cached_tokens)?;
+                    let reason_str = reason.to_string();
+                    return Ok(crate::runner::TransferPrefillResult {
+                        success: ok,
+                        route: Some((peer, reason_str.clone(), url)),
+                        local: false,
+                        queued: false,
+                        reason: reason_str,
+                    });
+                }
+            }
+        }
+        if let Some(transfer) = &self.transfer {
+            if !transfer.is_client() {
+                candle_core::bail!("PD server does not support prefill transfer, call this in the client!")
+            }
+            if ship {
+                let (d_block_ids, kv_blobs, gdn_blobs) = self.cached_state_blobs(seq, d_cached_blocks)?;
+                if !d_block_ids.is_empty() && (!kv_blobs.is_empty() || !gdn_blobs.is_empty()) {
+                    transfer.ship_state(seq.id, &SwapState::new(
+                        0, d_block_ids, kv_blobs, gdn_blobs, 0, d_cached_tokens,
+                    ))?;
+                }
+            }
+            let ok = transfer.transfer_prefill(seq, false, d_cached_tokens)?;
+            let url = transfer.url().unwrap_or_default();
+            return Ok(crate::runner::TransferPrefillResult {
+                success: ok,
+                route: Some((0, "single".to_string(), url)),
+                local: false,
+                queued: false,
+                reason: "single".to_string(),
+            });
+        }
+        candle_core::bail!("PD is not configured on this engine")
+    }
+
+    /// Execute the ship instruction (the state package, sent BEFORE the
+    /// prefill request on the same in-order stream - the awareness gate).
+    /// North-south: the D's cached blocks for `[delta_start, delta_end)` + the
+    /// GDN wholesale at `delta_end`. East-west: the D relay (K5).
+    fn execute_ship(
+        &self,
+        pool: &crate::transfer::PrefillerPool,
+        seq: &Sequence,
+        target: usize,
+        d_cached_blocks: &[u32],
+        instr: ShipInstruction,
+    ) -> Result<ShipOutcome> {
+        match instr.from {
+            ShipSource::D => {
+                if d_cached_blocks.is_empty() {
+                    return Ok(ShipOutcome::MissNs);
+                }
+                let bs = seq.block_size.max(1);
+                let start_b = (instr.delta_start / bs).min(d_cached_blocks.len());
+                let end_b = (instr.delta_end / bs).min(d_cached_blocks.len());
+                let (d_block_ids, kv_blobs, gdn_blobs) =
+                    self.cached_state_blobs_range(seq, d_cached_blocks, start_b..end_b)?;
+                if d_block_ids.is_empty() && gdn_blobs.is_empty() {
+                    return Ok(ShipOutcome::MissNs);
+                }
+                if pd_debug() {
+                    crate::log_info!(
+                        "[disag-pd] D shipstate (FSM): seq={} target={} range=[{}..{}) d_blocks={} kv_blobs={} gdn_blobs={}",
+                        seq.id, target, instr.delta_start, instr.delta_end,
+                        d_block_ids.len(), kv_blobs.len(), gdn_blobs.len(),
+                    );
+                }
+                pool.peer(target).ship_state(seq.id, &SwapState::new(
+                    instr.delta_start, d_block_ids, kv_blobs, gdn_blobs, 0, instr.delta_end,
+                ))?;
+                Ok(ShipOutcome::Shipped)
+            }
+            ShipSource::Prefiller(h) => {
+                // The east-west D relay: the holder's package via the D.
+                // Leg 1 (control): ask the holder to ship its cached prefix
+                // state (the master supplies the block ids, the holder's
+                // runner builds the package).
+                let holder = pool.peer(h);
+                holder.send_ship_prefix_state(seq.id as u64, &seq.token_ids)?;
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(pd_ship_wait_ms());
+                let mut leg1 = false;
+                loop {
+                    match holder.take_ship_prefix_resp(seq.id as u64) {
+                        Some(v) => {
+                            leg1 = v;
+                            break;
+                        }
+                        None => {
+                            if std::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                    }
+                }
+                if !leg1 {
+                    return Ok(ShipOutcome::MissEw);
+                }
+                // Leg 2 (data): the package lands on the D's side of the
+                // holder's stream (bounded wait).
+                let pkg: Option<SwapState> = loop {
+                    if let Some(p) = holder.take_shipped_state(seq.id) {
+                        break Some(p);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                };
+                let Some(pkg) = pkg else {
+                    return Ok(ShipOutcome::MissEw);
+                };
+                // The re-slice: the target keeps `[0, delta_start)`, receives
+                // `[delta_start, delta_end)` (the KV rows narrowed to the
+                // block range; the GDN state is wholesale at `delta_end`).
+                let bs = seq.block_size.max(1);
+                let start_b = (instr.delta_start / bs).min(pkg.d_block_ids.len());
+                let end_b = (instr.delta_end / bs).min(pkg.d_block_ids.len());
+                if start_b >= end_b {
+                    return Ok(ShipOutcome::MissEw);
+                }
+                let sliced_d_ids: Vec<u32> = pkg.d_block_ids[start_b..end_b].to_vec();
+                let mut sliced_kv = Vec::with_capacity(pkg.kv_blobs.len());
+                for blob in &pkg.kv_blobs {
+                    let t = blob.to_cpu_tensor()?.narrow(0, start_b, end_b - start_b)?;
+                    sliced_kv.push(crate::transfer::cpu_tensor_to_blob(&t)?);
+                }
+                let sliced = SwapState::new(
+                    instr.delta_start,
+                    sliced_d_ids,
+                    sliced_kv,
+                    pkg.gdn_blobs,
+                    0,
+                    instr.delta_end,
+                );
+                if pd_debug() {
+                    crate::log_info!(
+                        "[disag-pd] D ew-relay: seq={} holder={} target={} range=[{}..{}) blocks={}",
+                        seq.id, h, target, instr.delta_start, instr.delta_end, sliced.d_block_ids.len(),
+                    );
+                }
+                pool.peer(target).ship_state(seq.id, &sliced)?;
+                Ok(ShipOutcome::Shipped)
+            }
+        }
+    }
+
+    /// Resolve the D-side peer that serves a sequence: the pool's affined prefiller
+    /// (the multi-P case) or the single `transfer` (the 1:1 case).
+    fn pd_client_for(&self, seq_id: usize) -> Result<Option<&Arc<Transfer>>> {
+        if let Some(pool) = &self.prefiller_pool {
+            if !pool.is_empty() {
+                let idx = pool.affinity(seq_id).ok_or_else(|| {
+                    candle_core::Error::Msg(format!("PD pool has no recorded affinity for seq {}", seq_id))
+                })?;
+                return Ok(Some(pool.peer(idx)));
+            }
+        }
+        Ok(self.transfer.as_ref())
+    }
+
+    /// The decoder's cached state for a sequence (the bidirectional transfer source).
+    /// The full cached range (the 1:1 legacy path).
+    fn cached_state_blobs(
+        &self,
+        seq: &Sequence,
+        d_cached_blocks: &[u32],
+    ) -> Result<(Vec<u32>, Vec<crate::transfer::KvTensorBlob>, Vec<crate::transfer::KvTensorBlob>)> {
+        self.cached_state_blobs_range(seq, d_cached_blocks, 0..d_cached_blocks.len())
+    }
+
+    /// The decoder's cached state over a BLOCK RANGE of its cached prefix
+    /// (the FSM ship instruction: the KV blobs cover `[range)` ONLY; the GDN
+    /// state is wholesale at the holder's boundary).
+    fn cached_state_blobs_range(
+        &self,
+        seq: &Sequence,
+        d_cached_blocks: &[u32],
+        range: std::ops::Range<usize>,
+    ) -> Result<(Vec<u32>, Vec<crate::transfer::KvTensorBlob>, Vec<crate::transfer::KvTensorBlob>)> {
+        let start = range.start.min(d_cached_blocks.len());
+        let end = range.end.min(d_cached_blocks.len());
+        if start >= end {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+        let guard = self.get_kv_cache();
+        let pairs = guard.as_pairs().ok_or_else(|| {
+            candle_core::Error::Msg("cached-state blobs need the KV pairs".into())
+        })?;
+        let num_blocks = end - start;
+        let mapping: std::collections::HashMap<usize, usize> = d_cached_blocks[start..end]
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| (b as usize, i))
+            .collect();
+        let mut kv_blobs = Vec::new();
+        for (k, v) in pairs.iter() {
+            let k_cpu = crate::transfer::copy_blocks_to_cpu(k, &mapping, num_blocks)?;
+            let v_cpu = crate::transfer::copy_blocks_to_cpu(v, &mapping, num_blocks)?;
+            kv_blobs.push(crate::transfer::cpu_tensor_to_blob(&k_cpu)?);
+            kv_blobs.push(crate::transfer::cpu_tensor_to_blob(&v_cpu)?);
+        }
+        let gdn_blobs = if self.gdn_pool_bases().is_empty() {
+            Vec::new()
+        } else {
+            self.ensure_gdn_slot(seq.id)?;
+            let ranges = self.gdn_pool_ranges(seq.id);
+            let slot = self.gdn_slot_for_seq(seq.id)?.ok_or_else(|| {
+                candle_core::Error::Msg(format!("seq {} is hybrid but has no Mamba slot", seq.id))
+            })?;
+            gdn_range_blobs_to_cpu(
+                &GdnStateRef { slot, ranges },
+                &self.gdn_pool_bases(),
+            )?
+        };
+        Ok((d_cached_blocks[start..end].to_vec(), kv_blobs, gdn_blobs))
+    }
+
+    /// Pop the pending prefill (the awareness bit + the state package when it
+    /// already arrived - in-order delivery makes package-before-request the
+    /// normal case). The apply itself is orchestrated by the master (the seq
+    /// must be allocated first so the KV rows land in its blocks).
+    pub fn try_receive_prefill(
+        &self,
+        available_tokens: usize,
+    ) -> Result<(bool, Option<(Sequence, bool, Option<SwapState>)>)> {
         if let Some(transfer) = &self.transfer {
             if transfer.is_client() {
                 candle_core::bail!("PD client does not support try_receive_prefill!");
@@ -2514,15 +3100,22 @@ impl ModelRunner {
         }
     }
 
-    pub fn check_prefill_status(&self, seq_id: usize) -> Result<bool> {
-        if let Some(transfer) = &self.transfer {
-            if !transfer.is_client() {
-                candle_core::bail!("PD server does not support check prefill status!");
-            }
-            transfer.check_prefill_finished(seq_id)
-        } else {
-            candle_core::bail!("KV Cache transfer engine is not initialized!");
+    /// The prefill-finished check (the D side), nack-first. The status code:
+    /// 0 = not finished, 1 = finished (the KV data is available), 2 = the P
+    /// NACKed the seq (the awareness gate expired: the D re-dispatches).
+    pub fn check_prefill_status(&self, seq_id: usize) -> Result<u8> {
+        let Some(transfer) = self.pd_client_for(seq_id)? else {
+            return Err(candle_core::Error::Msg(
+                "KV Cache transfer engine is not initialized!".into(),
+            ));
+        };
+        if !transfer.is_client() {
+            candle_core::bail!("PD server does not support check prefill status!");
         }
+        if transfer.take_nack(seq_id as u64) {
+            return Ok(2);
+        }
+        Ok(if transfer.check_prefill_finished(seq_id)? { 1 } else { 0 })
     }
 
     pub fn send_kvcache(&self, seq: &Sequence, first_token: u32) -> Result<bool> {
@@ -2538,40 +3131,140 @@ impl ModelRunner {
                     "PD KV transfer is not supported for DeepSeek V4 hybrid cache".into(),
                 )
             })?;
-            transfer.transfer_kv_cache(seq, pairs, first_token)
+
+            // The GDN (the hybrid-mamba) state as linearized pool ranges (the `GdnStateRef`).
+            let gdn_state = if self.gdn_pool_ranges(seq.id).is_empty() {
+                None
+            } else {
+                let slot = self.gdn_slot_for_seq(seq.id)?.ok_or_else(|| {
+                    candle_core::Error::Msg(format!("seq {} has GDN ranges but no Mamba slot", seq.id))
+                })?;
+                Some(GdnStateRef { slot, ranges: self.gdn_pool_ranges(seq.id) })
+            };
+            let gdn_pool_bases = self.gdn_pool_bases();
+            if pd_debug() {
+                crate::log_info!(
+                    "[disag-pd] P send_kvcache seq={} gdn_state={:?} gdn_pool_bases={}",
+                    seq.id,
+                    gdn_state.as_ref().map(|g| (g.slot, g.ranges.len())),
+                    gdn_pool_bases.len(),
+                );
+            }
+            transfer.transfer_kv_cache(seq, pairs, first_token, gdn_state.as_ref(), &gdn_pool_bases)
         } else {
             candle_core::bail!("KV Cache transfer engine is not initialized!")
         }
     }
 
-    pub fn receive_kvcache(&self, seq: &Sequence) -> Result<(bool, u32, usize, usize)> {
-        if let Some(transfer) = &self.transfer {
-            if !transfer.is_client() {
-                candle_core::bail!(
-                    "PD server does not support receive_kvcache, call this in the PD client!"
-                )
+    pub fn receive_kvcache(&self, seq: &Sequence) -> Result<(bool, u32, usize, usize, usize, usize, u64)> {
+        if disagpd_debug() {
+            crate::log_info!("[disagpd] receive_kvcache: seq={} BEFORE peer resolve", seq.id);
+        }
+        // Resolve the peer that served this seq's prefill: the pool's affined prefiller
+        // (the multi-P case) or the single `transfer` (the 1:1 case).
+        let peer: &Arc<Transfer> = if let Some(pool) = &self.prefiller_pool {
+            if pool.is_empty() {
+                candle_core::bail!("PD prefiller pool is empty");
             }
+            let idx = pool.affinity(seq.id).ok_or_else(|| {
+                candle_core::Error::Msg(format!("PD pool has no recorded affinity for seq {}", seq.id))
+            })?;
+            pool.peer(idx)
+        } else if let Some(transfer) = &self.transfer {
+            transfer
+        } else {
+            candle_core::bail!("KV Cache transfer engine is not initialized!");
+        };
+        if disagpd_debug() {
+            crate::log_info!("[disagpd] receive_kvcache: seq={} AFTER peer resolve is_client={}", seq.id, peer.is_client());
+        }
+        if !peer.is_client() {
+            candle_core::bail!(
+                "PD server does not support receive_kvcache, call this in the PD client!"
+            );
+        }
+        {
             let guard = self.get_kv_cache();
             let pairs = guard.as_pairs().ok_or_else(|| {
                 candle_core::Error::Msg(
                     "PD KV transfer is not supported for DeepSeek V4 hybrid cache".into(),
                 )
             })?;
-            transfer.receive_kv_cache(seq, pairs)
-        } else {
-            candle_core::bail!("KV Cache transfer engine is not initialized!")
+
+            // Capture the GDN state + range blobs BEFORE `receive_kv_cache` (which restores
+            // the KV and then cleans up the seq's `finished_data` entry).
+            let gdn_state_ref = peer.gdn_state_ref(seq.id);
+            let gdn_range_blobs = peer.gdn_range_blobs(seq.id);
+            let has_gdn_state = gdn_state_ref.is_some();
+            let has_gdn_range_blobs = gdn_range_blobs.is_some();
+            let (kv_bytes, gdn_bytes) = peer.payload_bytes(seq.id);
+            let prefill_ms = peer.prefill_ms(seq.id);
+            if disagpd_debug() {
+                crate::log_info!("[disagpd] receive_kvcache: seq={} BEFORE peer.receive_kv_cache gdn_state_ref={} gdn_range_blobs={} kv_bytes={} gdn_bytes={} prefill_ms={}", seq.id, has_gdn_state, has_gdn_range_blobs, kv_bytes, gdn_bytes, prefill_ms);
+            }
+            let result = peer.receive_kv_cache(seq, pairs);
+            if disagpd_debug() {
+                crate::log_info!("[disagpd] receive_kvcache: seq={} AFTER peer.receive_kv_cache result={:?}", seq.id, result);
+            }
+            // Ensure the decode side has a Mamba/GDN slot for this seq BEFORE the decode.
+            self.ensure_gdn_slot(seq.id)?;
+            // The GDN (the hybrid-mamba) state restore.
+            if has_gdn_state {
+                match gdn_range_blobs {
+                    Some(blobs) => {
+                        self.gdn_write_slot_blobs(seq.id, &blobs)?;
+                    }
+                    None => {
+                        candle_core::bail!(
+                            "seq {} advertised GDN state but no range blobs arrived; the transfer is incomplete",
+                            seq.id
+                        );
+                    }
+                }
+            }
+
+            if pd_debug() {
+                crate::log_info!(
+                    "[disag-pd] D receive_kvcache seq={} gdn_state_ref={} gdn_range_blobs={}",
+                    seq.id,
+                    has_gdn_state,
+                    has_gdn_range_blobs,
+                );
+            }
+            let (ret, first_token, sending_time, num_cached, kv_bytes, gdn_bytes, prefill_ms) = result?;
+            Ok((ret, first_token, sending_time, num_cached, kv_bytes, gdn_bytes, prefill_ms))
         }
     }
 
     pub fn release_remote_kvcache(&self, seq_id: usize) -> Result<bool> {
+        // The pool case (multi-prefiller D): the release goes to the peer the
+        // seq was affined to; the release is idempotent on the P (the
+        // `server_tasks` retain), so when the affinity record is gone the
+        // release fans out to every peer.
+        if let Some(pool) = &self.prefiller_pool {
+            if !pool.is_empty() {
+                if let Some(idx) = pool.affinity(seq_id) {
+                    let t = pool.peer(idx);
+                    if !t.is_client() {
+                        candle_core::bail!("release_remote_kvcache should be called from PD client!");
+                    }
+                    return t.release_remote_kvcache(seq_id);
+                }
+                for peer in pool.peers() {
+                    if peer.is_client() {
+                        peer.release_remote_kvcache(seq_id)?;
+                    }
+                }
+                return Ok(true);
+            }
+        }
         if let Some(transfer) = &self.transfer {
             if !transfer.is_client() {
                 candle_core::bail!("release_remote_kvcache should be called from PD client!")
             }
-            transfer.release_remote_kvcache(seq_id)
-        } else {
-            candle_core::bail!("KV Cache transfer engine is not initialized!")
+            return transfer.release_remote_kvcache(seq_id);
         }
+        Ok(false)
     }
 
     pub fn check_kvcache_release(&self, seq_id: usize) -> Result<bool> {

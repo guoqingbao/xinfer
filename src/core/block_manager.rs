@@ -4,6 +4,7 @@ use super::runner::RunnerType;
 use super::sequence::{Sequence, SequenceStatus};
 use crate::def_broadcast_message_to_runners;
 use crate::runner::{receive_local, send_local, MessageType};
+use crate::transfer::{swap::SwapState, KvTensorBlob};
 use crate::utils::env::{mamba_snapshot_block_stride_blocks, MAMBA_SNAPSHOT_BLOCK_STRIDE_ENV};
 use crate::utils::image::ImageData;
 use candle_core::Result;
@@ -787,6 +788,77 @@ impl BlockManager {
         self.reusable_prefix(seq).matched_blocks * self.block_size
     }
 
+    /// Insert the prefix cache entries for an externally-sourced block set (the
+    /// ShipState absorb path): the blocks are ALREADY in the local KV pool. No copy.
+    /// No independent allocation. The prefix cache learns the hash→block_id mapping.
+    /// Insert the shipped prefix package into the local prefix cache (the
+    /// ShipState absorb). `delta_start` is the token boundary the receiver
+    /// already holds (its own cached prefix `[0, delta_start)`); the package's
+    /// `block_ids` cover the positions `[delta_start/bs, ...)` and are grafted
+    /// onto the receiver's chain at that depth (the content-addressed graft,
+    /// `PrefixCache::insert_prefix_at`). Returns the chain hash at the
+    /// package boundary.
+    pub fn insert_shipped_prefix(&mut self, tokens: &[u32], delta_start: usize, block_ids: &[u32]) -> Option<u64> {
+        let start_block = (delta_start / self.block_size).min(tokens.len() / self.block_size);
+        let n_blocks = block_ids.len().min(tokens.len() / self.block_size - start_block);
+        if n_blocks == 0 {
+            return None;
+        }
+        if !self.prefix_cache_enabled() {
+            return None;
+        }
+        let blocks: Vec<usize> = block_ids[..n_blocks].iter().map(|&id| id as usize).collect();
+        let hash = {
+            let Some(prefix_cache) = self.prefix_cache.as_mut() else {
+                return None;
+            };
+            let PrefixCacheUpdate { inserted, evicted } =
+                prefix_cache.insert_prefix_at(tokens, &blocks, start_block, None, None);
+            let boundary_hash =
+                prefix_cache.hash_for_blocks_with_seed(tokens, start_block + n_blocks, None, None);
+            (inserted, evicted, boundary_hash)
+        };
+        for block_id in hash.0 {
+            self.increment_block_ref(block_id);
+        }
+        let evicted_blocks = hash.1.clone();
+        for block_id in hash.1 {
+            self.decrement_block_ref(block_id);
+        }
+        self.handle_mamba_prefix_evicted_blocks(&evicted_blocks);
+        hash.2
+    }
+
+    /// The GDN (mamba) prefix-state store key for a cached prefix (the same
+    /// hash the capture used: the content chain over the token blocks).
+    pub fn mamba_prefix_hash(&self, tokens: &[u32], full_blocks: usize) -> Option<u64> {
+        self.prefix_cache
+            .as_ref()
+            .and_then(|pc| pc.hash_for_blocks_with_seed(tokens, full_blocks, None, None))
+    }
+
+    /// The decoder's cached block ids for a prompt (the prefix-cache match, the block order).
+    /// The reusable prefix blocks for `seq` - the dispatch residence AND the
+    /// ShipState package source. For hybrid (GDN/mamba) models this is the
+    /// mamba-COMPATIBLE boundary (the last block whose recurrent-state snapshot
+    /// is restorable), not the raw KV chain match: a prefill can only resume
+    /// where the GDN state is available, so the raw match would over-state the
+    /// residence, under-count the delta (keeping an over-threshold follow-up
+    /// local) and mis-bound the shipped package. Routes through
+    /// `reusable_prefix` - the same primitive the probe, the allocation and the
+    /// eviction paths use - so every residence consumer agrees.
+    pub fn get_prefix_cache_blocks(&mut self, seq: &Sequence) -> Vec<u32> {
+        let hit = self.reusable_prefix(seq);
+        let Some(cache) = self.prefix_cache.as_ref() else {
+            return Vec::new();
+        };
+        let blocks = hit
+            .last_hash
+            .map(|h| cache.blocks_for_match(h))
+            .unwrap_or_default();
+        blocks.into_iter().map(|b| b as u32).collect()
+    }
+
     pub fn clear_prefix_cache(&mut self) {
         let Some(prefix_cache) = self.prefix_cache.as_mut() else {
             return;
@@ -878,6 +950,30 @@ impl BlockManager {
     pub fn get_num_total_blocks(&self) -> usize {
         self.blocks.len()
     }
+
+    // Retrieve the decoder's shipped state for a sequence (the ShipState absorb path).
+    def_broadcast_message_to_runners!(
+        pub,
+        take_shipped_state_for_prefix,
+        take_shipped_state_for_prefix,
+        (seq_id: usize),
+        MessageType::TakeShippedState,
+        (seq_id),
+        MessageType::TakeShippedStateResponse,
+        Option<SwapState>
+    );
+
+    // Apply the decoder's shipped GDN state into the local Mamba slot.
+    def_broadcast_message_to_runners!(
+        pub,
+        apply_shipped_gdn,
+        apply_shipped_gdn,
+        (seq_id: usize, gdn_blobs: &[KvTensorBlob]),
+        MessageType::ApplyShippedGdn,
+        ((seq_id, gdn_blobs.to_vec())),
+        MessageType::ApplyShippedGdnResponse,
+        bool
+    );
     pub fn get_num_free_blocks(&self) -> usize {
         self.free_block_ids.len()
     }
@@ -894,16 +990,68 @@ impl BlockManager {
         (total_cpu_blocks - self.free_cpu_block_ids.len()) as f32 / total_cpu_blocks as f32
     }
 
+    // The east-west leg: the P runner builds the holder's cached-prefix package
+    // (KV blobs over the master-supplied block ids + the GDN state restored
+    // from the prefix store) and ships it to the D on the PD channel.
+    def_broadcast_message_to_runners!(
+        pub,
+        try_ship_prefix_state,
+        ship_prefix_state,
+        (seq_id: usize, cached_blocks: &[u32], prefix_len: usize, prefix_hash: u64),
+        MessageType::ShipPrefixState,
+        (seq_id, cached_blocks.to_vec(), prefix_len, prefix_hash),
+        MessageType::ShipPrefixStateResponse,
+        bool
+    );
+
+    // The package requeue (the pending hold: the package survives until the
+    // next pop / the gate service).
+    def_broadcast_message_to_runners!(
+        pub,
+        try_requeue_shipped_state,
+        requeue_shipped_state,
+        (seq_id: usize, pkg: &SwapState),
+        MessageType::RequeueShippedState,
+        (seq_id, pkg.clone()),
+        MessageType::RequeueShippedStateResponse,
+        bool
+    );
+
+    // The awareness-gate NACK (the master -> P runner -> the D on the PD channel).
+    def_broadcast_message_to_runners!(
+        pub,
+        try_send_prefill_nack,
+        send_prefill_nack,
+        (seq_id: usize),
+        MessageType::SendPrefillNack,
+        (seq_id),
+        MessageType::SendPrefillNackResponse,
+        bool
+    );
+
+    // The ShipState absorb (the master-orchestrated apply: the seq is
+    // allocated first, then the package's KV rows + GDN state land in it).
+    def_broadcast_message_to_runners!(
+        pub,
+        try_apply_shipped_state,
+        apply_shipped_state,
+        (seq: &Sequence, delta_start: usize, d_block_ids: &[u32], kv_blobs: &[KvTensorBlob], gdn_blobs: &[KvTensorBlob]),
+        MessageType::ApplyShippedState,
+        (seq.clone(), delta_start, d_block_ids.to_vec(), kv_blobs.to_vec(), gdn_blobs.to_vec()),
+        MessageType::ApplyShippedStateResponse,
+        bool
+    );
+
     // def try_transfer_prefill
     def_broadcast_message_to_runners!(
         pub, // visibility
         try_transfer_prefill, // function name to create
         transfer_prefill, // thread-mode method name
-        (seq: &Sequence), // arguments
+        (seq: &Sequence, d_cached_blocks: &[u32], ship: bool, d_cached_tokens: usize), // arguments
         MessageType::TransferPrefill, // message to send
-        (seq.clone()), // message payload (must clone)
+        (crate::runner::TransferPrefillPayload { seq: seq.clone(), d_cached_blocks: d_cached_blocks.to_vec(), ship, d_cached_tokens }), // message payload
         MessageType::TransferPrefillResponse, // response to match
-        bool // inner return type
+        crate::runner::TransferPrefillResult // inner return type
     );
 
     // def try_receive_prefill
@@ -915,7 +1063,7 @@ impl BlockManager {
         MessageType::ReceivePrefill,
         (available_tokens),
         MessageType::ReceivePrefillResponse,
-        (bool, Option<Sequence>)
+        (bool, Option<(Sequence, bool, Option<SwapState>)>)
     );
 
     // def try_check_prefill_status
@@ -927,7 +1075,7 @@ impl BlockManager {
         MessageType::CheckPrefillStatus,
         (seq_id),
         MessageType::CheckPrefillStatusResponse,
-        bool
+        u8
     );
 
     // def try_swap_kvcache
@@ -963,7 +1111,7 @@ impl BlockManager {
         MessageType::KvCacheReceive,
         (seq.clone()),
         MessageType::KvCacheReceiveResponse,
-        (bool, u32, usize, usize)
+        (bool, u32, usize, usize, usize, usize, u64)
     );
 
     // After the client received prefill kvcache, it can call PD server to release

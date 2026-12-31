@@ -30,7 +30,7 @@ mod imp {
     }
 
     pub fn start() {
-        let _ = guard();
+        guard();
     }
 
     pub fn dump(proc_name: &str, seq_id: usize) {
@@ -47,8 +47,10 @@ mod imp {
         match g.report().build() {
             Ok(report) => {
                 if let Ok(file) = std::fs::File::create(&path) {
-                    let _ = report.flamegraph(file);
-                    crate::log_info!("[profile] flamegraph written: {path}");
+                    match report.flamegraph(file) {
+                        Ok(()) => crate::log_info!("[profile] flamegraph written: {path}"),
+                        Err(e) => crate::log_warn!("[profile] flamegraph failed: {e}"),
+                    }
                 }
             }
             Err(e) => crate::log_warn!("[profile] report build failed: {e}"),

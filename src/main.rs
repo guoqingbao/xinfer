@@ -193,15 +193,24 @@ async fn run(cli: Option<Args>) -> Result<()> {
         } else {
             PdRole::Client
         };
-        // RemoteTcp for http:// or tcp:// URLs, LocalIpc for file:// or None
-        let pd_method = match &args.pd_url {
-            Some(url) if url.starts_with("tcp:") || url.starts_with("http:") => PdMethod::RemoteTcp,
-            _ => PdMethod::LocalIpc,
+        // RemoteTcp for http:// or tcp:// URLs (the --pd-url or any --prefiller),
+        // LocalIpc for file:// or None. The multi-prefiller client sets the method
+        // from the prefiller endpoints when --pd-url is absent.
+        let is_tcp = |u: &String| u.starts_with("tcp:") || u.starts_with("http:");
+        let pd_method = if args.pd_url.as_ref().is_some_and(is_tcp)
+            || args.prefiller.iter().any(is_tcp)
+        {
+            PdMethod::RemoteTcp
+        } else {
+            PdMethod::LocalIpc
         };
         Some(PdConfig {
             role: pd_role,
             method: pd_method,
-            url: args.pd_url,
+            // The single-peer fallback URL: the --pd-url when set, else the first
+            // --prefiller. The None when neither is set (the LocalIpc default socket).
+            url: args.pd_url.clone().or_else(|| args.prefiller.first().cloned()),
+            prefiller_urls: args.prefiller.clone(),
         })
     } else {
         None

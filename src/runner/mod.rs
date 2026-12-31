@@ -173,6 +173,38 @@ pub struct InitAck {
     pub ok: bool,
 }
 
+/// The prefill dispatch result: success + the routing outcome.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TransferPrefillResult {
+    pub success: bool,
+    pub route: Option<(usize, String, String)>,
+    /// The dispatch FSM decided local (the D prefills; no transfer).
+    #[serde(default)]
+    pub local: bool,
+    /// The dispatch FSM decided to queue (admission backpressure; the master
+    /// re-attempts on the next tick).
+    #[serde(default)]
+    pub queued: bool,
+    /// The FSM reason string (the closed vocabulary; the `PdSeqStats` stamp).
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// The prefill dispatch payload: the sequence + the decoder's cached block ids + the ship flag.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TransferPrefillPayload {
+    pub seq: Sequence,
+    pub d_cached_blocks: Vec<u32>,
+    /// The awareness gate: the P must hold the prefill until its state
+    /// package (the `ShipState`, sent first on the same in-order stream) is
+    /// absorbed.
+    pub ship: bool,
+    /// The D's own residence for this prefix in tokens (the master-computed
+    /// exact value; the dispatch FSM's `r_D`).
+    #[serde(default)]
+    pub d_cached_tokens: usize,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum MessageType {
     /// Sent by main process to initialize the runner.
@@ -232,16 +264,16 @@ pub enum MessageType {
     Heartbeat,
 
     // Prefill transfer to PD server
-    TransferPrefill(Sequence),
-    TransferPrefillResponse(bool),
+    TransferPrefill(crate::runner::TransferPrefillPayload),
+    TransferPrefillResponse(crate::runner::TransferPrefillResult),
 
     // Prefill transfer receive
     ReceivePrefill(usize),
-    ReceivePrefillResponse((bool, Option<Sequence>)),
+    ReceivePrefillResponse((bool, Option<(Sequence, bool, Option<crate::transfer::swap::SwapState>)>)),
 
     // Client: Check PD prefill status
     CheckPrefillStatus(usize),
-    CheckPrefillStatusResponse(bool),
+    CheckPrefillStatusResponse(u8),
 
     RunSpecDecode(Vec<Sequence>),
     RunDraftAndVerify((Vec<Sequence>, Vec<u32>)),
@@ -258,11 +290,19 @@ pub enum MessageType {
 
     // receive kvcache from PD server
     KvCacheReceive(Sequence),
-    KvCacheReceiveResponse((bool, u32, usize, usize)),
+    KvCacheReceiveResponse((bool, u32, usize, usize, usize, usize, u64)),
 
     // notify PD server to release kvcache
     KvCacheRelease(usize),
     KvCacheReleaseResponse(bool),
+
+    /// Retrieve the decoder's shipped state for a sequence (the ShipState absorb path).
+    TakeShippedState(usize),
+    TakeShippedStateResponse(Option<crate::transfer::swap::SwapState>),
+
+    /// Apply the decoder's shipped GDN state into the local Mamba slot.
+    ApplyShippedGdn((usize, Vec<crate::transfer::KvTensorBlob>)),
+    ApplyShippedGdnResponse(bool),
 
     // Server: Check if a prefilled seq need to release kvcache
     CheckKvCacheRelease(usize),
@@ -272,6 +312,31 @@ pub enum MessageType {
     ClearBlocksResponse(bool),
 
     UsableMemoryLeft(EngineConfig),
+    /// The runner->master probe query (the P-side live routing signals).
+    ProbeAnswerRequest { probe_id: u64, prefix_tokens: Vec<u32> },
+    ProbeAnswerResp { probe_id: u64, answer: crate::transfer::ProbeAnswer },
+    /// The runner->master east-west bridge query (the D relay leg 1: the
+    /// master supplies the cached-prefix block indices it owns; the runner
+    /// builds + ships the package). Formal framing, the probe socket.
+    ShipPrefixRequest { seq_id: u64, prefix_tokens: Vec<u32> },
+    ShipPrefixResp { seq_id: u64, ok: bool, cached_blocks: Vec<u32>, prefix_len: usize },
+    /// The east-west leg-1 data build (the master -> P runner): the holder's
+    /// cached prefix package (the KV blobs over the master-supplied block ids
+    /// + the GDN state restored from the prefix store).
+    ShipPrefixState(usize, Vec<u32>, usize, u64),
+    ShipPrefixStateResponse(bool),
+    /// The ShipState absorb (the master -> P runner, after the seq is
+    /// allocated): the package's KV rows + GDN state land in the seq's blocks.
+    ApplyShippedState(Sequence, usize, Vec<u32>, Vec<crate::transfer::KvTensorBlob>, Vec<crate::transfer::KvTensorBlob>),
+    ApplyShippedStateResponse(bool),
+    /// The awareness-gate NACK (the master -> P runner: tell the D its
+    /// `needs_state` prefill never received its package in time).
+    SendPrefillNack(usize),
+    SendPrefillNackResponse(bool),
+    /// The package requeue (the pending hold: the master puts a taken
+    /// package back until the seq fits).
+    RequeueShippedState(usize, crate::transfer::swap::SwapState),
+    RequeueShippedStateResponse(bool),
     /// shutdown subprocesses
     Shutdown,
     // Preserve the base wire format and all existing msgpack (rmp-serde) discriminants.
@@ -388,6 +453,117 @@ match receive_local(stream)? {
         MessageType::InitAck(true) => Ok(None),
         MessageType::InitCachePlan(plan) if matches!(msg, MessageType::Init(_)) => Ok(Some(plan)),
         _ => candle_core::bail!("Runner {} failed during {}", rank, stage),
+    }
+}
+
+/// The formal control-plane framing: a four-byte little-endian length prefix
+/// followed by a message-packed typed message, with no acknowledgement byte.
+/// The dedicated probe channel uses this.
+pub fn send_formal(stream: &mut LocalStream, message: &MessageType) -> std::io::Result<()> {
+    let serialized = rmp_serde::to_vec(message).expect("MsgPack serialization failed");
+    stream.write_all(&(serialized.len() as u32).to_le_bytes())?;
+    stream.write_all(&serialized)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// The formal receive half of `send_formal`: read a length-prefixed message-packed message.
+pub fn receive_formal(stream: &mut LocalStream) -> std::io::Result<MessageType> {
+    let mut length_buf = [0u8; 4];
+    stream.read_exact(&mut length_buf)?;
+    let length = u32::from_le_bytes(length_buf) as usize;
+    if length > 64 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("formal message too large: {} bytes", length),
+        ));
+    }
+    let mut serialized = vec![0u8; length];
+    stream.read_exact(&mut serialized)?;
+    rmp_serde::from_slice(&serialized).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("MsgPack deserialization failed: {err}"),
+        )
+    })
+}
+
+/// Connect to a local socket name, retrying until it is listening. The
+/// default bounded retry (200 attempts) fails loudly rather than hang.
+pub fn local_socket_connect(sock: &str) -> std::io::Result<LocalStream> {
+    local_socket_connect_bounded(sock, 200)
+}
+
+/// The runner->master control bridge (the existing per-rank probe socket,
+/// formal framing): one dedicated connection, shared by the probe-answer +
+/// the east-west index callbacks (both run in the comm thread; the Mutex
+/// serializes them). The dial is bounded (3 attempts) so a dead master
+/// cannot wedge the comm thread; a failed send/receive re-dials on the next
+/// call (the reconnect semantics).
+pub struct MasterBridge {
+    pub sock: String,
+    pub stream: std::sync::Arc<std::sync::Mutex<Option<LocalStream>>>,
+}
+
+impl MasterBridge {
+    pub fn call(&self, msg: &MessageType) -> std::io::Result<MessageType> {
+        let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            match local_socket_connect_bounded(&self.sock, 3) {
+                Ok(s) => *guard = Some(s),
+                Err(e) => {
+                    crate::log_warn!(
+                        "[disag-pd] P probe bridge dial failed for {}: {} (the answer will be zeros)",
+                        self.sock, e,
+                    );
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("probe bridge dial failed for {}", self.sock),
+                    ))
+                }
+            }
+        }
+        let stream = guard.as_mut().expect("dial succeeded above");
+        if send_formal(stream, msg).is_err() {
+            *guard = None;
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "probe bridge send failed"));
+        }
+        match receive_formal(stream) {
+            Ok(m) => Ok(m),
+            Err(e) => {
+                *guard = None;
+                Err(e)
+            }
+        }
+    }
+}
+
+/// The bounded-retry dial with a caller-chosen attempt count. The probe-socket
+/// bridge (the runner->master control path) uses a small budget: the master
+/// binds the listener milliseconds after the last runner's InitAck, so the
+/// first probe lands on a bound socket, and a dead connection must not block
+/// the comm thread for long.
+pub fn local_socket_connect_bounded(sock: &str, attempts: u32) -> std::io::Result<LocalStream> {
+    use interprocess::local_socket::traits::Stream;
+    use interprocess::local_socket::{GenericNamespaced, ToNsName};
+    let ns = sock.to_ns_name::<GenericNamespaced>()?;
+    let mut tries = 0u32;
+    loop {
+        match LocalStream::connect(ns.clone()) {
+            Ok(s) => return Ok(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tries += 1;
+                if tries > attempts {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out waiting for the socket {sock}"),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -646,18 +822,76 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 }
             };
 
-            let (transfer, is_pd_server) = if let Some(t_cfg) = &init_req.econfig.pd_config {
-                (
-                    Some(Arc::new(Transfer::new(
-                        t_cfg.clone(),
-                        init_req.rank,
-                        model_loaded.clone(),
-                        stop_flag.clone(),
-                    )?)),
-                    matches!(t_cfg.role, PdRole::Server),
-                )
+            let (transfer, prefiller_pool, is_pd_server) = if let Some(t_cfg) = &init_req.econfig.pd_config {
+                let urls = t_cfg.prefiller_urls.clone();
+                if !matches!(t_cfg.role, PdRole::Server) && urls.len() > 1 {
+                    // The multi-prefiller D: one peer per endpoint.
+                    let base_cfg = t_cfg.clone();
+                    let peers: std::result::Result<Vec<Arc<Transfer>>, _> = urls
+                        .iter()
+                        .map(|url| {
+                            let mut cfg = base_cfg.clone();
+                            cfg.url = Some(url.clone());
+                            Transfer::new(cfg, init_req.rank, model_loaded.clone(), stop_flag.clone())
+                                .map(Arc::new)
+                        })
+                        .collect();
+                    match peers {
+                        Ok(peers) => (None, Some(Arc::new(crate::transfer::PrefillerPool::new(peers))), false),
+                        Err(e) => {
+                            crate::log_warn!("Failed to build the PD prefiller pool ({e}); using the single transfer");
+                            (Some(Arc::new(Transfer::new(t_cfg.clone(), init_req.rank, model_loaded.clone(), stop_flag.clone())?)), None, false)
+                        }
+                    }
+                } else {
+                    let transfer: Arc<Transfer> = Arc::new(Transfer::new(t_cfg.clone(), init_req.rank, model_loaded.clone(), stop_flag.clone())?);
+                    // The probe bridge (the P-side dispatch signals): the Transfer + its
+                    // comm thread live in THIS process; the scheduler lives in the master.
+                    // The master binds the per-rank probe socket (`{uuid}@xinfer-probe-{rank}`,
+                    // the runner->master control path) at boot, so the comm thread dials it
+                    // on demand (formal framing, one dedicated connection). The main-pump
+                    // stream is NOT used: it is owned by the main loop below, and touching
+                    // it from the comm thread is what deadlocked the stream-clone attempt.
+                    // A dead connection re-dials on the next probe; a failed dial answers
+                    // zeros (the D's per-round eligibility excludes an unresponsive peer).
+                    if matches!(t_cfg.role, PdRole::Server) {
+                        // The master control bridge (the P runner -> P master
+                        // over the existing per-rank probe socket, formal
+                        // framing, one connection shared by both callbacks):
+                        // the probe answers + the east-west indices. The
+                        // main-pump stream is NOT used (it is owned by the
+                        // main loop below; touching it from the comm thread
+                        // is what deadlocked the stream-clone attempt).
+                        let probe_sock = format!("{}@xinfer-probe-{}", uuid_str, init_req.rank);
+                        let bridge = std::sync::Arc::new(crate::runner::MasterBridge {
+                            sock: probe_sock,
+                            stream: Arc::new(std::sync::Mutex::new(None)),
+                        });
+                        {
+                            let b = bridge.clone();
+                            transfer.set_probe_fn(Arc::new(move |prefix: &[u32]| {
+                                match b.call(&crate::runner::MessageType::ProbeAnswerRequest { probe_id: 0, prefix_tokens: prefix.to_vec() }) {
+                                    Ok(crate::runner::MessageType::ProbeAnswerResp { answer, .. }) => answer,
+                                    _ => crate::transfer::ProbeAnswer::default(),
+                                }
+                            }));
+                        }
+                        {
+                            let b = bridge.clone();
+                            transfer.set_ship_prefix_fn(Arc::new(move |seq_id: u64, prefix_tokens: &[u32]| {
+                                match b.call(&crate::runner::MessageType::ShipPrefixRequest { seq_id, prefix_tokens: prefix_tokens.to_vec() }) {
+                                    Ok(crate::runner::MessageType::ShipPrefixResp { ok, cached_blocks, prefix_len, .. }) => {
+                                        crate::transfer::ShipPrefixResult { ok, cached_blocks, prefix_len }
+                                    }
+                                    _ => crate::transfer::ShipPrefixResult { ok: false, cached_blocks: Vec::new(), prefix_len: 0 },
+                                }
+                            }));
+                        }
+                    }
+                    (Some(transfer), None, matches!(t_cfg.role, PdRole::Server))
+                }
             } else {
-                (None, false)
+                (None, None, false)
             };
 
             let stream_kv = Some(stream.try_clone()?);
@@ -719,7 +953,7 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                     &device,
                 )?;
                 let runner = ModelRunner::new(
-                    init_req.model_type,
+                    init_req.model_type.clone(),
                     &vb,
                     comm,
                     &mut econfig,
@@ -729,6 +963,7 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                     device,
                     progress_reporter,
                     transfer,
+                    prefiller_pool,
                     llg_factory,
                     stream_kv,
                 )?;
@@ -746,6 +981,24 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
             );
 
             runner.warmup(&init_req.config, is_pd_server)?;
+
+            // The Register send (the capability + shape handshake, the data-plane negotiation).
+            let is_hybrid = matches!(
+                init_req.model_type,
+                ModelType::Qwen3_5 | ModelType::Qwen3_5MoE | ModelType::Qwen4 | ModelType::Qwen3VL
+            );
+            let model_sig = crate::transfer::ModelSignature {
+                model_type: init_req.model_type.clone(),
+                kv_dtype: init_req.econfig.kvcache_dtype,
+                num_layers: init_req.config.num_hidden_layers,
+                num_kv_heads: init_req.config.num_key_value_heads,
+                head_dim: init_req.config.head_dim.unwrap_or(0),
+                block_size: init_req.econfig.block_size,
+                hidden_size: init_req.config.hidden_size,
+                is_hybrid_mamba: is_hybrid,
+            };
+            runner.set_register_info(model_sig);
+            runner.send_register()?;
 
             send_local(
                 &mut vec![stream.try_clone()?],
@@ -877,11 +1130,19 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                     &mut vec![stream.try_clone()?],
                     &MessageType::RemoveMambaPrefixStateResponse(ret.unwrap_or(false)))?;
             }
-            Ok(MessageType::TransferPrefill(sequence)) => {
-                let ret = runner.transfer_prefill(&sequence);
+            Ok(MessageType::TransferPrefill(payload)) => {
+                let seq = &payload.seq;
+                let result = match runner.transfer_prefill(seq, &payload.d_cached_blocks, payload.ship, payload.d_cached_tokens) {
+                    Ok(result) => result,
+                    Err(e) => {
+                        crate::log_error!("PD transfer_prefill failed for seq {}: {}", seq.id, e);
+                        crate::runner::TransferPrefillResult { success: false, route: None, local: false, queued: true, reason: "error".to_string() }
+                    },
+                };
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::TransferPrefillResponse(ret.is_ok()))?;
+                    &MessageType::TransferPrefillResponse(result),
+                )?;
             }
             Ok(MessageType::ReceivePrefill(id)) => {
                 let ret = runner.try_receive_prefill(id);
@@ -891,11 +1152,16 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
             }
             Ok(MessageType::CheckPrefillStatus(id)) => {
                 let status = runner.check_prefill_status(id);
+                let (code, err) = match status {
+                    Ok(c) => (c, None),
+                    Err(e) => (0, Some(e)),
+                };
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::CheckPrefillStatusResponse(
-                        status.is_ok() && status.unwrap_or(false),
-                    ))?;
+                    &MessageType::CheckPrefillStatusResponse(code))?;
+                if let Some(e) = err {
+                    crate::log_error!("CheckPrefillStatus failed for {}: {:?}", id, e);
+                }
             }
             Ok(MessageType::KvCacheSend((sequence, token))) => {
                 let ret = runner.send_kvcache(&sequence, token);
@@ -913,13 +1179,55 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 send_local(
                     &mut vec![stream.try_clone()?],
-                    &MessageType::KvCacheReceiveResponse(ret.unwrap_or((false, 0, 0, 0))))?;
+                    &MessageType::KvCacheReceiveResponse(ret.unwrap_or((false, 0, 0, 0, 0, 0, 0))))?;
             }
             Ok(MessageType::KvCacheRelease(id)) => {
                 let status = runner.release_remote_kvcache(id);
                 send_local(
                     &mut vec![stream.try_clone()?],
                     &MessageType::KvCacheReleaseResponse(status.is_ok() && status.unwrap_or(false)))?;
+            }
+            Ok(MessageType::TakeShippedState(seq_id)) => {
+                let ret = runner.take_shipped_state_for_prefix(seq_id);
+                send_local(
+                    &mut vec![stream.try_clone()?],
+                    &MessageType::TakeShippedStateResponse(ret.unwrap_or(None)))?;
+            }
+            Ok(MessageType::ApplyShippedGdn((seq_id, gdn_blobs))) => {
+                let ret = runner.apply_shipped_gdn(seq_id, &gdn_blobs);
+                send_local(
+                    &mut vec![stream.try_clone()?],
+                    &MessageType::ApplyShippedGdnResponse(ret.is_ok()))?;
+            }
+            Ok(MessageType::ShipPrefixState(seq_id, cached_blocks, prefix_len, prefix_hash)) => {
+                let ret = runner.ship_prefix_state(seq_id, &cached_blocks, prefix_len, prefix_hash);
+                if ret.is_err() {
+                    crate::log_error!("ShipPrefixState failed for seq {}: {:?}", seq_id, ret);
+                }
+                send_local(
+                    &mut vec![stream.try_clone()?],
+                    &MessageType::ShipPrefixStateResponse(ret.is_ok()))?;
+            }
+            Ok(MessageType::SendPrefillNack(seq_id)) => {
+                let ret = runner.send_prefill_nack(seq_id);
+                send_local(
+                    &mut vec![stream.try_clone()?],
+                    &MessageType::SendPrefillNackResponse(ret.is_ok()))?;
+            }
+            Ok(MessageType::RequeueShippedState(seq_id, pkg)) => {
+                let ret = runner.requeue_shipped_state(seq_id, &pkg);
+                send_local(
+                    &mut vec![stream.try_clone()?],
+                    &MessageType::RequeueShippedStateResponse(ret.is_ok()))?;
+            }
+            Ok(MessageType::ApplyShippedState(seq, delta_start, d_block_ids, kv_blobs, gdn_blobs)) => {
+                let ret = runner.apply_shipped_state(&seq, delta_start, &d_block_ids, &kv_blobs, &gdn_blobs);
+                if ret.is_err() {
+                    crate::log_error!("ApplyShippedState failed for seq {}: {:?}", seq.id, ret);
+                }
+                send_local(
+                    &mut vec![stream.try_clone()?],
+                    &MessageType::ApplyShippedStateResponse(ret.is_ok()))?;
             }
             Ok(MessageType::CheckKvCacheRelease(id)) => {
                 let status = runner.check_kvcache_release(id);
@@ -1002,6 +1310,7 @@ mod lora_tests {
     }
 }
 
+#[cfg(test)]
 mod ipc_tests {
     use super::*;
     use interprocess::local_socket::traits::{Listener, Stream};

@@ -7,6 +7,7 @@ pub mod parser;
 pub mod server;
 pub mod streaming;
 use crate::core::engine::LLMEngine;
+use crate::core::qos::{PdServed, SeqStats};
 use crate::server::streaming::Streamer;
 use crate::transfer::PdRole;
 use crate::utils::chat_template::Message;
@@ -941,6 +942,12 @@ pub struct Args {
 
     #[arg(long)]
     pub pd_url: Option<String>, //Url for PD server mode (server in remote)
+
+    /// The D-side prefiller endpoints (the multi-prefiller pool). Repeatable: each
+    /// `--prefiller ADDR` adds one prefiller the decoder routes prefills across.
+    /// When absent, the single `--pd-url` is used (the 1:1 behavior).
+    #[arg(long = "prefiller", value_name = "ADDR")]
+    pub prefiller: Vec<String>,
 
     #[arg(long, default_value_t = false)]
     pub ui_server: bool, //Start the web chat
@@ -1991,7 +1998,7 @@ pub async fn run_server(
                     let scheduler = &engine.scheduler;
                     let policy = scheduler.policy();
                     let profile = policy.profile();
-                    let metrics_snapshot: Vec<crate::core::qos::SeqStats> =
+                    let metrics_snapshot: Vec<SeqStats> =
                         engine.metrics.history().iter().cloned().collect();
                     let bm_total = scheduler.block_manager.get_num_total_blocks();
                     let bm_free = scheduler.block_manager.get_num_free_blocks();
@@ -2054,6 +2061,41 @@ pub async fn run_server(
                         lines.push(format!("# HELP xinfer_seq_decode_tps Decode throughput per completed sequence"));
                         lines.push(format!("# TYPE xinfer_seq_decode_tps gauge"));
                         lines.push(format!("xinfer_seq_decode_tps{{idx=\"{idx}\"}} {}", s.decode_tps));
+                        // PD stats (conditional: only when the sequence was served via PD).
+                        if let Some(pd) = &s.pd_stats {
+                            lines.push(format!("# HELP xinfer_pd_served PD serving mode (0=NotPd, 1=Transferred, 2=ServedLocal)"));
+                            lines.push(format!("# TYPE xinfer_pd_served gauge"));
+                            let mode = match pd.served {
+                                PdServed::NotPd => 0,
+                                PdServed::Transferred => 1,
+                                PdServed::ServedLocal => 2,
+                            };
+                            lines.push(format!("xinfer_pd_served{{idx=\"{idx}\"}} {mode}"));
+                            lines.push(format!("# HELP xinfer_pd_local_cached_tokens Tokens held by the D's own prefix cache"));
+                            lines.push(format!("# TYPE xinfer_pd_local_cached_tokens gauge"));
+                            lines.push(format!("xinfer_pd_local_cached_tokens{{idx=\"{idx}\"}} {}", pd.local_cached_tokens));
+                            lines.push(format!("# HELP xinfer_pd_prefiller_idx The prefiller index that served this sequence"));
+                            lines.push(format!("# TYPE xinfer_pd_prefiller_idx gauge"));
+                            lines.push(format!("xinfer_pd_prefiller_idx{{idx=\"{idx}\"}} {}", pd.prefiller_idx.unwrap_or(0)));
+                            lines.push(format!("# HELP xinfer_pd_route_reason Why this prefiller was chosen"));
+                            lines.push(format!("# TYPE xinfer_pd_route_reason gauge"));
+                            lines.push(format!("xinfer_pd_route_reason{{idx=\"{idx}\",reason=\"{}\"}} 1", pd.route_reason));
+                            lines.push(format!("# HELP xinfer_pd_dispatch_ms D-side dispatch wall (ms)"));
+                            lines.push(format!("# TYPE xinfer_pd_dispatch_ms gauge"));
+                            lines.push(format!("xinfer_pd_dispatch_ms{{idx=\"{idx}\"}} {}", pd.dispatch_ms));
+                            lines.push(format!("# HELP xinfer_pd_prefill_ms P-side prefill wall (ms)"));
+                            lines.push(format!("# TYPE xinfer_pd_prefill_ms gauge"));
+                            lines.push(format!("xinfer_pd_prefill_ms{{idx=\"{idx}\"}} {}", pd.prefill_ms));
+                            lines.push(format!("# HELP xinfer_pd_transfer_ms D-side transfer wall (ms)"));
+                            lines.push(format!("# TYPE xinfer_pd_transfer_ms gauge"));
+                            lines.push(format!("xinfer_pd_transfer_ms{{idx=\"{idx}\"}} {}", pd.transfer_ms));
+                            lines.push(format!("# HELP xinfer_pd_kv_bytes KV bytes moved P→D"));
+                            lines.push(format!("# TYPE xinfer_pd_kv_bytes gauge"));
+                            lines.push(format!("xinfer_pd_kv_bytes{{idx=\"{idx}\"}} {}", pd.kv_bytes));
+                            lines.push(format!("# HELP xinfer_pd_gdn_bytes GDN bytes moved P→D"));
+                            lines.push(format!("# TYPE xinfer_pd_gdn_bytes gauge"));
+                            lines.push(format!("xinfer_pd_gdn_bytes{{idx=\"{idx}\"}} {}", pd.gdn_bytes));
+                        }
                     }
                     lines.push(format!("# HELP xinfer_kv_pool_total_blocks Total KV cache blocks allocated at boot"));
                     lines.push(format!("# TYPE xinfer_kv_pool_total_blocks gauge"));

@@ -3,7 +3,7 @@ use super::runner::{ModelRunner, RunnerType, Seqs};
 use super::scheduler::Scheduler;
 use super::sequence::Sequence;
 use crate::agent::metrics::Recorder;
-use crate::core::qos::{HardwareFingerprint, ModelFingerprint};
+use crate::core::qos::{HardwareFingerprint, MetricsRegistry, ModelFingerprint};
 use crate::core::scheduler::PD_PREFILL_STATUS_CHECK_COOLING_PERIOD;
 use crate::core::sequence::{DecodeSequence, SequenceStatus};
 use crate::core::GenerationOutput;
@@ -18,8 +18,7 @@ use crate::server::logger::ChatCompletionLogger;
 use crate::server::parser::{prefilled_reasoning_end, ToolConfig};
 use crate::server::{EmbeddingStrategy, UsageResponse};
 use crate::tools::Tool;
-use crate::transfer::PdRole;
-use crate::transfer::Transfer;
+use crate::transfer::{PdRole, ProbeAnswer, ShipPrefixResult, Transfer};
 use crate::utils::chat_template::{Message, RenderedPrompt};
 use crate::utils::config::{EngineConfig, EosTokenId, ModelType, SamplingParams};
 use crate::utils::guidance::{build_llg_factory, extract_guidance_tokens, GuidanceTokens};
@@ -43,7 +42,7 @@ use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use rayon::iter::IntoParallelIterator;
 use rayon::iter::ParallelIterator;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -146,7 +145,35 @@ pub struct LLMEngine {
     pub tool_config: ToolConfig,
     pub img_cfg: Option<ImageProcessConfig>,
     pub guidance_tokens: GuidanceTokens,
-    pub metrics: crate::core::qos::MetricsRegistry,
+    pub metrics: MetricsRegistry,
+    /// The pending live-probe requests (the prefiller routing signals). The per-rank
+    /// probe listener threads push a request here; the main loop drains it each iteration.
+    /// The `None` when this engine is not a prefiller (no probe listeners are spawned).
+    probe_queue: Option<Arc<std::sync::Mutex<VecDeque<MasterBridgeRequest>>>>,
+}
+
+/// A pending master-bridge request. The runner-side comm thread (over the
+/// per-rank probe socket) only enqueues and awaits; the main loop answers it
+/// (the scheduler + the runner pump stay single-writer / request-response).
+enum MasterBridgeRequest {
+    /// The probe (the P-side dispatch signal: the residence + the load).
+    Probe {
+        prefix_tokens: Vec<u32>,
+        reply: std::sync::mpsc::Sender<BridgeReply>,
+    },
+    /// The east-west leg 1 (the holder's cached-prefix indices; the runner
+    /// builds + ships the package, the master supplies the block ids).
+    ShipPrefix {
+        seq_id: u64,
+        prefix_tokens: Vec<u32>,
+        reply: std::sync::mpsc::Sender<BridgeReply>,
+    },
+}
+
+/// The master-bridge reply (the listener writes it back over the probe socket).
+enum BridgeReply {
+    Answer(ProbeAnswer),
+    Ship(ShipPrefixResult),
 }
 
 enum ForwardInputs {
@@ -267,8 +294,8 @@ impl LLMEngine {
                     PdRole::Server => "pd-server",
                     PdRole::Client => "pd-client",
                 };
-                candle_core::bail!(
-                    "{} is enabled with {} (hybrid Mamba model), but PD separation is not supported because Mamba states are not transferred across PD nodes.",
+                log_info!(
+                    "{} is enabled with {} (the hybrid Mamba model); the GDN state is transferred across the PD boundary (the linearized pool ranges).",
                     role,
                     arch
                 );
@@ -341,6 +368,10 @@ impl LLMEngine {
         // runner), or the rank-0 runner's answer (the Process runner, where the
         // master must not initialize a CUDA context).
         let mut hw_fingerprint;
+        // The probe socket name seed (the `@xinfer-probe-{uuid}-{rank}` listener, the runner->master
+        // probe bridge). Captured to the outer scope so the probe listener can be spawned after
+        // the engine (+ its scheduler) is built.
+        let mut probe_uuid: Option<String> = None;
         let runners = if !use_runner {
             hw_fingerprint = HardwareFingerprint::capture(
                 device_ids[0],
@@ -387,6 +418,7 @@ impl LLMEngine {
                     device.clone(),
                     reporter,
                     transfer,
+                    None,
                     llg_factory.clone(),
                     None,
                 )?;
@@ -458,6 +490,10 @@ impl LLMEngine {
                 spawn_runner(&runner_path.display().to_string(), &sock_name, unique_id)
                     .expect("Failed to spawn runner subprocess. \n\r*****Tips: ensure xinfer is built with './build.sh --install --features cuda,nccl'.");
             }
+
+            // The probe socket is named from the full identifier (the runner builds the same
+            // name), so the seed is the full UUID, not the last segment.
+            probe_uuid = Some(unique_id.to_string());
 
             let progress_sock_name = format!("{}@xinfer-progress", unique_id);
             let progress_handle =
@@ -784,6 +820,8 @@ impl LLMEngine {
                 }
             }
         }
+        let probe_num_ranks = econfig.device_ids.as_ref().map(|v| v.len()).unwrap_or(1);
+        let probe_is_pd_server = econfig.pd_config.as_ref().is_some_and(|p| matches!(p.role, PdRole::Server));
         let engine = Arc::new(RwLock::new(Self {
             fp8_cache,
             runners,
@@ -816,8 +854,42 @@ impl LLMEngine {
             img_cfg,
             model_name,
             guidance_tokens,
-            metrics: crate::core::qos::MetricsRegistry::new(),
+            metrics: MetricsRegistry::new(),
+            probe_queue: if probe_is_pd_server {
+                Some(Arc::new(std::sync::Mutex::new(VecDeque::new())))
+            } else {
+                None
+            },
         }));
+
+        // Register the probe callback on the in-engine Transfer (the
+        // Thread-runner case) so its comm thread can answer routing probes
+        // via the scheduler. The Process-runner case has no in-engine
+        // Transfer (the runner process owns it), so `t_opt` stays `None`
+        // here; that side registers its own `probe_fn` at runner init over
+        // the per-rank probe sockets spawned below (src/runner/mod.rs).
+        if probe_is_pd_server {
+            let eng = engine.clone();
+            let t_opt: Option<Arc<Transfer>> = {
+                let engine_guard = eng.read();
+                let runners_guard = engine_guard.runners.read();
+                if let crate::core::runner::RunnerType::Thread(ref r) = *runners_guard {
+                    r.transfer().cloned()
+                } else {
+                    None
+                }
+            };
+            if let Some(t) = t_opt {
+                t.set_probe_fn(Arc::new(move |prefix: &[u32]| {
+                    eng.write().scheduler.probe_answer(prefix)
+                }));
+            }
+        }
+
+        // Spawn the per-rank probe listeners if this engine is a PD server.
+        if let (Some(queue), Some(seed)) = (&engine.write().probe_queue, &probe_uuid) {
+            spawn_probe_listeners(seed, probe_num_ranks, queue.clone());
+        }
 
         // Run the QoS calibration (measures optimal chunk + decode throughput).
         // Only when QoS is active AND the profile was not loaded from disk AND
@@ -1305,6 +1377,43 @@ impl LLMEngine {
         }
         if !self.cancelled_sequences.is_empty() {
             self.check_canceled(Some("Insufficient resources to resume generation".into()));
+        }
+    }
+
+    /// Answer the pending master-bridge requests (the probes + the east-west
+    /// leg-1 index queries). The main loop calls this each iteration under
+    /// the engine write lock, so the scheduler stays single-writer.
+    fn drain_master_bridge(&mut self) {
+        let Some(queue) = &self.probe_queue else {
+            return;
+        };
+        let mut pending = queue.lock().expect("probe queue poisoned");
+        while let Some(request) = pending.pop_front() {
+            match request {
+                MasterBridgeRequest::Probe { prefix_tokens, reply } => {
+                    let answer = self.scheduler.probe_answer(&prefix_tokens);
+                    if reply.send(BridgeReply::Answer(answer)).is_err() {
+                        crate::log_warn!("probe reply dropped: the listener for the request is gone");
+                    }
+                }
+                MasterBridgeRequest::ShipPrefix { seq_id, prefix_tokens, reply } => {
+                    let (ok, blocks, prefix_len, hash) =
+                        self.scheduler.ship_prefix_indices(seq_id, &prefix_tokens);
+                    // The data build (the runner's caches; the master supplies
+                    // the block ids it owns): the package ships P -> D on the
+                    // PD channel; the D re-slices it for the target.
+                    let built = if ok {
+                        self.scheduler
+                            .try_ship_prefix_state(seq_id as usize, &blocks, prefix_len, hash)
+                    } else {
+                        false
+                    };
+                    let res = ShipPrefixResult { ok: built, cached_blocks: blocks, prefix_len };
+                    if reply.send(BridgeReply::Ship(res)).is_err() {
+                        crate::log_warn!("ship-prefix reply dropped: the listener for the request is gone");
+                    }
+                }
+            }
         }
     }
 
@@ -2628,6 +2737,12 @@ let (is_pd_server, runners, mtp_enabled, dflash_enabled, lora_enabled, work_read
 
                 let mut task_processed = 0;
 
+                // Phase 0: Answer any pending live-probe requests.
+                {
+                    let mut guard = engine.write();
+                    guard.drain_master_bridge();
+                }
+
                 // Phase 1: Schedule (engine lock held briefly)
                 let (prep, telemetry) = {
                     let mut guard = engine.write();
@@ -2823,23 +2938,28 @@ let (is_pd_server, runners, mtp_enabled, dflash_enabled, lora_enabled, work_read
         // reserve is separate; the KV pool IS the KV budget.
         let max_probe_ctx = available_pool / bytes_per_token.max(1);
         // Probe chunk fractions of the SET (or DEFAULT) chunk: 1/4, 1/2, 1×, 2×, 4×, 8×.
-        // Proactive guard: filter candidates whose transient workspace exceeds the
-        // boot-planned runtime headroom, so a probe never attempts an OOM forward.
+        // The calibration CHECKS if there is enough KV for larger chunk probes.
+        // It emits the maths if there isn't. It probes the default chunk_size * 2 and * 4
+        // IF MEMORY allows. The proactive guard excludes only the chunks that would OOM,
+        // not the chunks that would be faster.
         let static_chunk = self.econfig.effective_prefill_chunk_size();
         let all_candidates: Vec<usize> = vec![
             static_chunk / 4, static_chunk / 2, static_chunk,
             static_chunk * 2, static_chunk * 4, static_chunk * 8,
         ];
-        // The transient workspace scales linearly with chunk size. The proactive
-        // guard excludes candidates whose per-chunk transient activation exceeds
-        // the boot-planned runtime headroom. The QSA group-selection reduction is
-        // a model-specific transient that the generic KV-pool estimate does not
-        // capture; the bound is the static chunk itself (the boot-planned
-        // envelope). Probing beyond the static chunk is the OOM class.
-        let chunk_candidates: Vec<usize> = all_candidates
-            .into_iter()
-            .filter(|&c| c <= static_chunk)
-            .collect();
+        let mut chunk_candidates: Vec<usize> = Vec::new();
+        for &c in &all_candidates {
+            let needed_blocks = c.div_ceil(self.econfig.block_size);
+            let free_blocks = self.scheduler.block_manager.get_num_free_blocks();
+            if free_blocks >= needed_blocks {
+                chunk_candidates.push(c);
+            } else {
+                crate::log_warn!(
+                    "[qos] calibration: chunk {c} EXCLUDED: need {needed_blocks} blocks, have {free_blocks} free (shortfall: {})",
+                    needed_blocks.saturating_sub(free_blocks)
+                );
+            }
+        }
         let max_model_len = self.econfig.max_model_len.unwrap_or(32768);
         // Context classes: the REAL workload shapes the operator cares about.
         // Not hardcoded [16384, 65536]. Filter by max_model_len and pool capacity.
@@ -2850,12 +2970,11 @@ let (is_pd_server, runners, mtp_enabled, dflash_enabled, lora_enabled, work_read
             .collect();
         let decode_steps = 1;
         crate::log_info!(
-            "[qos] calibration envelope (boot-reported): pool={} MiB, {} B/token, max_probe_ctx={}, chunk candidates {:?} (≤ static {}), ctx classes {:?} concurrent ≤ 2",
+            "[qos] calibration envelope (boot-reported): pool={} MiB, {} B/token, max_probe_ctx={}, chunk candidates {:?} (memory-checked, not default-filtered), ctx classes {:?} concurrent ≤ 2",
             available_pool / (1024 * 1024),
             bytes_per_token,
             max_probe_ctx,
             chunk_candidates,
-            static_chunk,
             ctx_classes
         );
 
@@ -3075,6 +3194,124 @@ fn session_usage(sequence: Option<&Sequence>) -> (usize, String) {
         status => status,
     };
     (seq.len(), status.to_string())
+}
+
+/// Spawn one probe-listener thread per rank (the prefiller live-signal bridge).
+fn spawn_probe_listeners(
+    seed: &str,
+    num_ranks: usize,
+    queue: Arc<std::sync::Mutex<VecDeque<MasterBridgeRequest>>>,
+) {
+    for rank in 0..num_ranks {
+        let seed = seed.to_string();
+        let queue = queue.clone();
+        std::thread::Builder::new()
+            .name(format!("probe-listener-{seed}-{rank}"))
+            .spawn(move || run_probe_listener(&seed, rank, queue))
+            .expect("failed to spawn the probe listener");
+    }
+}
+
+/// The per-rank probe listener: bind the probe socket, accept the runner connection,
+/// and serve probe requests by forwarding them to the main loop over the shared queue.
+fn run_probe_listener(
+    seed: &str,
+    rank: usize,
+    queue: Arc<std::sync::Mutex<VecDeque<MasterBridgeRequest>>>,
+) {
+    use interprocess::local_socket::traits::Listener;
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions};
+    let sock_name = format!("{seed}@xinfer-probe-{rank}");
+    let ns = match sock_name.to_ns_name::<GenericNamespaced>() {
+        Ok(ns) => ns,
+        Err(e) => {
+            crate::log_error!("probe listener rank {rank}: invalid socket name: {e}");
+            return;
+        }
+    };
+    let listener = match ListenerOptions::new().name(ns).create_sync() {
+        Ok(l) => l,
+        Err(e) => {
+            crate::log_error!("probe listener rank {rank}: bind failed: {e}");
+            return;
+        }
+    };
+    crate::log_info!("probe listener rank {rank} bound on the probe socket");
+    loop {
+        let stream = match listener.accept() {
+            Ok(s) => s,
+            Err(e) => {
+                crate::log_error!("probe listener rank {rank}: accept failed: {e}");
+                return;
+            }
+        };
+        serve_probe_stream(rank, stream, &queue);
+    }
+}
+
+/// Serve one master-bridge connection: read a request (the probe or the
+/// east-west index query), forward it to the main loop, block on the reply,
+/// and write the response.
+fn serve_probe_stream(
+    rank: usize,
+    mut stream: interprocess::local_socket::Stream,
+    queue: &Arc<std::sync::Mutex<VecDeque<MasterBridgeRequest>>>,
+) {
+    loop {
+        // The request kind (the response writer needs the carried id).
+        enum Kind { Probe(u64), Ship(u64) }
+        let (mut req, kind) = match crate::runner::receive_formal(&mut stream) {
+            Ok(MessageType::ProbeAnswerRequest { probe_id, prefix_tokens }) => {
+                let (tx, _) = std::sync::mpsc::channel();
+                (
+                    MasterBridgeRequest::Probe { prefix_tokens, reply: tx },
+                    Kind::Probe(probe_id),
+                )
+            }
+            Ok(MessageType::ShipPrefixRequest { seq_id, prefix_tokens }) => {
+                let (tx, _) = std::sync::mpsc::channel();
+                (
+                    MasterBridgeRequest::ShipPrefix { seq_id, prefix_tokens, reply: tx },
+                    Kind::Ship(seq_id),
+                )
+            }
+            Ok(other) => {
+                crate::log_error!("probe listener rank {rank}: unexpected message {other:?}");
+                return;
+            }
+            Err(e) => {
+                crate::log_info!("probe listener rank {rank}: connection closed ({e})");
+                return;
+            }
+        };
+        // The real reply pair (the `reply` field above is a throwaway sender).
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        match &mut req {
+            MasterBridgeRequest::Probe { reply, .. } => *reply = reply_tx,
+            MasterBridgeRequest::ShipPrefix { reply, .. } => *reply = reply_tx,
+        }
+        queue.lock().expect("probe queue poisoned").push_back(req);
+        let reply = match reply_rx.recv() {
+            Ok(r) => r,
+            Err(_) => BridgeReply::Answer(ProbeAnswer::default()),
+        };
+        let resp = match (reply, kind) {
+            (BridgeReply::Answer(answer), Kind::Probe(probe_id)) => {
+                MessageType::ProbeAnswerResp { probe_id, answer }
+            }
+            (BridgeReply::Ship(res), Kind::Ship(seq_id)) => MessageType::ShipPrefixResp {
+                seq_id,
+                ok: res.ok,
+                cached_blocks: res.cached_blocks,
+                prefix_len: res.prefix_len,
+            },
+            // The main loop answers the matching kind (the reply is per-request).
+            _ => continue,
+        };
+        if crate::runner::send_formal(&mut stream, &resp).is_err() {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
