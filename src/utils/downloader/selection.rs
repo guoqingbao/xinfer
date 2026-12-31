@@ -110,7 +110,7 @@ impl HubListing {
             .then_some(info)
     }
 
-    fn catalog(&self, repo: &Path, external_engram: bool) -> Result<Catalog> {
+    fn catalog(&self, repo: &Path, external_engram: Option<&str>) -> Result<Catalog> {
         ensure!(valid_commit(&self.sha), "Invalid snapshot ID");
         let sizes = self
             .siblings
@@ -153,6 +153,8 @@ struct Catalog {
     models: BTreeMap<String, Vec<String>>,
     incomplete: Vec<String>,
     engram: Vec<String>,
+    // Some publishers share a selectable second shard across quantizations.
+    tables: BTreeMap<String, Vec<String>>,
     draft: Vec<String>,
     vision: Vec<String>,
     files: BTreeSet<String>,
@@ -160,6 +162,18 @@ struct Catalog {
 
 fn basename(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
+}
+
+fn matching_table(backbone: &str, table: &str) -> bool {
+    let name = basename(table).to_ascii_lowercase();
+    let Some((stem, _)) = name.split_once("-ngram-") else {
+        return false;
+    };
+    !stem.is_empty()
+        && basename(backbone)
+            .to_ascii_lowercase()
+            .strip_prefix(stem)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with('-'))
 }
 
 fn cache_dir() -> PathBuf {
@@ -198,7 +212,7 @@ fn scan(root: &Path, recurse: bool) -> Result<FileSizes> {
             if name.as_encoded_bytes().starts_with(b".") {
                 continue;
             }
-            if recurse && entry.file_type()?.is_dir() {
+            if (recurse || name == "ngram") && entry.file_type()?.is_dir() {
                 dirs.push(p);
             } else if Downloader::has_gguf_extension(&p) || name == "chat_template.jinja" {
                 if let Some(meta) = p.metadata().ok().filter(|m| m.is_file()) {
@@ -214,7 +228,7 @@ fn scan(root: &Path, recurse: bool) -> Result<FileSizes> {
 }
 
 impl Catalog {
-    fn from_listing(sizes: FileSizes, external_engram: bool) -> Result<Self> {
+    fn from_listing(sizes: FileSizes, external_engram: Option<&str>) -> Result<Self> {
         let mut cat = Self::new(sizes.keys().cloned().collect(), external_engram)?;
         cat.sizes = sizes;
         Ok(cat)
@@ -263,7 +277,11 @@ impl Catalog {
             .filter(|p| self.downloaded.contains(**p))
             .count();
         if complete == files.len() {
-            return if model.is_some() {
+            return if self.tables.get(name).is_some_and(|tables| {
+                !tables.is_empty() && !tables.iter().any(|path| self.downloaded.contains(path))
+            }) {
+                "Backbone ready · Select table"
+            } else if model.is_some() {
                 "Ready · Run"
             } else {
                 "Ready · Use"
@@ -292,8 +310,9 @@ impl Catalog {
         format!("Partial · {progress} · Resume")
     }
 
-    fn new(files: BTreeSet<String>, external_engram: bool) -> Result<Self> {
+    fn new(files: BTreeSet<String>, external_engram: Option<&str>) -> Result<Self> {
         let mut cat = Self::default();
+        let mut tables = Vec::new();
         let mut families = BTreeMap::<(&str, usize), Vec<String>>::new();
         for path in &files {
             ensure!(
@@ -309,6 +328,8 @@ impl Catalog {
             }
             if name.starts_with("mmproj") {
                 cat.vision.push(path.clone());
+            } else if name.contains("-ngram-") {
+                tables.push(path.clone());
             } else if name.contains("engram") || name.starts_with("ngram") {
                 cat.engram.push(path.clone());
             } else if name.starts_with("dspark")
@@ -329,13 +350,22 @@ impl Catalog {
             // Earlier V4.1 packs numbered the separate Engram as shard 6.
             let legacy = total == 6
                 && parts.len() == 5
-                && (external_engram || !cat.engram.is_empty())
+                && (external_engram.is_some() || !cat.engram.is_empty())
                 && prefix.to_lowercase().contains("deepseek-v4.1");
             let ordered = parts
                 .iter()
                 .enumerate()
                 .all(|(i, s)| *s == format!("{prefix}-{:05}-of-{total:05}.gguf", i + 1));
-            if ordered && (parts.len() == total || legacy) {
+            // Only pair an unnumbered table with a matching model stem.
+            // A normal numbered second shard always takes precedence.
+            if ordered && total == 2 && parts.len() == 1 {
+                let matches = |path: &str| matching_table(prefix, path);
+                let options: Vec<_> = tables.iter().filter(|s| matches(s)).cloned().collect();
+                if !options.is_empty() || external_engram.is_some_and(matches) {
+                    cat.tables.insert(parts[0].clone(), options);
+                }
+            }
+            if ordered && (parts.len() == total || legacy || cat.tables.contains_key(&parts[0])) {
                 cat.models.insert(parts[0].clone(), parts);
             } else {
                 cat.incomplete
@@ -413,6 +443,7 @@ impl Catalog {
         );
         let title = match flag {
             "--f" => "Model quantization",
+            "--ngram" if names[0].to_ascii_lowercase().contains("-ngram-") => "N-gram table",
             "--ngram" => "Engram",
             "--draft-model" => "Draft model",
             "--mmproj" if !self.engram.is_empty() => "Vision projector (download only)",
@@ -608,11 +639,13 @@ impl Request<'_> {
         {
             return false;
         }
-        self.engram
-            .is_none_or(|n| auxiliary("--ngram", n, &cat.engram).is_ok())
-            && self
-                .vision
-                .is_none_or(|n| n == "none" || auxiliary("--mmproj", n, &cat.vision).is_ok())
+        self.engram.is_none_or(|n| {
+            choices.iter().any(|first| {
+                auxiliary("--ngram", n, cat.tables.get(first).unwrap_or(&cat.engram)).is_ok()
+            })
+        }) && self
+            .vision
+            .is_none_or(|n| n == "none" || auxiliary("--mmproj", n, &cat.vision).is_ok())
             && self.draft.is_none_or(|n| {
                 (!native && !Downloader::has_gguf_extension(Path::new(n)))
                     || auxiliary("--draft-model", n, &cat.draft).is_ok()
@@ -620,6 +653,9 @@ impl Request<'_> {
     }
 
     fn is_v4(&self, cat: &Catalog, first: &str) -> bool {
+        if cat.tables.contains_key(first) {
+            return false;
+        }
         self.engram.is_some()
             || first.to_ascii_lowercase().contains("deepseek-v4.1-flash")
             || (!cat.engram.is_empty()
@@ -684,7 +720,7 @@ impl Request<'_> {
             .map(|dir| scan(dir, !file))
             .transpose()?
             .unwrap_or_default();
-        let mut cat = Catalog::from_listing(files, self.engram.is_some())?;
+        let mut cat = Catalog::from_listing(files, self.engram)?;
         cat.downloaded.clone_from(&cat.files);
         let mut remote = None;
         let repo = repo_dir(self.source);
@@ -696,7 +732,7 @@ impl Request<'_> {
         if online && (self.refresh || browse || !complete) {
             if revision == "main" && !self.refresh {
                 if let Some(info) = HubListing::load(&repo, root.as_deref()) {
-                    let saved = info.catalog(&repo, self.engram.is_some())?;
+                    let saved = info.catalog(&repo, self.engram)?;
                     if self.cached_selection(&saved) {
                         cat = saved;
                         remote = Some(info.sha);
@@ -718,7 +754,7 @@ impl Request<'_> {
                         {
                             return Ok(None);
                         }
-                        cat = info.catalog(&repo, self.engram.is_some())?;
+                        cat = info.catalog(&repo, self.engram)?;
                         if revision == "main" && !cat.models.is_empty() {
                             if let Err(e) = save_json(&repo.join("xinfer-gguf-catalog.json"), &info)
                             {
@@ -773,8 +809,20 @@ impl Request<'_> {
             "Use paired local GGUF and Engram paths or the xInfer CLI for DeepSeek V4.1"
         );
         let sources = &cat.models[&first];
+        let tables = cat.tables.get(&first);
+        let options = tables.unwrap_or(&cat.engram);
         let engram = if let Some(s) = self.engram {
-            Some(auxiliary("--ngram", s, &cat.engram)?)
+            let file = auxiliary("--ngram", s, options)?;
+            ensure!(
+                tables.is_none() || (!Path::new(&file).is_dir() && matching_table(&first, &file)),
+                "Expected a matching n-gram GGUF for {first}"
+            );
+            Some(file)
+        } else if let Some(options) = tables {
+            Some(
+                cat.choose("--ngram", options, false, prompt)?
+                    .context("Supply --ngram <GGUF table>")?,
+            )
         } else if native {
             Some(
                 cat.choose("--ngram", &cat.engram, false, prompt)?
@@ -783,10 +831,11 @@ impl Request<'_> {
         } else {
             None
         };
-        if prompt && self.engram.is_none() && cat.engram.len() == 1 {
+        if prompt && self.engram.is_none() && options.len() == 1 {
             if let Some(name) = &engram {
                 eprintln!(
-                    "Engram  {name}{}  ·  {}",
+                    "{}  {name}{}  ·  {}",
+                    if native { "Engram" } else { "N-gram table" },
                     cat.size_label(name),
                     cat.status(name)
                 );
@@ -869,11 +918,17 @@ impl Request<'_> {
                 .filter(|n| cached_path(n).is_none())
                 .map(String::as_str)
                 .collect::<Vec<_>>();
-            let partial = missing.iter().any(|n| {
-                cat.partial.contains_key(*n)
-                    || (cat.preferred.contains(&first) && cat.preferred.contains(*n))
-            }) || (sources.iter().any(|s| cat.downloaded.contains(s))
-                && sources.iter().any(|s| !cat.downloaded.contains(s)));
+            let partial = (tables.is_some()
+                && cat.downloaded.contains(&first)
+                && engram
+                    .as_ref()
+                    .is_some_and(|n| missing.contains(&n.as_str())))
+                || missing.iter().any(|n| {
+                    cat.partial.contains_key(*n)
+                        || (cat.preferred.contains(&first) && cat.preferred.contains(*n))
+                })
+                || (sources.iter().any(|s| cat.downloaded.contains(s))
+                    && sources.iter().any(|s| !cat.downloaded.contains(s)));
             if prompt && partial && !missing.is_empty() {
                 confirm_resume(cat, &missing)?;
             }
@@ -907,7 +962,7 @@ impl Request<'_> {
                 std::time::Duration::from_secs(5),
             )?)
         };
-        let weights = sources
+        let mut weights = sources
             .iter()
             .map(|s| fetch(s))
             .collect::<Result<Vec<_>>>()?;
@@ -929,14 +984,17 @@ impl Request<'_> {
             }
         }
         let primary = weights[0].clone();
-        if engram.is_some() && vision.is_some() {
+        if tables.is_some() {
+            weights.push(engram.clone().context("Missing n-gram shard")?);
+        }
+        if native && vision.is_some() {
             crate::log_warn!(
                 "DeepSeek V4.1 runs text only. The selected projector is available locally."
             );
         }
         let paths = ModelPaths {
             filenames: weights,
-            deepseek_engram: engram.as_ref().map(|aux| {
+            deepseek_engram: engram.as_ref().filter(|_| native).map(|aux| {
                 if aux.is_dir() {
                     aux.join("model.safetensors.index.json")
                 } else {
@@ -983,8 +1041,69 @@ mod tests {
     }
 
     #[test]
+    fn shared_second_shard_pairs_only_with_its_backbone() -> Result<()> {
+        let first = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf";
+        let q8 = "Qwen4-35B-A3B-ngram-Q8_0.gguf";
+        let bf16 = "Qwen4-35B-A3B-ngram-BF16.gguf";
+        let root = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let tables = root.join("ngram");
+        fs::create_dir_all(&tables)?;
+        fs::write(root.join(first), [])?;
+        fs::write(tables.join("other-ngram-Q8_0.gguf"), [])?;
+        let req = Request {
+            source: root.to_str().unwrap(),
+            selector: Some(first),
+            ..Default::default()
+        };
+        let catalog = || Catalog::from_listing(scan(&root, true)?, None);
+        assert!(!req.cached_selection(&catalog()?));
+        fs::write(tables.join(q8), [])?;
+        let direct = root.join(first);
+        let local = Request {
+            source: direct.to_str().unwrap(),
+            ..Default::default()
+        }
+        .resolve()?
+        .unwrap();
+        assert_eq!(local.paths.filenames, [direct, tables.join(q8)]);
+        fs::write(tables.join(bf16), [])?;
+        assert!(req.clone().resolve().is_err());
+        let req = Request {
+            engram: Some(q8),
+            ..req
+        };
+        let mut cat = catalog()?;
+        cat.downloaded.insert(first.to_owned());
+        assert_eq!(cat.status(first), "Backbone ready · Select table");
+        cat.downloaded.insert(format!("ngram/{q8}"));
+        assert_eq!(cat.status(first), "Ready · Run");
+        assert_eq!(cat.candidates(None), [first]);
+        assert!(req.cached_selection(&cat));
+        let selected = req.clone().resolve()?.unwrap();
+        assert_eq!(selected.paths.filenames, local.paths.filenames);
+        assert_eq!(selected.engram, Some(tables.join(q8)));
+        assert!(selected.paths.deepseek_engram.is_none());
+        let other = tables.join("other-ngram-Q8_0.gguf");
+        assert!(Request {
+            engram: other.to_str(),
+            ..req.clone()
+        }
+        .resolve()
+        .is_err());
+        fs::remove_file(tables.join(q8))?;
+        assert!(!req.cached_selection(&catalog()?));
+        let second = first.replace("00001", "00002");
+        fs::write(root.join(&second), [])?;
+        let cat = catalog()?;
+        assert!(cat.tables.is_empty());
+        assert_eq!(cat.models[first], [first, &second]);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn flat_selection_never_mixes_quantizations_or_auxiliaries() -> Result<()> {
-        let cat = Catalog::new(listing(), false)?;
+        let cat = Catalog::new(listing(), None)?;
         assert_eq!(cat.models.len(), 3);
         assert_eq!(cat.vision.len(), 2);
         assert_eq!(cat.draft, [DSPARK]);
@@ -1031,7 +1150,7 @@ mod tests {
         sizes.insert(ENGRAM.into(), Some(110_595_290_720));
         sizes.insert(PROJECTOR.into(), Some(518_043_616));
         sizes.insert("model-Q4_K_M.gguf".into(), Some(4_500_000_000));
-        let mut cat = Catalog::from_listing(sizes, false)?;
+        let mut cat = Catalog::from_listing(sizes, None)?;
         assert_eq!(cat.size_label(&key), " (121.04 GB)");
         assert_eq!(cat.size_label(ENGRAM), " (110.60 GB)");
         assert_eq!(cat.size_label(PROJECTOR), " (0.52 GB)");
@@ -1048,7 +1167,7 @@ mod tests {
                 .into_iter()
                 .flat_map(|dir| (1..=5).map(move |n| format!("{dir}/{}", shard("IQ1_M", n))))
                 .collect(),
-            false,
+            None,
         )?;
         let names = cat.candidates(None);
         let labels = model_labels(&names);
@@ -1071,17 +1190,17 @@ mod tests {
             vision: Some(PROJECTOR),
             ..Default::default()
         };
-        assert!(req.cached_selection(&Catalog::new(files.clone(), false)?));
+        assert!(req.cached_selection(&Catalog::new(files.clone(), None)?));
         for name in [ENGRAM, DSPARK, PROJECTOR, &shard("IQ1_M", 3)] {
             let mut partial = files.clone();
             partial.remove(name);
-            assert!(!req.cached_selection(&Catalog::new(partial, false)?));
+            assert!(!req.cached_selection(&Catalog::new(partial, None)?));
         }
         files.remove(&shard("IQ1_M", 5));
-        let cat = Catalog::new(files, false)?;
+        let cat = Catalog::new(files, None)?;
         assert!(cat.candidates(Some("IQ1_M")).is_empty());
         assert_eq!(cat.models.len(), 2);
-        assert!(Catalog::new(BTreeSet::from(["../outside.gguf".into()]), false).is_err());
+        assert!(Catalog::new(BTreeSet::from(["../outside.gguf".into()]), None).is_err());
         Ok(())
     }
 
@@ -1098,7 +1217,7 @@ mod tests {
         assert!(!repo.join("refs/main").exists());
         let saved = Pending::load(&repo).unwrap();
         assert_eq!(saved.commit, "abc123");
-        let cat = Catalog::new(saved.files, false)?;
+        let cat = Catalog::new(saved.files, None)?;
         assert_eq!(cat.candidates(None), [shard("IQ1_S", 1)]);
         assert_eq!(cat.models[&shard("IQ1_S", 1)].len(), 5);
         assert_eq!(cat.engram, [ENGRAM]);
@@ -1139,7 +1258,7 @@ mod tests {
                 .with_extension("part")
         };
         fs::write(part(&shard("IQ1_S", 1)), [0; 25])?;
-        let cat = saved.catalog(&repo, false)?;
+        let cat = saved.catalog(&repo, None)?;
         assert_eq!(cat.status(&shard("IQ1_S", 1)), "Partial · 5.0% · Resume");
         assert_eq!(cat.file_progress(&shard("IQ1_S", 1)), "25.0%  25 B / 100 B");
         assert_eq!(
@@ -1158,7 +1277,7 @@ mod tests {
         for i in 1..=5 {
             fs::write(root.join(shard("IQ2_XXS", i)), [0; 100])?;
         }
-        let cat = saved.catalog(&repo, false)?;
+        let cat = saved.catalog(&repo, None)?;
         assert_eq!(cat.status(&shard("IQ1_S", 1)), "Partial · 30.0% · Resume");
         assert_eq!(cat.status(&shard("IQ2_XXS", 1)), "Ready · Run");
         assert_eq!(cat.status(PROJECTOR), "Partial · 75.0% · Resume");

@@ -16,6 +16,12 @@ const STAGING: usize = 32 * MIB;
 const ENV: &str = "XINFER_METAL_DISK_CACHE_MB";
 type Weights = [Arc<QTensor>; 3];
 
+/// Large auxiliary tables and KV planning must still respect disk mode when
+/// every expert fits and the builder can omit the expert cache.
+pub(crate) fn requested() -> bool {
+    std::env::var_os(ENV).is_some_and(|v| !v.is_empty())
+}
+
 struct Part {
     file: Arc<File>,
     mapping: Option<memmap2::Mmap>,
@@ -750,16 +756,48 @@ mod tests {
 
     #[test]
     fn routed_prefill_and_decode_match_resident_across_shards() -> Result<()> {
-        routed_roundtrip(GgmlDType::Q2K)?;
-        routed_roundtrip(GgmlDType::Q2_0)
+        use GgmlDType::*;
+        for types in [
+            [Q8_0, Q4K, Q2K],
+            [Q8_0, Q4K, Q2_0],
+            [IQ1_M, IQ1_M, IQ2_XS],
+            [IQ1_S, IQ1_S, IQ2_XXS],
+            [IQ2_S, IQ2_S, IQ3_S],
+            [IQ3_XXS, IQ3_XXS, Q4K],
+        ] {
+            routed_roundtrip(types)?;
+        }
+        Ok(())
     }
 
-    fn routed_roundtrip(down_type: GgmlDType) -> Result<()> {
+    fn routed_roundtrip([gate_type, up_type, down_type]: [GgmlDType; 3]) -> Result<()> {
         let dev = Device::new_metal(0)?;
         let _guard = candle_core::InferenceMode::enter();
         let w = 256;
         let count = 6;
-        let mat = |seed: usize, dtype| -> Result<QTensor> {
+        let mat = |seed: usize, dtype: GgmlDType| -> Result<QTensor> {
+            if matches!(
+                dtype,
+                GgmlDType::IQ1_M
+                    | GgmlDType::IQ1_S
+                    | GgmlDType::IQ2_XXS
+                    | GgmlDType::IQ2_XS
+                    | GgmlDType::IQ2_S
+                    | GgmlDType::IQ3_S
+                    | GgmlDType::IQ3_XXS
+            ) {
+                // Native IQ blocks, with different patterns per expert and finite scales.
+                let stride = w * w / dtype.block_size() * dtype.type_size();
+                let packed: Vec<u8> = (0..count * stride)
+                    .map(|i| 0x20 | ((i / stride + i * seed) % 5) as u8)
+                    .collect();
+                return candle_core::quantized::ggml_file::qtensor_from_ggml(
+                    dtype,
+                    &packed,
+                    vec![count, w, w],
+                    &Device::Cpu,
+                );
+            }
             let values = (0..count * w * w)
                 .map(|i| ((i * seed % 193) as f32 - 96.) / 1100.)
                 .collect();
@@ -768,8 +806,8 @@ mod tests {
                 dtype,
             )
         };
-        let gate = mat(13, GgmlDType::Q8_0)?;
-        let up = mat(11, GgmlDType::Q4K)?;
+        let gate = mat(13, gate_type)?;
+        let up = mat(11, up_type)?;
         let down = if down_type == GgmlDType::Q2_0 {
             // Build native blocks with distinct rows and experts.
             let mut packed = vec![0u8; count * w * w / 64 * 18];

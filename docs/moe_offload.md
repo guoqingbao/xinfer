@@ -27,7 +27,15 @@ The startup log reports eligible layers and worker count. Prefill, batches,
 resident layers, routed experts, clipped activations and layers with active
 LoRA adapters continue to use Metal.
 
-For Qwen4, start with a 4 GiB expert cache on a 16 GiB Mac.
+The shared GGUF loader detects routed expert tensors and dense gate, up
+and down projections by their tensor names and shapes. Models that use
+`FusedMoeGGUF` or the standard three-projection `MLP` on a single Metal
+device share the cache automatically once you set the budget. Models with
+custom layer implementations or different weight layouts need an adapter.
+When a model has routed experts, the budget applies to those experts and
+dense and shared layers remain resident.
+
+For Qwen4, a 4 GiB expert cache is a starting point on a 16 GiB Mac.
 
 ```bash
 XINFER_METAL_DISK_CACHE_MB=4096 xinfer \
@@ -41,6 +49,28 @@ single token. Prefill batches that touch more experts are grouped by expert
 and returned to their original token order before reduction. The Qwen4 PLE
 table defaults to memory mapping in this mode. Leave
 `XINFER_QWEN4_PLE_STORAGE` unset or choose `mmap` on small Macs.
+
+The [ISTA-DASLab Qwen4 release](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
+uses a shared n-gram table as shard two. Choose the IQ2_S backbone and
+the Q8_0 table with the following command. Together they require about
+35.15 GB of disk space, excluding the optional vision projector.
+
+```bash
+XINFER_METAL_DISK_CACHE_MB=4096 XINFER_KV_BLOCK_MULTIPLIER=1 xinfer \
+    --m ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF \
+    --f Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf \
+    --ngram Qwen4-35B-A3B-ngram-Q8_0.gguf \
+    --mmproj none --max-model-len 4096 --max-num-seqs 1 --prefill-chunk-size 256 --agent
+```
+
+Omit `--ngram` in an interactive terminal to choose between the Q8_0 and
+BF16 tables when both are listed. Local directories and cached snapshots
+use the same file layout. The loader accepts the table in the `ngram/`
+subdirectory without renaming it. Qwen4 hashes token history to select
+16 rows per token. Disk mode maps the table even if all experts fit in
+memory. Only the selected rows are decoded. The OS manages the mapped
+pages independently of the Metal expert cache. The expert budget does
+not cap host memory or total Metal allocations.
 
 Muse Glimmer is dense. Every generated token needs every feed-forward layer,
 so each layer left on disk costs another read per token. The IQ2_S checkpoint

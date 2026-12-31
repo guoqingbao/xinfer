@@ -796,7 +796,7 @@ pub struct Args {
     #[arg(long, value_name = "FILE")]
     pub mmproj: Option<String>,
 
-    /// DeepSeek V4.1 Engram GGUF filename, local path or checkpoint directory.
+    /// Qwen4 n-gram GGUF or DeepSeek V4.1 Engram file or checkpoint directory.
     #[arg(long, value_name = "PATH")]
     pub ngram: Option<String>,
 
@@ -1110,7 +1110,10 @@ pub(crate) fn prepare_server_model(
         *model_id = None;
     }
     *weight_file = Some(selected.primary.to_string_lossy().into_owned());
-    *weight_path = selected.engram.map(|p| p.to_string_lossy().into_owned());
+    *weight_path = selected
+        .engram
+        .filter(|_| selected.paths.deepseek_engram.is_some())
+        .map(|p| p.to_string_lossy().into_owned());
     if let Some(path) = selected.draft {
         *draft_model = Some(path.to_string_lossy().into_owned());
     }

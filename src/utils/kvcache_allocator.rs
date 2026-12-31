@@ -1382,7 +1382,7 @@ impl KVCacheAllocator {
             metal_available_bytes(
                 sys.available_memory(),
                 max_mem.saturating_sub(alloc_mem),
-                std::env::var_os("XINFER_METAL_DISK_CACHE_MB").is_some_and(|v| !v.is_empty()),
+                crate::models::layers::moe_offload::disk::requested(),
             )
         };
 

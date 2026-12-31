@@ -172,6 +172,7 @@ fn make_vocab_layout(
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum PleTableDtype {
     Iq4Nl,
+    Q8_0,
     F8E4M3,
     BF16,
     F16,
@@ -192,6 +193,7 @@ impl PleTableDtype {
     fn row_bytes(self, width: usize) -> usize {
         match self {
             Self::Iq4Nl => width / 32 * 18,
+            Self::Q8_0 => width / 32 * 34,
             Self::F8E4M3 => width,
             Self::BF16 | Self::F16 => width * 2,
             Self::F32 => width * 4,
@@ -455,6 +457,17 @@ impl PleTable {
         let start = shard.data_offset + row * self.dtype.row_bytes(n);
         let bytes = shard.data.as_slice();
         match self.dtype {
+            PleTableDtype::Q8_0 => {
+                let data = bytes
+                    .get(start..start + self.dtype.row_bytes(n))
+                    .ok_or_else(|| candle_core::Error::Msg("Truncated Q8_0 PLE row".into()))?;
+                for (block, values) in data.chunks_exact(34).zip(dst.chunks_exact_mut(32)) {
+                    let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+                    for (value, &q) in values.iter_mut().zip(&block[2..]) {
+                        *value = d * q as i8 as f32;
+                    }
+                }
+            }
             PleTableDtype::Iq4Nl => {
                 // Each IQ4_NL block has an f16 scale followed by 16 bytes
                 // containing the low and high halves of a 32-element row block.
@@ -893,6 +906,7 @@ impl Qwen4Ple {
         let (data, kind, rows, head_dim) = vb.mmap_root_matrix("per_layer_token_embd.weight")?;
         let table_dtype = match kind {
             GgmlDType::IQ4_NL => PleTableDtype::Iq4Nl,
+            GgmlDType::Q8_0 => PleTableDtype::Q8_0,
             GgmlDType::BF16 => PleTableDtype::BF16,
             GgmlDType::F16 => PleTableDtype::F16,
             GgmlDType::F32 => PleTableDtype::F32,
@@ -910,7 +924,7 @@ impl Qwen4Ple {
             candle_core::bail!("Invalid Qwen4 GGUF PLE hash layout for table [{rows}, {head_dim}]");
         }
         #[cfg(feature = "metal")]
-        let disk = vb.disk.is_some();
+        let disk = device.is_metal() && crate::models::layers::moe_offload::disk::requested();
         #[cfg(not(feature = "metal"))]
         let disk = false;
         let (data, ram_bytes) = if Self::ram_backed(disk)? {
@@ -927,6 +941,10 @@ impl Qwen4Ple {
             );
             (PleShardData::Ram(Arc::new(bytes)), len)
         } else {
+            crate::log_info!(
+                "Qwen4 GGUF PLE: mapping {:.2} GiB of {kind:?} weights for on-demand row lookup",
+                data.len() as f64 / (1u64 << 30) as f64
+            );
             // Hash lookups are scattered. Avoid reading large, unrelated ranges
             // for every page fault, particularly on network filesystems.
             #[cfg(unix)]
@@ -1680,6 +1698,54 @@ mod tests {
             state.conv_state.flatten_all()?.to_vec1::<f32>()?,
             [3., 4., 5., 6., 5., 6.]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn q8_0_gather_reads_signed_blocks_from_second_gguf_shard() -> Result<()> {
+        use crate::utils::gguf_varbuilder::VarBuilder;
+        use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+        let path = || std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let files = [path(), path()];
+        let values = Tensor::arange(0u32, 128, &Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .affine(0.5, -42.)?
+            .reshape((2, 64))?;
+        let tensor = QTensor::quantize(&values, GgmlDType::Q8_0)?;
+        let key = "per_layer_token_embd.weight";
+        gguf_file::write(&mut std::fs::File::create(&files[0])?, &[], &[])?;
+        gguf_file::write(
+            &mut std::fs::File::create(&files[1])?,
+            &[],
+            &[(key, &tensor)],
+        )?;
+        let vb = VarBuilder::from_gguf_files(&files, &Device::Cpu)?;
+        let (data, kind, rows, head_dim) = vb.mmap_root_matrix(key)?;
+        assert_eq!(kind, GgmlDType::Q8_0);
+        let table = PleTable {
+            shards: vec![Some(PleShard {
+                data: PleShardData::Mmap(Arc::new(data)),
+                data_offset: 0,
+                rows,
+            })],
+            shard_rows: rows,
+            head_dim,
+            dtype: PleTableDtype::Q8_0,
+            scale: 1.,
+            fp8_lut: [0.; 256],
+            ram_bytes: 0,
+        };
+        let reference = tensor.dequantize(&Device::Cpu)?.to_vec2::<f32>()?;
+        assert_eq!(
+            table.gather(&[1, 0, 1])?,
+            [&reference[1][..], &reference[0], &reference[1]].concat()
+        );
+        assert!(table.gather(&[2]).is_err());
+        drop(table);
+        drop(vb);
+        for file in files {
+            std::fs::remove_file(file)?;
+        }
         Ok(())
     }
 
