@@ -1064,32 +1064,28 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
             .get(&verify_len)
             .ok_or_else(|| candle_core::Error::msg("MTP graphs not captured"))?;
 
-        mtp_vars.input_ids.zero_()?;
+        // Each graph has one exact verification width. Only the page arrays
+        // have an unused tail when a short context replays a larger cache.
         mtp_vars.input_ids.copy_(input_ids, 0)?;
-        mtp_vars.positions.zero_()?;
         mtp_vars.positions.copy_(positions, 0)?;
 
         if let Some(ms_mapping) = input_metadata.mamba_slot_mapping.as_ref() {
-            mtp_vars.mamba_slot_mapping.zero_()?;
             mtp_vars.mamba_slot_mapping.copy_(ms_mapping, 0)?;
         }
 
-        mtp_vars.slot_mapping.zero_()?;
         mtp_vars
             .slot_mapping
             .copy_(&input_metadata.slot_mapping, 0)?;
 
         if let Some(c_lens) = input_metadata.context_lens.as_ref() {
-            mtp_vars.context_lens.zero_()?;
             mtp_vars.context_lens.copy_(c_lens, 0)?;
         }
 
         if let Some(b_tables) = input_metadata.block_tables.as_ref() {
-            let padded_table = b_tables
-                .pad_with_zeros(1, 0, max_num_blocks - b_tables.dim(1)?)?
-                .contiguous()?;
-            mtp_vars.block_tables.zero_()?;
-            mtp_vars.block_tables.copy_(&padded_table, 0)?;
+            if b_tables.dim(1)? < max_num_blocks {
+                mtp_vars.block_tables.zero_()?;
+            }
+            mtp_vars.block_tables.slice_set(b_tables, 1, 0)?;
         }
 
         if let Some(cu_q) = input_metadata.cu_seqlens_q.as_ref() {
@@ -1101,11 +1097,9 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
 
         #[cfg(feature = "flashinfer")]
         if let Some(fm) = input_metadata.flashinfer_metadata.as_ref() {
-            mtp_vars.flashinfer_indptr.zero_()?;
             mtp_vars.flashinfer_indptr.copy_(&fm.indptr, 0)?;
             mtp_vars.flashinfer_indices.zero_()?;
             mtp_vars.flashinfer_indices.copy_(&fm.indices, 0)?;
-            mtp_vars.flashinfer_last_len.zero_()?;
             mtp_vars.flashinfer_last_len.copy_(&fm.last_len, 0)?;
             let batch_indices = fm.batch_indices.as_ref().ok_or_else(|| {
                 candle_core::Error::msg("mtp replay requires flashinfer batch_indices")
@@ -1113,9 +1107,7 @@ impl<M: CudaGraphModule> GraphCapturer<M> {
             let positions = fm.positions.as_ref().ok_or_else(|| {
                 candle_core::Error::msg("mtp replay requires flashinfer positions")
             })?;
-            mtp_vars.flashinfer_batch_indices.zero_()?;
             mtp_vars.flashinfer_batch_indices.copy_(batch_indices, 0)?;
-            mtp_vars.flashinfer_positions.zero_()?;
             mtp_vars.flashinfer_positions.copy_(positions, 0)?;
 
             if let Some(params) = self.flashinfer_kv_params {

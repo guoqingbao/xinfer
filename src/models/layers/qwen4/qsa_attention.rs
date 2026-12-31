@@ -32,28 +32,42 @@ fn qsa_query_tile_rows(seq_len: usize, n_heads: usize, k_len: usize) -> usize {
 // Completed groups live in position-addressed pages. Only the running sum
 // for the incomplete group must be rewound when verification rejects a suffix.
 #[derive(Clone)]
-struct QsaVerifyHistory {
-    offset: usize,
-    start_pos: usize,
-    before: Tensor,
-    keys: Tensor,
+enum QsaVerifyHistory {
+    #[cfg(feature = "cuda")]
+    Prefixes(Tensor),
+    Rows {
+        offset: usize,
+        start_pos: usize,
+        before: Tensor,
+        keys: Tensor,
+    },
 }
 
 impl QsaVerifyHistory {
     fn retained_sum(&self, keep: usize, ratio: usize) -> Result<Tensor> {
-        if keep > self.keys.dim(0)? {
+        let (start_pos, before, keys) = match self {
+            #[cfg(feature = "cuda")]
+            Self::Prefixes(rows) => return rows.narrow(0, keep, 1),
+            Self::Rows {
+                start_pos,
+                before,
+                keys,
+                ..
+            } => (*start_pos, before, keys),
+        };
+        if keep > keys.dim(0)? {
             candle_core::bail!("Qwen4 QSA verify prefix out of bounds");
         }
-        let remainder = (self.start_pos + keep) % ratio;
+        let remainder = (start_pos + keep) % ratio;
         let mut sum = if remainder > keep {
-            self.before.clone()
+            before.clone()
         } else {
-            self.before.zeros_like()?
+            before.zeros_like()?
         };
         // Match the indexer's FP32 accumulation order, including a partial
         // group carried across the boundary from the previous decode step.
         for row in keep.saturating_sub(remainder)..keep {
-            sum = (sum + self.keys.narrow(0, row, 1)?)?;
+            sum = (sum + keys.narrow(0, row, 1)?)?;
         }
         Ok(sum)
     }
@@ -234,7 +248,9 @@ impl Qwen4QSAAttention {
             .unwrap()
             .clone()
             .ok_or_else(|| candle_core::Error::Msg("Missing QSA graph history".into()))?;
-        snapshot.start_pos = start_pos;
+        if let QsaVerifyHistory::Rows { start_pos: pos, .. } = &mut snapshot {
+            *pos = start_pos;
+        }
         let mut verify = self.verify.lock().unwrap();
         verify.clear();
         verify.push(snapshot);
@@ -248,7 +264,11 @@ impl Qwen4QSAAttention {
             .map_err(|_| candle_core::Error::Msg("QSA verify lock poisoned".into()))?;
         let history = verify
             .iter()
-            .find(|h| h.offset == offset)
+            .find(|h| match h {
+                #[cfg(feature = "cuda")]
+                QsaVerifyHistory::Prefixes(_) => offset == 0,
+                QsaVerifyHistory::Rows { offset: base, .. } => *base == offset,
+            })
             .ok_or_else(|| candle_core::Error::Msg("Missing Qwen4 QSA verify history".into()))?;
         let sum = history.retained_sum(keep, self.compress_ratio)?;
         let pending = self
@@ -258,9 +278,8 @@ impl Qwen4QSAAttention {
         let pending = pending
             .as_ref()
             .ok_or_else(|| candle_core::Error::Msg("Missing QSA accumulator".into()))?;
-        pending
-            .narrow(0, 0, 1)?
-            .copy_(&sum, slot * self.indexer_head_dim)
+        // The retained prefix may be a view into the middle of the graph buffer.
+        pending.slice_set(&sum, 0, slot)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -278,6 +297,45 @@ impl Qwen4QSAAttention {
         let packed = self.index_qk_proj.forward(xs)?;
         let pending = self.pending_accumulator(key_cache)?;
         if let Some(meta) = verify {
+            #[cfg(feature = "cuda")]
+            if packed.device().is_cuda()
+                && meta.block_tables_host.is_none()
+                && cu_seqlens_q.is_some()
+                && self.indexer_kv_heads == 1
+                && seq_slots.dim(0)? == 1
+            {
+                // Graph widths are captured largest first. Reuse the same allocation
+                // so rollback can select one completed prefix without replaying adds.
+                let rows = packed.dim(0)? + 1;
+                let mut graph = self.graph_verify.lock().unwrap();
+                if graph.is_none() {
+                    *graph = Some(QsaVerifyHistory::Prefixes(Tensor::zeros(
+                        (rows, self.indexer_head_dim),
+                        DType::F32,
+                        packed.device(),
+                    )?));
+                }
+                let Some(QsaVerifyHistory::Prefixes(history)) = graph.as_ref() else {
+                    candle_core::bail!("Unexpected QSA graph history format");
+                };
+                return attention_rs::qwen4::qsa_prepare_packed_with_history(
+                    &packed,
+                    &self.q_norm,
+                    &self.k_norm,
+                    &rope.cos,
+                    &rope.sin,
+                    positions,
+                    cu_seqlens_q,
+                    seq_slots,
+                    &pending,
+                    self.indexer_heads,
+                    self.indexer_kv_heads,
+                    self.compress_ratio,
+                    self.indexer_eps,
+                    rope.is_rope_i,
+                    Some(&history.narrow(0, 0, rows)?),
+                );
+            }
             let before = pending.index_select(seq_slots, 0)?;
             let dim = self.indexer_head_dim;
             let keys = packed
@@ -294,16 +352,24 @@ impl Qwen4QSAAttention {
                 // Retain the device snapshots across CUDA graph launches.
                 let mut graph = self.graph_verify.lock().unwrap();
                 if graph.is_none() {
-                    *graph = Some(QsaVerifyHistory {
+                    *graph = Some(QsaVerifyHistory::Rows {
                         offset: 0,
                         start_pos: 0,
                         before: before.zeros_like()?,
                         keys: keys.zeros_like()?,
                     });
                 }
-                let snapshot = graph.as_ref().unwrap();
-                snapshot.before.copy_(&before, 0)?;
-                snapshot.keys.narrow(0, 0, keys.dim(0)?)?.copy_(&keys, 0)?;
+                if let Some(QsaVerifyHistory::Rows {
+                    before: initial,
+                    keys: rows,
+                    ..
+                }) = graph.as_ref()
+                {
+                    initial.copy_(&before, 0)?;
+                    rows.narrow(0, 0, keys.dim(0)?)?.copy_(&keys, 0)?;
+                } else {
+                    candle_core::bail!("Unexpected QSA graph history format");
+                }
             } else {
                 let lengths = meta.seqlens.as_deref().unwrap_or_default();
                 let ends = meta.context_lens_host.as_deref().unwrap_or_default();
@@ -320,7 +386,7 @@ impl Qwen4QSAAttention {
                     let start_pos = end.checked_sub(len).ok_or_else(|| {
                         candle_core::Error::Msg("Invalid QSA verify length".into())
                     })?;
-                    history.push(QsaVerifyHistory {
+                    history.push(QsaVerifyHistory::Rows {
                         offset,
                         start_pos: start_pos as usize,
                         before: before.narrow(0, i, 1)?,
@@ -887,7 +953,7 @@ fn dflash_qsa_rollback_matches_incremental_group_sums() -> Result<()> {
     let device = &candle_core::Device::Cpu;
     let keys = Tensor::from_vec((1..=8).map(|n| n as f32).collect(), (8, 1), device)?;
     for start_pos in 8..12 {
-        let history = QsaVerifyHistory {
+        let history = QsaVerifyHistory::Rows {
             offset: 8,
             start_pos,
             before: Tensor::new(&[[30f32]], device)?,

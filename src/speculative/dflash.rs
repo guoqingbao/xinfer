@@ -583,7 +583,7 @@ impl DraftGraph {
         context: &Tensor,
         anchor: u32,
     ) -> Result<Vec<u32>> {
-        let (capacity, hidden) = self.context.dims2()?;
+        let capacity = self.context.dim(0)?;
         let rows = context.dim(0)?;
         let start = capacity
             .checked_sub(rows)
@@ -598,12 +598,12 @@ impl DraftGraph {
         self.padding
             .copy_(&Tensor::new(padding.as_slice(), device)?, 0)?;
         let input = context.to_dtype(self.context.dtype())?;
-        let input = if input.layout().start_offset() == 0 {
-            input
-        } else {
-            input.force_contiguous()?
-        };
         if let Some(buffers) = &self.kv {
+            let input = if input.layout().start_offset() == 0 {
+                input
+            } else {
+                input.force_contiguous()?
+            };
             let mut caches = drafter.draft_kv.lock().unwrap();
             let kv = caches.entry(seq_id).or_default();
             drafter.draft_model.update_context_kv(&input, kv)?;
@@ -613,9 +613,9 @@ impl DraftGraph {
                 }
             }
         } else {
-            self.context
-                .narrow(0, 0, rows)?
-                .copy_(&input, start * hidden)?;
+            // A full sliding window is a contiguous view with a nonzero offset.
+            // Copy from that offset directly into the captured context buffer.
+            self.context.slice_set(&input.contiguous()?, 0, start)?;
         }
         self.graph.launch()?;
         self.output.to_vec1()
