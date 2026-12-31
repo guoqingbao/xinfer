@@ -1,5 +1,7 @@
 use anyhow::{ensure, Context, Result};
-use attention_rs::deepseek_v4::decoder::Weights;
+use attention_rs::deepseek_v4::decoder::{
+    index_source, Weights, ENGRAM_LAYERS, KV_SOURCES, LAST_COMPRESSOR,
+};
 use candle_core::quantized::gguf_file::Content;
 use memmap2::Mmap;
 use std::{
@@ -72,6 +74,86 @@ pub(crate) fn gguf_files(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+// A different depth can use the V4.1 kernels, but a different source
+// layout would read the wrong compressor or Engram table on a split.
+fn validate_layout(w: &Weights, text: &serde_json::Value, end: usize) -> Result<()> {
+    let depth = if w.gguf {
+        w.metadata
+            .get("deepseek41.block_count")
+            .context("missing block count")?
+            .to_u32()? as usize
+    } else {
+        text["num_hidden_layers"]
+            .as_u64()
+            .context("missing layer count")? as usize
+    };
+    ensure!(end <= depth, "V4.1 stage exceeds checkpoint depth");
+    let array = |gguf: &str, hf: &str| -> Result<Option<Vec<usize>>> {
+        if w.gguf {
+            if !w.metadata.contains_key(gguf) {
+                return Ok(None);
+            }
+            Ok(Some(
+                super::engram::array(w, gguf)?
+                    .into_iter()
+                    .map(|i| i as usize)
+                    .collect(),
+            ))
+        } else {
+            Ok(text
+                .get(hf)
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?)
+        }
+    };
+    for (gguf, hf, expected) in [
+        (
+            "deepseek41.attention.kv_source_layers",
+            "kv_source_layer_ids",
+            KV_SOURCES.as_slice(),
+        ),
+        (
+            "deepseek41.ple.layers",
+            "engram_layer_ids",
+            ENGRAM_LAYERS.as_slice(),
+        ),
+    ] {
+        if let Some(ids) = array(gguf, hf)? {
+            ensure!(
+                ids.into_iter()
+                    .eq(expected.iter().copied().filter(|&i| i < depth)),
+                "unsupported V4.1 {hf}"
+            );
+        }
+    }
+    if let Some(ids) = array(
+        "deepseek41.attention.indexer.source_layers",
+        "index_source_layer_ids",
+    )? {
+        ensure!(
+            ids.into_iter().eq((0..depth).filter(|&i| index_source(i))),
+            "unsupported V4.1 index sources"
+        );
+    }
+    if let Some(ratios) = array("deepseek41.attention.compress_ratios", "compress_ratios")? {
+        // HF also lists the draft layers after the target.
+        ensure!(
+            ratios
+                .into_iter()
+                .take(depth)
+                .eq((0..depth).map(|i| if i < KV_SOURCES[0] {
+                    0
+                } else if i < LAST_COMPRESSOR {
+                    2
+                } else {
+                    1
+                })),
+            "unsupported V4.1 compressor ratios"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn load_weights(
     path: &Path,
     hf: &Path,
@@ -129,18 +211,18 @@ pub(super) fn load_weights(
                 == "deepseek41",
             "expected deepseek41 GGUF"
         );
+        validate_layout(&w, &serde_json::Value::Null, layers.end)?;
     } else {
         let cfg: serde_json::Value = serde_json::from_reader(File::open(hf.join("config.json"))?)?;
         ensure!(
-            cfg["model_type"] == "deepseek_v41"
-                && cfg["text_config"]["hidden_size"] == D
-                && cfg["text_config"]["num_hidden_layers"] == 40,
+            cfg["model_type"] == "deepseek_v41" && cfg["text_config"]["hidden_size"] == D,
             "expected DeepSeek V4.1 Flash"
         );
+        validate_layout(&w, &cfg["text_config"], layers.end)?;
     }
     if hf.is_file() {
         ensure!(w.gguf, "a standalone Engram file requires a GGUF backbone");
-        if layers.start == 0 {
+        if ENGRAM_LAYERS.iter().any(|i| layers.contains(i)) {
             read_engram(&mut w, hf)?;
         }
         return Ok(w);
@@ -212,7 +294,7 @@ fn read_engram_tables(w: &mut Weights, path: &Path, rows: [usize; 2]) -> Result<
     let h =
         Content::read(&mut Cursor::new(&data[..])).with_context(|| path.display().to_string())?;
     let joined = h.tensor_infos.get("per_layer_token_embd.weight");
-    for (li, index) in [1, 14].into_iter().enumerate() {
+    for (li, index) in ENGRAM_LAYERS.into_iter().enumerate() {
         let key = format!("blk.{index}.engram_embd.weight");
         let info = joined
             .or_else(|| h.tensor_infos.get(&key))
@@ -257,6 +339,22 @@ fn read_engram_tables(w: &mut Weights, path: &Path, rows: [usize; 2]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_layout_extends_with_depth() -> Result<()> {
+        let mut text = serde_json::json!({
+            "num_hidden_layers":43,
+            "kv_source_layer_ids":[2,8,14,20],
+            "index_source_layer_ids":[2,8,14,20,24,28,32,36,40],
+            "engram_layer_ids":[1,14]
+        });
+        let w = Weights::default();
+        validate_layout(&w, &text, 43)?;
+        assert!(validate_layout(&w, &text, 44).is_err());
+        text["index_source_layer_ids"][8] = serde_json::json!(41);
+        assert!(validate_layout(&w, &text, 43).is_err());
+        Ok(())
+    }
 
     #[test]
     fn joined_iq4_nl_tables_use_packed_row_offsets() -> Result<()> {
@@ -305,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "set XINFER_TEST_NGRAM and XINFER_TEST_DSPARK to GGUF files"]
+    #[ignore = "set XINFER_TEST_GGUF, XINFER_TEST_NGRAM and XINFER_TEST_DSPARK"]
     fn auxiliary_gguf_layouts() -> Result<()> {
         let mut w = Weights::default();
         read_engram(&mut w, Path::new(&std::env::var("XINFER_TEST_NGRAM")?))?;
@@ -313,7 +411,13 @@ mod tests {
         let first = w.packed_table(1, a)?.unwrap();
         let second = w.packed_table(14, b)?.unwrap();
         assert!(first.range.end <= second.range.start || second.range.end <= first.range.start);
-        assert!(super::super::dspark::load(Path::new(&std::env::var("XINFER_TEST_DSPARK")?))?.gguf);
+        assert!(
+            super::super::dspark::load(
+                Path::new(&std::env::var("XINFER_TEST_DSPARK")?),
+                super::super::test_gguf_depth()?
+            )?
+            .gguf
+        );
         Ok(())
     }
 }
