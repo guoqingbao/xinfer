@@ -9,6 +9,26 @@ use candle_core::{DType, Result, Tensor};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+/// Peak scratch budget for fused QSA prefill scoring (`raw_dots` + `scores`).
+/// Keeps temporary GPU allocations O(1) regardless of context length.
+pub(crate) const MAX_QSA_SCORE_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Number of compressed key groups processed per K-chunk in 2D streaming top-k
+/// selection (`8192 * 128 * 4 B = 4 MiB`, L2-resident across query tiles).
+const QSA_PREFILL_K_TILE_GROUPS: usize = 8192;
+/// Maximum `topk` supported by `qsa_merge_topk_chunk`'s shared-memory bitonic
+/// merge (`2 * topk <= 4096` -> 32 KiB shared memory).
+const QSA_STREAMING_MERGE_MAX_TOPK: usize = 2048;
+
+fn qsa_query_tile_rows(seq_len: usize, n_heads: usize, k_len: usize) -> usize {
+    // Fused scoring holds `raw_dots` [rows * n_heads, k_len] and `scores` [rows, k_len] in F32.
+    let bytes_per_row = n_heads
+        .saturating_add(1)
+        .saturating_mul(k_len)
+        .saturating_mul(std::mem::size_of::<f32>())
+        .max(1);
+    (MAX_QSA_SCORE_SCRATCH_BYTES / bytes_per_row).clamp(1, seq_len.max(1))
+}
+
 // Completed groups live in position-addressed pages. Only the running sum
 // for the incomplete group must be rewound when verification rejects a suffix.
 #[derive(Clone)]
@@ -404,39 +424,103 @@ impl Qwen4QSAAttention {
                 .broadcast_as((seq_len, visible_end));
         }
 
-        let mut sources = Vec::with_capacity(visible_end);
-        for group in 0..visible_end {
-            let token_position = group * self.compress_ratio;
-            let page_index = token_position / block_size;
-            let page = *seqs.get(page_index).ok_or_else(|| {
-                candle_core::Error::Msg(format!(
-                    "Qwen4 QSA block table has no page {page_index} for visible group {group}"
-                ))
-            })? as usize;
-            let within_page = (token_position % block_size) / self.compress_ratio;
-            sources.push((page * page_groups + within_page) as u32);
-        }
-        let group_keys = if visible_end == 0 {
-            Tensor::zeros((1, head_dim), cache.dtype(), cache.device())?
-        } else {
-            let sources = Tensor::from_vec(sources, (visible_end,), cache.device())?;
-            attention_rs::qwen4::qsa_gather_groups(cache, &sources, head_dim)?
+        let gather_key_chunk = |k_start: usize, k_len: usize| -> Result<Tensor> {
+            let mut sources = Vec::with_capacity(k_len);
+            for group in k_start..k_start + k_len {
+                let token_position = group * self.compress_ratio;
+                let page_index = token_position / block_size;
+                let page = *seqs.get(page_index).ok_or_else(|| {
+                    candle_core::Error::Msg(format!(
+                        "Qwen4 QSA block table has no page {page_index} for visible group {group}"
+                    ))
+                })? as usize;
+                let within_page = (token_position % block_size) / self.compress_ratio;
+                sources.push((page * page_groups + within_page) as u32);
+            }
+            let sources = Tensor::from_vec(sources, (k_len,), cache.device())?;
+            let gathered = attention_rs::qwen4::qsa_gather_groups(cache, &sources, head_dim)?;
+            // Cast to F32 immediately so the lower-precision gather buffer is dropped before scoring.
+            gathered.to_dtype(DType::F32)?.transpose(0, 1)
         };
-        let group_count = group_keys.dim(0)?;
-        let q = q
-            .to_dtype(DType::F32)?
-            .reshape((seq_len * n_heads, head_dim))?;
-        let group_keys = group_keys.to_dtype(DType::F32)?;
-        let mut scores = q
-            .matmul(&group_keys.transpose(0, 1)?)?
-            .relu()?
-            .reshape((seq_len, n_heads, group_count))?
-            .sum(1)?;
-        scores = (scores / (head_dim as f64).sqrt())?;
 
-        attention_rs::qwen4::qsa_mask_scores_positions(&scores, positions, self.compress_ratio)?;
-        let topk = topk.min(group_count);
-        attention_rs::qwen4::qsa_select_topk(&scores, topk)
+        let q = q.to_dtype(DType::F32)?;
+        let score_scale = 1.0f32 / (head_dim as f32).sqrt();
+        let k_tile = QSA_PREFILL_K_TILE_GROUPS.max(topk);
+
+        // Single K-chunk fast path (contexts up to ~32k tokens, or fallback if
+        // topk exceeds the shared-memory merge limit): tile query rows to keep
+        // peak scratch within MAX_QSA_SCORE_SCRATCH_BYTES without merge overhead.
+        if visible_end <= k_tile || topk > QSA_STREAMING_MERGE_MAX_TOPK {
+            let k_chunk_t = gather_key_chunk(0, visible_end)?;
+            let tile_q = qsa_query_tile_rows(seq_len, n_heads, visible_end);
+            let mut tiles = Vec::with_capacity(seq_len.div_ceil(tile_q));
+            for row_start in (0..seq_len).step_by(tile_q) {
+                let rows = tile_q.min(seq_len - row_start);
+                let q_tile = q
+                    .narrow(0, row_start, rows)?
+                    .reshape((rows * n_heads, head_dim))?;
+                let pos_tile = positions.narrow(0, row_start, rows)?;
+                let raw_dots = q_tile.matmul(&k_chunk_t)?;
+                let scores = attention_rs::qwen4::qsa_relu_sum_mask_scores(
+                    &raw_dots,
+                    &pos_tile,
+                    n_heads,
+                    0,
+                    self.compress_ratio,
+                    score_scale,
+                )?;
+                drop(raw_dots);
+                tiles.push(attention_rs::qwen4::qsa_select_topk(&scores, topk)?);
+            }
+            return if tiles.len() == 1 {
+                Ok(tiles.pop().unwrap())
+            } else {
+                Tensor::cat(&tiles.iter().collect::<Vec<_>>(), 0)
+            };
+        }
+
+        // 2D tiled streaming top-k across K-chunks (outer) and Q-tiles (inner).
+        // Each K-chunk gathers only `k_tile` compressed keys (4 MiB in F32) so
+        // both gathered keys and score scratch stay O(1) at arbitrary context lengths.
+        let running_scores = Tensor::zeros((seq_len, topk), DType::F32, cache.device())?;
+        let running_indices = Tensor::zeros((seq_len, topk), DType::U32, cache.device())?;
+        for (chunk_idx, k_start) in (0..visible_end).step_by(k_tile).enumerate() {
+            let k_len = k_tile.min(visible_end - k_start);
+            let k_chunk_t = gather_key_chunk(k_start, k_len)?;
+            let tile_q = qsa_query_tile_rows(seq_len, n_heads, k_len);
+            let running_k = if chunk_idx == 0 { 0 } else { topk };
+            for row_start in (0..seq_len).step_by(tile_q) {
+                let rows = tile_q.min(seq_len - row_start);
+                let q_tile = q
+                    .narrow(0, row_start, rows)?
+                    .reshape((rows * n_heads, head_dim))?;
+                let pos_tile = positions.narrow(0, row_start, rows)?;
+                let raw_dots = q_tile.matmul(&k_chunk_t)?;
+                let scores = attention_rs::qwen4::qsa_relu_sum_mask_scores(
+                    &raw_dots,
+                    &pos_tile,
+                    n_heads,
+                    k_start,
+                    self.compress_ratio,
+                    score_scale,
+                )?;
+                drop(raw_dots);
+                let local_indices = if k_len > topk {
+                    Some(attention_rs::qwen4::qsa_select_topk(&scores, topk)?)
+                } else {
+                    None
+                };
+                attention_rs::qwen4::qsa_merge_topk_chunk(
+                    &scores,
+                    local_indices.as_ref(),
+                    &running_scores.narrow(0, row_start, rows)?,
+                    &running_indices.narrow(0, row_start, rows)?,
+                    k_start,
+                    running_k,
+                )?;
+            }
+        }
+        Ok(running_indices)
     }
 
     fn prepare_selected_groups(
@@ -807,4 +891,28 @@ fn dflash_qsa_rollback_matches_incremental_group_sums() -> Result<()> {
         assert!(history.retained_sum(9, 4).is_err());
     }
     Ok(())
+}
+
+#[test]
+fn qsa_query_tiling_bounds_scratch_at_million_token_contexts() {
+    for (seq_len, n_heads, k_len) in [
+        (8192, 4, QSA_PREFILL_K_TILE_GROUPS),
+        (8192, 4, 32_768),
+        (8192, 4, 153_772),
+        (8192, 4, 362_240),
+        (8192, 8, QSA_PREFILL_K_TILE_GROUPS),
+        (16, 4, QSA_PREFILL_K_TILE_GROUPS),
+    ] {
+        let tile_q = qsa_query_tile_rows(seq_len, n_heads, k_len);
+        assert!((1..=seq_len).contains(&tile_q));
+        let scratch = tile_q * (n_heads + 1) * k_len * std::mem::size_of::<f32>();
+        assert!(
+            scratch <= MAX_QSA_SCORE_SCRATCH_BYTES || tile_q == 1,
+            "tile_q={tile_q} exceeded scratch budget: {scratch} > {MAX_QSA_SCORE_SCRATCH_BYTES}"
+        );
+        assert!(
+            tile_q.saturating_mul(k_len) <= i32::MAX as usize,
+            "tile_q * k_len would overflow i32"
+        );
+    }
 }
