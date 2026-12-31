@@ -43,7 +43,7 @@ Confirming a change restarts the same model with `--kvcache-dtype=fp8` or `--kvc
 - **Hugging Face** scans the local hub cache, including cached snapshots and their linked files. The search path follows `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, then `HF_HOME/hub`, with the usual default of `~/.cache/huggingface/hub` on Linux and macOS.
 - **Folders** lists directories you add. Choose **Add model cache folder** for a trusted absolute path on the server. The library checks the folder and its immediate subfolders. Add a deeper directory directly if needed. Removing a folder only removes its saved scan location. Use **Rescan models** after changing files or GPU workloads.
 
-For DeepSeek V4.1, **Engram host memory** lets you cache rows on demand with a suggested 20% of available RAM or load all weights at startup. Confirm the restart after active jobs finish. DSpark uses one GPU and one active sequence per server. Multiple chats on that server queue for inference.
+For DeepSeek V4.1, **Engram host memory** lets you cache rows on demand with a suggested 20% of available RAM or load all weights at startup. Confirm the restart after active jobs finish. DSpark supports one active sequence on a single GPU or on two CUDA GPUs with NCCL (`--d 0,1`). Multiple chats on that server queue for inference.
 
 **DFlash2** drafts appear alongside matching Qwen3.5, Qwen3-VL and Qwen4 targets. Discovery checks the model family, hidden size, vocabulary and target layers. Keep the Qwen version in the draft folder name if the checkpoint does not identify its target. For a directly launched local model, xInfer also checks adjacent folders with `dflash` in their names. Older DFlash checkpoints appear with an explanation and cannot be enabled.
 

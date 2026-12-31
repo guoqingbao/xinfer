@@ -168,7 +168,9 @@ On Apple silicon, the Metal working set includes dense projections, paged KV and
 
 DSpark shares the target model’s embedding and vocabulary head. Its three layers keep separate context keys. Metal verifies proposed positions sequentially, so throughput depends on how many experts fit in memory and how many tokens the target accepts.
 
-Set `--draft-model` to enable up to five proposals per step. Override with `--num-speculative-tokens 1` through `5`. Use one GPU and greedy sampling (`--temperature 0` in the request or CLI). Concurrent active sequences, constrained generation, nonzero frequency or presence penalties and stochastic sampling use ordinary decoding. To disable DSpark, omit both draft options.
+For two CUDA GPUs, build with `cuda,nccl` and add `--d 0,1` to the [server command](#start-the-server). Rank 0 runs layers 0–19 and Engram. Rank 1 runs layers 20–39 and DSpark, with a local copy of the token embedding. The ranks agree on a common context length and prefill batch size. `XINFER_V4_VRAM_MIB` applies to each GPU separately. Leave room for CUDA and NCCL outside that model budget. Metal uses one GPU.
+
+Set `--draft-model` to enable up to five proposals per step. Override with `--num-speculative-tokens 1` through `5`. Use greedy sampling (`--temperature 0` in the request or CLI). Concurrent active sequences, constrained generation, nonzero frequency or presence penalties and stochastic sampling use ordinary decoding. To disable DSpark, omit both draft options.
 
 ## Official model
 

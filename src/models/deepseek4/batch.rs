@@ -37,13 +37,56 @@ impl History {
     }
 }
 
+struct Split {
+    exchange: AllReduce,
+    rank: usize,
+    device: Device,
+}
+
+impl Split {
+    // Both ranks must use the same page numbers and collective shapes, even
+    // when available VRAM and the local prefill workspaces differ.
+    fn limits(&self, local: [usize; 4]) -> Result<[usize; 4]> {
+        let mut data = [0f32; 8];
+        for (i, n) in local.iter().enumerate() {
+            data[self.rank * 4 + i] = *n as f32;
+        }
+        let both = self
+            .exchange
+            .apply(&Tensor::from_slice(&data, 8, &self.device)?)?
+            .to_vec1::<f32>()?;
+        let limits = std::array::from_fn(|i| both[i].min(both[4 + i]) as usize);
+        ensure!(limits.iter().all(|&n| n > 0), "empty V4.1 rank capacity");
+        Ok(limits)
+    }
+
+    // Only the head rank proposes. Exchange the count even during policy
+    // cooldown, so local timing differences can never desynchronize ranks.
+    fn share_draft(&self, draft: &mut Vec<u32>) -> Result<()> {
+        let mut packet = [0f32; 6];
+        packet[0] = draft.len() as f32;
+        for (dst, &id) in packet[1..].iter_mut().zip(draft.iter()) {
+            *dst = id as f32;
+        }
+        let data = self
+            .exchange
+            .apply(&Tensor::from_slice(&packet, 6, &self.device)?)?
+            .to_vec1::<f32>()?;
+        let n = data[0] as usize;
+        ensure!(n <= 5, "invalid DSpark proposal count");
+        draft.clear();
+        draft.extend(data[1..1 + n].iter().map(|&v| v as u32));
+        Ok(())
+    }
+}
+
 pub(super) struct Backend {
     pub(super) decoder: Decoder,
     engram: Option<Engram>,
     pub(super) monitor: super::engram::Monitor,
-    exchange: Option<AllReduce>,
-    #[cfg(feature = "cuda")]
-    rank: usize,
+    split: Option<Split>,
+    prefill_limit: usize,
+    verify_limit: usize,
     history: History,
     pub(super) policy: super::dspark::Policy,
     max_context: usize,
@@ -93,13 +136,15 @@ impl Backend {
             (2, 1) if layers > 20 => 20..layers,
             _ => anyhow::bail!("invalid V4.1 runner partition"),
         };
+        let draft = opts.draft.as_ref().filter(|_| local_layers.end == layers);
         let mut w = load_weights(
             weights,
             original,
             local_layers.clone(),
             local_layers.end == layers,
+            draft.is_some(),
         )?;
-        if let Some(path) = &opts.draft {
+        if let Some(path) = draft {
             w.draft = Some(Box::new(super::dspark::load(path)?));
         }
         let mut engram = if rank == 0 {
@@ -112,13 +157,35 @@ impl Backend {
         } else {
             None
         };
-        let decoder = Decoder::new_with_progress(&w, &opts.plan(local_layers), device, |loaded| {
-            // Equal update counts are required across IPC ranks. Only
-            // report intermediate layers for the single-shard loader.
-            if !split && loaded < layers {
-                progress(loaded);
-            }
-        })?;
+        let mut decoder =
+            Decoder::new_with_progress(&w, &opts.plan(local_layers), device, |loaded| {
+                // Equal update counts are required across IPC ranks. Only
+                // report intermediate layers for the single-shard loader.
+                if !split && loaded < layers {
+                    progress(loaded);
+                }
+            })?;
+        let split = split.then(|| Split {
+            exchange: AllReduce::new(comm),
+            rank,
+            device: device.clone(),
+        });
+        let mut prefill_limit = MAX_CONTEXT;
+        let mut verify_limit = decoder.wave_size();
+        if let Some(pair) = &split {
+            [
+                decoder.num_blocks,
+                decoder.max_context,
+                prefill_limit,
+                verify_limit,
+            ] = pair.limits([
+                decoder.num_blocks,
+                decoder.max_context,
+                decoder.prefill_width(MAX_CONTEXT),
+                verify_limit,
+            ])?;
+            crate::log_info!("V4.1 rank {rank}: {} tokens, {prefill_limit} prefill rows, {verify_limit} verification rows", decoder.max_context);
+        }
         let num_blocks = decoder.num_blocks;
         let max_context = decoder.max_context;
         if let Some(table) = &mut engram {
@@ -126,9 +193,9 @@ impl Backend {
         }
         Ok(Self {
             decoder,
-            exchange: split.then(|| AllReduce::new(comm)),
-            #[cfg(feature = "cuda")]
-            rank,
+            split,
+            prefill_limit,
+            verify_limit,
             engram,
             monitor: Default::default(),
             max_context,
@@ -151,6 +218,48 @@ impl Backend {
         Ok(())
     }
 
+    fn run_wave(
+        &mut self,
+        wave: &[Token<'_>],
+        is_prefill: bool,
+        logits: &mut attention_rs::deepseek_v4::decoder::Output,
+        pending: &mut [(usize, Pending)],
+    ) -> Result<()> {
+        let rows = |i: usize, li: usize| {
+            let (seq, lookup) = &mut pending[i];
+            self.monitor.take(
+                self.engram.as_ref().context("missing Engram")?,
+                *seq,
+                is_prefill,
+                &mut lookup[li],
+            )
+        };
+        match &self.split {
+            None => self.decoder.forward(wave, is_prefill, None, logits, rows)?,
+            #[cfg(feature = "metal")]
+            Some(_) => anyhow::bail!("V4.1 layer sharding requires CUDA"),
+            #[cfg(feature = "cuda")]
+            Some(pair) => {
+                // Only the producing rank writes to each zero-initialized
+                // tensor. Use the runner's existing NCCL collective so both
+                // ranks see identical logits for sampling.
+                let mut state = self.decoder.activations(wave.len())?;
+                if pair.rank == 0 {
+                    self.decoder
+                        .forward(wave, is_prefill, None, &mut state, rows)?;
+                }
+                let state = pair.exchange.apply(&state.into_tensor())?;
+                if pair.rank == 1 {
+                    self.decoder
+                        .forward(wave, is_prefill, Some(&state), logits, |_, _| {
+                            anyhow::bail!("unexpected Engram on rank 1")
+                        })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     // The draft and target use separate paged storage. Verification writes
     // only the current suffix. Unaccepted positions are outside the committed
     // sequence length and are overwritten before any later attention reads.
@@ -168,17 +277,25 @@ impl Backend {
             .saturating_sub(position);
         ensure!(room > 0 && width <= 5);
         // Overlap known-token Engram misses with the DSpark proposal.
-        let lookup = self.engram.as_ref().context("missing Engram")?;
         let counts = self.monitor.begin(seq, false);
         let mut pending = Vec::with_capacity(width + 1);
-        pending.push(lookup.request(
-            &self.history.append(pages, position, token)?,
-            true,
-            &counts,
-            |key| self.decoder.cached_rows(key),
-        ));
+        if let Some(lookup) = &self.engram {
+            pending.push((
+                seq,
+                lookup.request(
+                    &self.history.append(pages, position, token)?,
+                    true,
+                    &counts,
+                    |key| self.decoder.cached_rows(key),
+                ),
+            ));
+        }
         let mut draft = vec![];
-        if width > 0 && self.max_context - position >= 5 && room > 1 {
+        if self.split.as_ref().is_none_or(|pair| pair.rank == 1)
+            && width > 0
+            && self.max_context - position >= 5
+            && room > 1
+        {
             let (ids, confidence) = self.decoder.propose(position, token, pages)?;
             let n = confidence
                 .iter()
@@ -187,16 +304,28 @@ impl Backend {
                 .count();
             draft.extend_from_slice(&ids[..n]);
         }
+        if let Some(pair) = &self.split {
+            pair.share_draft(&mut draft)?;
+            ensure!(
+                draft.len() < room,
+                "DSpark proposal exceeds available pages"
+            );
+        }
         let ids = std::iter::once(token)
             .chain(draft.iter().copied())
             .collect::<Vec<_>>();
-        for (i, &id) in ids.iter().enumerate().skip(1) {
-            pending.push(lookup.request(
-                &self.history.append(pages, position + i, id)?,
-                true,
-                &counts,
-                |key| self.decoder.cached_rows(key),
-            ));
+        if let Some(lookup) = &self.engram {
+            for (i, &id) in ids.iter().enumerate().skip(1) {
+                pending.push((
+                    seq,
+                    lookup.request(
+                        &self.history.append(pages, position + i, id)?,
+                        true,
+                        &counts,
+                        |key| self.decoder.cached_rows(key),
+                    ),
+                ));
+            }
         }
         let mut logits = self.decoder.logits(ids.len())?;
         let rows = ids
@@ -210,16 +339,38 @@ impl Backend {
                 uncached_following: 0,
             })
             .collect::<Vec<_>>();
-        for (chunk, group) in rows.chunks(self.decoder.wave_size()).enumerate() {
-            let base = chunk * self.decoder.wave_size();
-            self.decoder
-                .forward(group, false, None, &mut logits, |r, layer| {
-                    self.monitor
-                        .take(lookup, seq, false, &mut pending[base + r][layer])
-                })?;
+        for (chunk, group) in rows.chunks(self.verify_limit).enumerate() {
+            let base = (chunk * self.verify_limit).min(pending.len());
+            self.run_wave(group, false, &mut logits, &mut pending[base..])?;
         }
-        self.monitor.report(lookup, seq, false, false, false);
+        if let Some(lookup) = &self.engram {
+            self.monitor.report(lookup, seq, false, false, false);
+        }
         Ok((draft, logits.into_tensor()))
+    }
+
+    pub(super) fn verify_result(
+        &self,
+        logits: &Tensor,
+        draft: &[u32],
+    ) -> candle_core::Result<crate::speculative::MtpVerifyResult> {
+        let Some(pair) = &self.split else {
+            return crate::speculative::verify_draft_greedy(logits, draft);
+        };
+        // Only rank 1 owns the head. Exchange at most six exact token IDs
+        // instead of reducing a full vocabulary for each verified position.
+        use candle_core::{DType, D};
+        let ids = if pair.rank == 1 {
+            logits.argmax(D::Minus1)?.to_dtype(DType::F32)?
+        } else {
+            Tensor::zeros(draft.len() + 1, DType::F32, &pair.device)?
+        };
+        let target = pair
+            .exchange
+            .apply(&ids)?
+            .to_dtype(DType::U32)?
+            .to_vec1::<u32>()?;
+        crate::speculative::verify::verify_sampled_block(&target, draft)
     }
 
     pub(super) fn forward(
@@ -278,7 +429,8 @@ impl Backend {
             // A tile spanning different sequences has no common suffix.
             let single = queries.len() == 1;
             let width = if single {
-                self.decoder.prefill_width(queries[0].2.len())
+                self.decoder
+                    .prefill_width(queries[0].2.len().min(self.prefill_limit))
             } else {
                 1
             };
@@ -314,43 +466,7 @@ impl Backend {
                     });
                 }
             }
-            let rows = |i: usize, li: usize| {
-                let (seq, lookup) = &mut pending[i];
-                self.monitor.take(
-                    self.engram.as_ref().context("missing Engram")?,
-                    *seq,
-                    is_prefill,
-                    &mut lookup[li],
-                )
-            };
-            match &self.exchange {
-                None => self
-                    .decoder
-                    .forward(&wave, is_prefill, None, &mut logits, rows)?,
-                #[cfg(feature = "metal")]
-                Some(_) => anyhow::bail!("V4.1 layer sharding requires CUDA"),
-                #[cfg(feature = "cuda")]
-                Some(exchange) => {
-                    // Only the producing rank writes to each zero-initialized
-                    // tensor. Use the runner's existing NCCL collective so both
-                    // ranks see identical logits for sampling.
-                    let mut state = self.decoder.activations(wave.len())?;
-                    if self.rank == 0 {
-                        self.decoder
-                            .forward(&wave, is_prefill, None, &mut state, rows)?;
-                    }
-                    let state = exchange.apply(&state.into_tensor())?;
-                    if self.rank == 1 {
-                        self.decoder.forward(
-                            &wave,
-                            is_prefill,
-                            Some(&state),
-                            &mut logits,
-                            |_, _| anyhow::bail!("unexpected Engram on rank 1"),
-                        )?;
-                    }
-                }
-            }
+            self.run_wave(&wave, is_prefill, &mut logits, &mut pending)?;
             if let Some(e) = &self.engram {
                 for (row, _, range, _, _) in &queries {
                     self.monitor.report(
@@ -378,8 +494,8 @@ impl Backend {
             crate::log_info!("expert totals before={routes},{misses} after={total},{missed}");
         }
         let logits = logits.into_tensor();
-        match &self.exchange {
-            Some(exchange) => Ok(exchange.apply(&logits)?),
+        match &self.split {
+            Some(pair) => Ok(pair.exchange.apply(&logits)?),
             None => Ok(logits),
         }
     }
@@ -388,6 +504,40 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "cuda", feature = "nccl"))]
+    #[test]
+    #[ignore = "requires two CUDA devices and NCCL"]
+    fn dspark_ranks_agree_on_limits_and_proposals() -> Result<()> {
+        use crate::models::layers::distributed::Id;
+        let id = Id::new().unwrap();
+        let runners = [0, 1].map(|rank| {
+            std::thread::spawn(move || -> Result<()> {
+                let device = Device::new_cuda(rank)?;
+                let comm =
+                    Comm::from_rank(device.as_cuda_device()?.cuda_device(), rank, 2, id).unwrap();
+                let pair = Split {
+                    rank,
+                    exchange: AllReduce::new(Rc::new(comm)),
+                    device,
+                };
+                let local = [[4096, 262144, 256, 1], [2048, 131072, 1024, 6]];
+                assert_eq!(pair.limits(local[rank])?, [2048, 131072, 256, 1]);
+                // Include zero as a valid ID, the last vocabulary entry,
+                // an empty cooldown step and a subsequent partial proposal.
+                for expected in [vec![0, 2, 4, 6, V as u32 - 1], vec![], vec![12]] {
+                    let mut draft = if rank == 1 { expected.clone() } else { vec![] };
+                    pair.share_draft(&mut draft)?;
+                    assert_eq!(draft, expected);
+                }
+                Ok(())
+            })
+        });
+        for runner in runners {
+            runner.join().unwrap()?;
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "metal")]
     #[test]
     fn metal_dspark_keeps_matching_prefix_and_target_continuation() -> Result<()> {

@@ -77,6 +77,7 @@ pub(super) fn load_weights(
     hf: &Path,
     layers: std::ops::Range<usize>,
     last: bool,
+    draft: bool,
 ) -> Result<Weights> {
     let mut w = Weights::default();
     w.gguf = path != hf;
@@ -158,7 +159,7 @@ pub(super) fn load_weights(
             name.contains(".engram.embed.") && layer.is_some_and(|l| layers.contains(&l))
         } else {
             layer.is_some_and(|l| layers.contains(&l))
-                || (layers.start == 0 && name == "embed.weight")
+                || ((layers.start == 0 || draft) && name == "embed.weight")
                 || (last && matches!(name.as_str(), "head.weight" | "norm.weight"))
         };
         if needed {

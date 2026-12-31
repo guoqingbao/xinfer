@@ -18,7 +18,6 @@ use std::{path::PathBuf, sync::Arc};
 // Use the checkpoint's fullwidth vertical bars in the special tokens.
 pub(crate) const CHAT_TEMPLATE: &str = include_str!("chat_template.jinja");
 
-const DEFAULT_CONTEXT: usize = 16384;
 pub use attention_rs::deepseek_v4::decoder::MAX_CONTEXT;
 const V: usize = 129280;
 
@@ -82,8 +81,15 @@ impl Settings {
             candle_core::bail!("DSpark-3 supports 1 through 5 speculative tokens");
         }
         let draft = if width > 0 {
-            if layers != 40 || engine.device_ids.as_ref().is_some_and(|v| v.len() != 1) {
-                candle_core::bail!("DSpark-3 requires all 40 layers on one GPU");
+            if layers != 40
+                || engine.device_ids.as_ref().is_some_and(|ids| {
+                    !matches!(ids.as_slice(), [_])
+                        && !(cfg!(feature = "nccl") && matches!(ids.as_slice(), [a,b] if a != b))
+                })
+            {
+                candle_core::bail!(
+                    "DSpark-3 requires all 40 layers on one GPU or two distinct NCCL GPUs"
+                );
             }
             Some(PathBuf::from(
                 engine
@@ -112,8 +118,7 @@ impl Settings {
             skip_unused_rows: allow_skip && engine.prefix_cache == Some(false),
             draft,
             gguf: engine.weight_file.as_ref().map(PathBuf::from),
-            auto_context: engine.max_model_len.is_none()
-                && engine.device_ids.as_ref().map_or(true, |v| v.len() <= 1),
+            auto_context: engine.max_model_len.is_none(),
             max_context: context_len(engine),
             parallelism: parallelism(engine),
             layers,
@@ -129,13 +134,7 @@ impl Settings {
     }
 }
 fn context_len(engine: &EngineConfig) -> usize {
-    // Independent ranks must agree on physical page numbering at init.
-    let limit = if engine.device_ids.as_ref().is_some_and(|v| v.len() > 1) {
-        DEFAULT_CONTEXT
-    } else {
-        MAX_CONTEXT
-    };
-    engine.max_model_len.unwrap_or(limit).min(MAX_CONTEXT)
+    engine.max_model_len.unwrap_or(MAX_CONTEXT).min(MAX_CONTEXT)
 }
 fn parallelism(engine: &EngineConfig) -> usize {
     engine.max_num_seqs.clamp(1, 4)
@@ -253,7 +252,7 @@ impl DeepSeekV4ForCausalLM {
                 if active { width } else { 0 },
             )
             .map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
-        let result = crate::speculative::verify_draft_greedy(&logits, &draft)?;
+        let result = state.verify_result(&logits, &draft)?;
         if width > 0 {
             state.policy.observe(start.elapsed(), result.num_accepted);
         }
@@ -464,7 +463,11 @@ mod tests {
         assert!(Settings::read(&cfg).is_err());
         cfg.num_speculative_tokens = Some(3);
         cfg.device_ids = Some(vec![0, 1]);
-        assert!(Settings::read(&cfg).is_err());
+        assert_eq!(Settings::read(&cfg).is_ok(), cfg!(feature = "nccl"));
+        for invalid in [vec![], vec![1, 1], vec![0, 1, 2]] {
+            cfg.device_ids = Some(invalid);
+            assert!(Settings::read(&cfg).is_err());
+        }
         Ok(())
     }
 
