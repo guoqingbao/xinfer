@@ -7,7 +7,8 @@ use crate::utils::should_skip_quant_for_module;
 
 #[cfg(feature = "cuda")]
 use attention_rs::gguf_linear::{
-    gguf_matmul, gguf_prefill, has_gguf_prefill, is_native_gguf_dtype, try_gguf_fp8_prefill,
+    gguf_matmul, gguf_prefill, has_gguf_prefill, has_small_m_gguf_kernel, is_native_gguf_dtype,
+    try_gguf_fp8_prefill,
 };
 use candle_core::quantized::GgmlDType;
 use candle_core::{
@@ -522,6 +523,21 @@ impl Module for QLinear {
         if let Some(wna16) = &self.wna16 {
             wna16.forward(x)
         } else if let Some(inner) = &self.inner {
+            #[cfg(feature = "cuda")]
+            if let QMatMul::QTensor(w) = inner {
+                if x.device().is_cuda()
+                    && x.dtype() == DType::BF16
+                    && x.is_contiguous()
+                    && has_small_m_gguf_kernel(w.dtype())
+                    && x.elem_count() <= 32 * x.dim(candle_core::D::Minus1)?
+                {
+                    let out = gguf_matmul(x, w)?;
+                    return match &self.bias {
+                        Some(bias) => out.broadcast_add(bias),
+                        None => Ok(out),
+                    };
+                }
+            }
             let xs = if x.dtype() != DType::F32 {
                 x.to_dtype(DType::F32)?
             } else {

@@ -777,18 +777,8 @@ impl GatedDeltaNet {
         match &self.projection {
             #[cfg(feature = "cuda")]
             GdnProjection::Q8QkvzBa { qkvz, ba } => {
-                let qkvz = qkvz.forward(xs)?;
-                let ba = xs.matmul(&ba.t()?)?;
-                if let Some([qkv, z, b, a]) = gdn::try_unpack_projected(&qkvz, &ba, 8192, 4096, 32)?
-                {
-                    return Ok(ProjectedGdnInputs { qkv, z, b, a });
-                }
-                Ok(ProjectedGdnInputs {
-                    qkv: qkvz.narrow(1, 0, 8192)?.contiguous()?,
-                    z: qkvz.narrow(1, 8192, 4096)?.contiguous()?,
-                    b: ba.narrow(1, 0, 32)?.contiguous()?,
-                    a: ba.narrow(1, 32, 32)?.contiguous()?,
-                })
+                let [qkv, z, b, a] = qkvz.forward(xs, ba)?;
+                Ok(ProjectedGdnInputs { qkv, z, b, a })
             }
             GdnProjection::FusedQkvzBa {
                 in_proj_qkvz,
@@ -1525,6 +1515,15 @@ impl GatedDeltaNet {
         keep_tokens: usize,
     ) -> Result<()> {
         self.rollback_mtp_verify_at(mamba_cache, seq_slots, keep_tokens, 0)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn verify_snapshots(&self) -> Option<(usize, &Tensor, &Tensor)> {
+        Some((
+            self.gdn_layer_idx,
+            self.conv_mtp_state.as_ref()?,
+            self.recurrent_mtp_state.as_ref()?,
+        ))
     }
 
     pub fn rollback_mtp_verify_at(

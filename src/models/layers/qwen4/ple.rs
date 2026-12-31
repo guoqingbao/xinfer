@@ -1347,16 +1347,14 @@ impl Qwen4Ple {
         let query = hidden.reshape((t, hc, h))?;
 
         #[cfg(feature = "cuda")]
-        if self.dtype == DType::BF16 {
-            if let Some(outputs) = attention_rs::qwen4::try_ple_gate(
-                &key,
-                value,
-                &query,
-                [&self.norm_key_w, &self.norm_query_w, &self.norm_conv_w],
-                self.rms_norm_eps as f32,
-            )? {
-                return Ok(outputs);
-            }
+        if let Some(outputs) = attention_rs::qwen4::try_ple_gate(
+            &key,
+            value,
+            &query,
+            [&self.norm_key_w, &self.norm_query_w, &self.norm_conv_w],
+            self.rms_norm_eps as f32,
+        )? {
+            return Ok(outputs);
         }
 
         let k_n = self.grouped_norm(&key, &self.norm_key_w)?;
@@ -1439,27 +1437,38 @@ impl Qwen4Ple {
             } else if let Some(history) = st.verify.get_mut(&slot) {
                 history.conv = Some(xfull.clone());
             }
-            let xfull = xfull.to_dtype(DType::F32)?;
-            let mut acc: Option<Tensor> = None;
-            for kk in 0..k {
-                let tap = xfull.narrow(0, kk * dil, len)?; // [L, C]
-                let w = self.conv_weight.narrow(1, kk, 1)?.reshape((c,))?; // [C]
-                let term = tap.broadcast_mul(&w)?;
-                acc = Some(match acc {
-                    None => term,
-                    Some(a) => (a + term)?,
-                });
-            }
-            let acc = acc.expect("PLE conv kernel size must be >= 1");
-            // Reference rounds the accumulator to model dtype before SiLU.
-            let conv = acc.to_dtype(self.dtype)?.to_dtype(DType::F32)?;
-            let y = (conv.clone() * candle_nn::ops::sigmoid(&conv)?)?.to_dtype(self.dtype)?;
-            outs.push(y);
+            let reference = || -> Result<Tensor> {
+                let xfull = xfull.to_dtype(DType::F32)?;
+                let mut acc: Option<Tensor> = None;
+                for kk in 0..k {
+                    let tap = xfull.narrow(0, kk * dil, len)?; // [L, C]
+                    let w = self.conv_weight.narrow(1, kk, 1)?.reshape((c,))?; // [C]
+                    let term = tap.broadcast_mul(&w)?;
+                    acc = Some(match acc {
+                        None => term,
+                        Some(a) => (a + term)?,
+                    });
+                }
+                let acc = acc.expect("PLE conv kernel size must be >= 1");
+                // Reference rounds the accumulator to model dtype before SiLU.
+                let conv = acc.to_dtype(self.dtype)?.to_dtype(DType::F32)?;
+                let y = (conv.clone() * candle_nn::ops::sigmoid(&conv)?)?.to_dtype(self.dtype)?;
+                Ok(y)
+            };
+            #[cfg(feature = "cuda")]
+            let fused =
+                attention_rs::qwen4::try_ple_short_conv(&xfull, &self.conv_weight, len, dil)?;
+            #[cfg(not(feature = "cuda"))]
+            let fused: Option<Tensor> = None;
+            outs.push(match fused {
+                Some(y) => y,
+                None => reference()?,
+            });
             if graph_slots.is_some() {
                 continue;
             }
             // Write back the last state_len inputs as the new state.
-            let new_state = xfull.narrow(0, len, state_len)?.to_dtype(self.dtype)?;
+            let new_state = xfull.narrow(0, len, state_len)?;
             // copy_ reads the destination layout from the source. Restrict
             // the copy to one slot and materialize any offset in the input.
             st.conv_state.narrow(0, 0, 1)?.copy_(

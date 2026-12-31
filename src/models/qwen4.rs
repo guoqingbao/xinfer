@@ -1334,18 +1334,45 @@ impl Qwen4ForCausalLM {
         let mut mamba_cache = self.mamba_cache.write();
 
         let slot = mamba_cache.get_slots_for_sequences(&[seq_id])?[0];
-        let seq_slots = Tensor::new(&[slot as i64], &self.device)?;
+        #[cfg(feature = "cuda")]
+        let restored = if self.device.is_cuda() && keep_tokens > 0 {
+            let snapshots = self
+                .layers
+                .iter()
+                .filter_map(|layer| match &layer.attn {
+                    Qwen4AttnType::LinearAttention(gdn) => Some(gdn.verify_snapshots()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            match (snapshots, snapshot_offset.checked_add(keep_tokens - 1)) {
+                (Some(layers), Some(index)) => {
+                    attention_rs::gdn::try_restore_rows(&mut mamba_cache, &layers, slot, index)?
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        #[cfg(not(feature = "cuda"))]
+        let restored = false;
+        let seq_slots = (!restored)
+            .then(|| Tensor::new(&[slot as i64], &self.device))
+            .transpose()?;
         for layer in &self.layers {
             if let Some(ple) = &layer.ple {
                 ple.rollback_verify(slot, keep_tokens)?;
             }
             match &layer.attn {
-                Qwen4AttnType::LinearAttention(gdn) => gdn.rollback_mtp_verify_at(
-                    &mut mamba_cache,
-                    &seq_slots,
-                    keep_tokens,
-                    snapshot_offset,
-                )?,
+                Qwen4AttnType::LinearAttention(gdn) => {
+                    if let Some(slots) = &seq_slots {
+                        gdn.rollback_mtp_verify_at(
+                            &mut mamba_cache,
+                            slots,
+                            keep_tokens,
+                            snapshot_offset,
+                        )?;
+                    }
+                }
                 Qwen4AttnType::QSAAttention(qsa) => {
                     qsa.rollback_verify(slot, keep_tokens, snapshot_offset)?
                 }
