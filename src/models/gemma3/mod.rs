@@ -2,10 +2,13 @@
 
 use crate::models::layers::attention::{Attention, NaiveAttention};
 use crate::models::layers::distributed::{Comm, VocabParallelLinear};
+use crate::models::layers::embedding::TokenEmbedding;
 use crate::models::layers::linear::LinearX;
 use crate::models::layers::mask::get_attention_causal_mask;
 use crate::models::layers::mlp::NaiveMLP;
-use crate::models::layers::others::{conv2d, embedding, layer_norm, rms_norm, AvgPool2d, NormX};
+use crate::models::layers::others::{
+    conv2d, embedding, layer_norm, rms_norm, token_embedding, AvgPool2d, NormX,
+};
 use crate::models::layers::rotary_emb::{
     ApplyRotaryEmbedding, RotaryEmbedding, ScalingRotaryEmbedding,
 };
@@ -33,7 +36,7 @@ use std::sync::Arc;
 #[allow(dead_code)]
 struct Gemma3VisionEmbeddings {
     patch_embedding: Conv2d,
-    position_embedding: candle_nn::Embedding,
+    position_embedding: TokenEmbedding,
     num_patches: usize,
     embed_dim: usize,
 }
@@ -492,7 +495,7 @@ pub struct Gemma3ForConditionalGeneration {
     multi_modal_projector: Option<Gemma3MultiModalProjector>,
 
     // Text
-    embed_tokens: candle_nn::Embedding, // ScaledEmbedding logic needed inside
+    embed_tokens: TokenEmbedding, // ScaledEmbedding logic needed inside
     layers: Vec<Gemma3DecoderLayer>,
     norm: NormX,
     lm_head: VocabParallelLinear,
@@ -579,7 +582,7 @@ impl Gemma3ForConditionalGeneration {
 
         // 1. Text Embeddings
         // Gemma scales embeddings by sqrt(dim)
-        let (embed_tokens, vocab_size) = embedding(
+        let (embed_tokens, vocab_size) = token_embedding(
             Some(text_cfg.vocab_size),
             text_cfg.hidden_size,
             if is_qvar_builder {
@@ -588,6 +591,7 @@ impl Gemma3ForConditionalGeneration {
                 vb.pp("language_model.model.embed_tokens")
             },
             dtype,
+            &text_cfg.quantization_config,
         )?;
 
         let embed_scale = (config.text_config.hidden_size as f64).sqrt();
@@ -674,7 +678,7 @@ impl Gemma3ForConditionalGeneration {
             true,
         )?;
 
-        let lm_head = VocabParallelLinear::load_no_bias(
+        let lm_head = VocabParallelLinear::load_head(
             text_cfg.hidden_size,
             vocab_size,
             if text_cfg.tie_word_embeddings {
@@ -684,7 +688,7 @@ impl Gemma3ForConditionalGeneration {
             },
             comm.clone(),
             &text_cfg.quantization_config,
-            &None,
+            text_cfg.tie_word_embeddings.then_some(&embed_tokens),
             dtype,
         )?;
 

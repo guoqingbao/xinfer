@@ -77,7 +77,7 @@ impl Linear {
 
 impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        #[cfg(feature = "metal-kernels")]
+        #[cfg(feature = "metal")]
         if self.bias.is_none() && x.device().is_metal() && x.dtype() == DType::BF16 {
             if let Some(out) = attention_rs::metal_mm8::try_bf16_mm8(x, &self.weight)? {
                 return Ok(out);
@@ -530,7 +530,7 @@ impl Module for QLinear {
             #[cfg(feature = "cuda")]
             let rows = xs.elem_count() / xs.dim(candle_core::D::Minus1)?;
             let xs = match inner {
-                #[cfg(feature = "metal-kernels")]
+                #[cfg(feature = "metal")]
                 QMatMul::QTensor(w) if xs.device().is_metal() => {
                     match attention_rs::metal_mm8::try_gguf_projection(&xs, w)? {
                         Some(out) => out,
@@ -1297,7 +1297,7 @@ impl LnFp8 {
     }
 }
 
-fn load_ln_fp8_with_hints(
+pub(super) fn load_ln_fp8_with_hints(
     in_dim: usize,
     out_dim: usize,
     vb: VarBuilder,
@@ -1800,7 +1800,10 @@ impl LnNvfp4 {
         };
 
         let scale_dim = in_dim / 16;
-        let scales = if vb.contains_tensor("weight_scale") {
+        let scales = if is_mlx {
+            // Preserve the E4M3 bit patterns stored in MLX's U8 tensor.
+            vb.get_with_hints_dtype((out_dim, scale_dim), "scales", shard, DType::U8)?
+        } else if vb.contains_tensor("weight_scale") {
             Self::load_fp8_scale_tensor(&vb, out_dim, scale_dim, "weight_scale", shard)?
         } else {
             Self::load_fp8_scale_tensor(&vb, out_dim, scale_dim, "scales", shard)?

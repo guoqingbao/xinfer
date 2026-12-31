@@ -840,6 +840,16 @@ impl Qwen3VLForConditionalGeneration {
         }
     }
 
+    pub(crate) fn token_embedding(
+        &self,
+    ) -> Option<&crate::models::layers::embedding::TokenEmbedding> {
+        match &self.text_model {
+            Qwen3TextModel::Dense35(m) => Some(m.token_embedding()),
+            Qwen3TextModel::MoE35(m) => Some(m.token_embedding()),
+            _ => None,
+        }
+    }
+
     /// Take the cached last hidden state for MTP
     pub fn take_last_hidden_for_mtp(&self) -> Option<candle_core::Tensor> {
         match &self.text_model {

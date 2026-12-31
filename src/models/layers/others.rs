@@ -1,3 +1,4 @@
+use super::embedding::TokenEmbedding;
 use crate::models::layers::VarBuilderX;
 use candle_core::{DType, IndexOp, Result, Tensor, WithDType};
 use candle_nn::{var_builder::Shard, Module};
@@ -362,7 +363,17 @@ pub fn embedding(
     hidden_size: usize,
     vb: VarBuilderX,
     dtype: DType,
-) -> Result<(Embedding, usize)> {
+) -> Result<(TokenEmbedding, usize)> {
+    token_embedding(vocab_size, hidden_size, vb, dtype, &None)
+}
+
+pub fn token_embedding(
+    vocab_size: Option<usize>,
+    hidden_size: usize,
+    vb: VarBuilderX,
+    dtype: DType,
+    quant: &Option<crate::utils::config::QuantConfig>,
+) -> Result<(TokenEmbedding, usize)> {
     let (embeddings, vocab_size) = match &vb.0 {
         Either::Left(vb) => {
             assert!(
@@ -370,61 +381,62 @@ pub fn embedding(
                 "vocab_size must be specified for safetensor models"
             );
             let vs = vocab_size.unwrap();
-            if vb.contains_tensor("scales") {
-                // MLX NVFP4: quantized embedding with U32 weights + U8 FP8 E4M3 scales.
-                // Dequantize at load time since embeddings are looked up, not matmul'd.
-                let emb = dequantize_mlx_nvfp4_embedding(vb, vs, hidden_size, dtype)?;
-                (emb, vs)
-            } else {
-                (vb.get((vs, hidden_size), "weight")?.to_dtype(dtype)?, vs)
+            if let Some(embedding) =
+                TokenEmbedding::scaled(vb, vs, hidden_size, dtype, quant.as_ref())?
+            {
+                return Ok((embedding, vs));
             }
+            (
+                vb.get_with_hints_dtype((vs, hidden_size), "weight", Shard::default(), dtype)?,
+                vs,
+            )
         }
         Either::Right(vb) => {
-            let weight = if vocab_size.is_some() {
-                vb.get((vocab_size.unwrap(), hidden_size), "weight")?
-            } else {
-                vb.get_no_shape("weight")?
+            use candle_core::quantized::GgmlDType;
+            let storage = match vb.tensor_dtype("weight") {
+                Some(GgmlDType::F16) => Some(DType::F16),
+                Some(GgmlDType::BF16) => Some(DType::BF16),
+                Some(GgmlDType::F32) => Some(DType::F32),
+                _ => None,
+            };
+            if let Some(storage) = storage {
+                // QMatMul::from_arc would expand a tied floating-point table to FP32.
+                let (data, _, rows, width) = vb.mmap_root_matrix(&vb.path("weight"))?;
+                if width != hidden_size || vocab_size.is_some_and(|n| n != rows) {
+                    candle_core::bail!("Unexpected GGUF embedding shape {rows} x {width}")
+                }
+                let weight = Tensor::from_raw_buffer(&data, storage, &[rows, width], vb.device())?;
+                return Ok((
+                    TokenEmbedding::NativeGguf(Embedding::new(weight, width)),
+                    rows,
+                ));
             }
-            .dequantize(vb.device())?;
-            let vocab_size = vocab_size.unwrap_or(weight.dim(0)?);
-            (weight, vocab_size)
+            let table = match vocab_size {
+                Some(rows) => vb.get((rows, hidden_size), "weight")?,
+                None => vb.get_no_shape("weight")?,
+            };
+            let (rows, width) = table.shape().dims2()?;
+            if width != hidden_size {
+                candle_core::bail!(
+                    "Unexpected GGUF embedding width {width}, expected {hidden_size}"
+                )
+            }
+            if attention_rs::gguf_embedding::supported(vb.device(), table.dtype(), width) {
+                return Ok((
+                    TokenEmbedding::Packed {
+                        table,
+                        dense: Default::default(),
+                    },
+                    rows,
+                ));
+            }
+            (table.dequantize(vb.device())?, rows)
         }
     };
-    Ok((Embedding::new(embeddings, hidden_size), vocab_size))
-}
-
-fn dequantize_mlx_nvfp4_embedding(
-    vb: &candle_nn::var_builder::ShardedVarBuilder,
-    vocab_size: usize,
-    hidden_size: usize,
-    dtype: DType,
-) -> Result<Tensor> {
-    use candle_nn::var_builder::Shard;
-    let no_shard = Shard::default();
-    let w_u32 = vb.get_with_hints_dtype(
-        (vocab_size, hidden_size / 8),
-        "weight",
-        no_shard,
-        DType::U32,
-    )?;
-    let scales = vb.get_with_hints_dtype(
-        (vocab_size, hidden_size / 16),
-        "scales",
-        no_shard,
-        DType::U8,
-    )?;
-
-    let out_dtype = match dtype {
-        DType::F16 | DType::BF16 => dtype,
-        _ => DType::BF16,
-    };
-    attention_rs::nvfp4_linear::mlx_dequant_embedding(
-        &w_u32,
-        &scales,
+    Ok((
+        TokenEmbedding::Dense(Embedding::new(embeddings, hidden_size)),
         vocab_size,
-        hidden_size,
-        out_dtype,
-    )
+    ))
 }
 
 pub fn conv2d(

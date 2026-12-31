@@ -232,7 +232,7 @@ Candle reads packed weights in supported GGUF projection kernels. Flash Attentio
 
 Q8_0 can change the generated text. It supports local paged Metal attention with head dimensions divisible by 32 through 256, without MLA, ALiBi or prefill/decode disaggregation. Automatic allocation can use the saved space to increase context capacity.
 
-Build with `cargo build --release --features metal-kernels` or use `--features metal-graph` to include graph replay. For 32-token pages and 128- or 256-wide heads, single-sequence causal prefill and DFlash2 verification unpack Q8_0 tiles directly into shared memory. Ordinary decode splits the KV scan across SIMD groups starting at 1,024 tokens. Both paths keep the full cache compressed. Sparse selections, packed prompt batches and unsupported shapes retain the indexed implementation. Set `XINFER_METAL_Q8_FAST=0` to compare against indexed attention with the same Q8_0 cache.
+Build with `cargo build --release --features metal` or use `--features metal-graph` to include graph replay. For 32-token pages and 128- or 256-wide heads, single-sequence causal prefill and DFlash2 verification unpack Q8_0 tiles directly into shared memory. Ordinary decode splits the KV scan across SIMD groups starting at 1,024 tokens. Both paths keep the full cache compressed. Sparse selections, packed prompt batches and unsupported shapes retain the indexed implementation. Set `XINFER_METAL_Q8_FAST=0` to compare against indexed attention with the same Q8_0 cache.
 
 Check out the pinned attention.rs revision in `../attention.rs` and run the isolated Q8_0 comparison from the xInfer root. It checks outputs against indexed attention and times one layer at 4,096 and 32,768 tokens.
 
@@ -251,6 +251,50 @@ python3 tests/probes/metal_qwen4.py /path/to/Qwen3-0.6B
 cargo run --release --features metal-flash --example metal_gguf_probe -- gguf.bin
 cargo run --release --features metal-flash --example metal_indexed_probe -- indexed.bin
 ```
+
+### Embedding memory on CUDA and Metal
+
+The shared loader chooses storage from each tensor. Dense safetensors use the inference dtype. A model labeled FP8 or FP4 can still have an FP16 or BF16 vocabulary. For example, the Qwen3-4B-Instruct-2507-FP8 checkpoint tested here has an FP16 embedding. The [GPT-OSS model card](https://cdn.openai.com/pdf/419b6906-9da6-406c-a19d-1bb078ac7637/oai_gpt-oss_model_card.pdf#page=5) describes MXFP4 quantization of the expert weights.
+
+Supported quantized GGUF and scaled FP8, NVFP4 and MXFP4 tables stay packed. Only selected rows are decoded. Floating-point GGUF embeddings keep the file precision and return FP32 rows. A single-device tied output head shares the table. Explicitly requesting the full dense embedding through the legacy weight accessor can still allocate a dense copy.
+
+For a tied output head with tensor parallelism, each rank loads its vocabulary shard. If the vocabulary needs padding, the loader decodes only that rank’s rows in chunks and zeroes the padding.
+
+#### CUDA storage check
+
+The following sizes come from checkpoint shapes and block formats. They exclude allocator rounding, temporary buffers, lookup tables, output heads and the KV cache. Actual process memory depends on those allocations.
+
+| Checkpoint | Token table | Dense table (MiB) | Packed weights and scales (MiB) |
+|---|---|---:|---:|
+| Qwen3.5-27B Q5_K_M | 248,320 × 5,120 Q5_K | 4,850.0 FP32 | 833.6 |
+| Qwen3.5-35B-A3B Q3_K_M | 248,320 × 2,048 Q6_K | 1,940.0 FP32 | 397.9 |
+| MLX Qwen3.5-0.8B NVFP4 | 248,320 × 1,024 NVFP4 | 485.0 BF16 | 136.4 |
+
+To compare live CUDA allocations on a device with an asynchronous memory pool, run the following checks in isolation. Each test loads one token table, checks repeated and boundary token IDs against the previous dense lookup, and reports the bytes retained by each representation. Allow space for both the packed input and the dense output during reference conversion.
+
+```bash
+export XINFER_TEST_GGUF=/path/to/single-file-quantized-model.gguf
+export XINFER_TEST_MLX_NVFP4=/path/to/model.safetensors
+cargo test --release --locked --features cuda,nccl,flashinfer,cutlass \
+  --test embedding_memory -- --ignored --nocapture --test-threads=1
+```
+
+#### Metal embedding memory and DFlash2
+
+On a 16 GiB Apple M4, Qwen3.5-4B Q3_K_M stores its 248,320 × 2,560 token table as Q6_K. The former FP32 copy alone cost 2.37 GiB. Reusing the packed weight and releasing temporary Metal buffers reduced peak process memory from **14.3 to 9.9 GiB** in a 4,122-token comparison with DFlash2 at the original chunk size. The process used 9.1 GiB and 6.8 GiB respectively at readiness.
+
+The following separate Agent runs used the standard Metal release build, 16,384 context, BF16 KV, no vision tower, one active request and `--prefill-chunk-size 4096` (2,048 effective rows on Metal). The draft was SpaceB-Lab/Qwen3.5-4B-DFlash2 with seven proposals. Each run included two browser turns, short prompts, then 4,131, 8,227, 12,323 and 4,131 input tokens. The macOS `vmmap` physical footprint includes CPU and GPU allocations in the inference process. Automatic recurrent cache budgets varied between runs.
+
+| Metric | Ordinary | DFlash2 |
+|---|---:|---:|
+| Ready / peak footprint (GiB) | 4.9 / 7.1 | 7.0 / 9.2 |
+| 4,131-token prefill (tok/s) | 374.83 | 373.81 |
+| 12,323-token prefill (tok/s) | 339.22 | 341.79 |
+| Counting decode (tok/s) | 29.32 | 82.62 |
+| Python merge sort decode (tok/s) | 29.31 | 76.74 |
+| Explanatory prose decode (tok/s) | 29.28 | 28.79 |
+
+Each decode sample used 96 greedy tokens. Counting and code accepted 84/84 and 84/91 proposals. Prose accepted 13/56 before switching to ordinary decode. Repeating the 4K request after 12K left the peak unchanged in each run. These measurements describe one run per mode. Use the [DFlash2 benchmark](speculative_decoding.md#measure-dflash2-speedup) to check a representative workload.
 
 ### Chunked prefill and long-context decode on Metal
 

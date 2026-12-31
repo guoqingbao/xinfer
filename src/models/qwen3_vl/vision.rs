@@ -2,11 +2,12 @@ use super::config::VisionConfig;
 use crate::models::layers::{
     collect_key_map,
     distributed::ReplicatedLinear,
+    embedding::TokenEmbedding,
     others::{embedding, layer_norm, Conv3dConfig, Conv3dNoBias, NormX},
     VarBuilderX,
 };
 use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
-use candle_nn::{Activation, Embedding, Module};
+use candle_nn::{Activation, Module};
 use either::Either;
 
 struct PatchEmbed {
@@ -444,7 +445,7 @@ impl VisionRotaryEmbedding {
 
 pub struct Qwen3VLVisionModel {
     patch_embed: PatchEmbed,
-    pos_embed: Embedding,
+    pos_embed: TokenEmbedding,
     blocks: Vec<VisionBlock>,
     merger: PatchMerger,
     deepstack_mergers: Vec<PatchMerger>,
@@ -563,8 +564,8 @@ impl Qwen3VLVisionModel {
     }
 
     fn fast_pos_embed_interpolate(&self, grid_thw: &Tensor) -> Result<Tensor> {
-        let device = self.pos_embed.embeddings().device();
-        let dtype = self.pos_embed.embeddings().dtype();
+        let device = &self.pos_embed.device();
+        let dtype = self.pos_embed.dtype();
         let grid = grid_thw.to_vec2::<u32>()?;
 
         let mut idx_lists: [Vec<i64>; 4] = Default::default();
@@ -739,7 +740,7 @@ impl Qwen3VLVisionModel {
     }
 
     pub fn forward(&self, xs: &Tensor, grid_thw: &Tensor) -> Result<(Tensor, Vec<Tensor>)> {
-        let dtype = self.pos_embed.embeddings().dtype();
+        let dtype = self.pos_embed.dtype();
         let xs = self.patch_embed.forward(&xs.to_dtype(dtype)?)?;
         let pos_embeds = self.fast_pos_embed_interpolate(grid_thw)?;
         let mut hidden_states = xs.add(&pos_embeds)?;

@@ -506,6 +506,26 @@ impl Qwen3_5MtpHead {
         lm_head_fn: impl Fn(&Tensor) -> Result<Tensor>,
         positions_base: usize,
     ) -> Result<(Vec<u32>, Tensor)> {
+        let embedding = candle_nn::Embedding::new(embed_weight.clone(), embed_weight.dim(1)?);
+        self.draft_with_embedding(
+            initial_hidden,
+            anchor_token_tensor,
+            num_tokens,
+            &embedding,
+            lm_head_fn,
+            positions_base,
+        )
+    }
+
+    pub(crate) fn draft_with_embedding(
+        &self,
+        initial_hidden: &Tensor,
+        anchor_token_tensor: &Tensor,
+        num_tokens: usize,
+        embedding: &impl Module,
+        lm_head_fn: impl Fn(&Tensor) -> Result<Tensor>,
+        positions_base: usize,
+    ) -> Result<(Vec<u32>, Tensor)> {
         let mut gpu_draft_tokens: Vec<Tensor> = Vec::with_capacity(num_tokens);
         let mut current_hidden = if initial_hidden.dims().len() == 1 {
             initial_hidden.unsqueeze(0)?
@@ -515,7 +535,7 @@ impl Qwen3_5MtpHead {
         let mut current_token_t = anchor_token_tensor.reshape((1,))?;
 
         for step in 0..num_tokens {
-            let token_embed = embed_weight.index_select(&current_token_t, 0)?;
+            let token_embed = embedding.forward(&current_token_t)?;
 
             let pos = (positions_base + step) as i64;
             let positions = Tensor::from_vec(vec![pos], (1,), &self.device)?;

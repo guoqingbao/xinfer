@@ -576,6 +576,14 @@ impl ModelRunner {
             None
         };
 
+        // Finish weight uploads and discard temporary dequantization and
+        // conversion buffers before sizing KV from the remaining Metal memory.
+        #[cfg(feature = "metal")]
+        if let Device::Metal(dev) = &device {
+            dev.wait_until_completed()?;
+            dev.drop_unused_buffers()?;
+        }
+
         // XINFER_MOE_OFFLOAD=auto: grow expert slots into free VRAM before the KV cache is sized.
         #[cfg(feature = "cuda")]
         crate::models::layers::moe_offload::budget::grow_to_free_vram()?;
@@ -1435,7 +1443,7 @@ impl ModelRunner {
             }
             _ => self.sample(&logits, seqs, is_prefill)?,
         };
-        #[cfg(feature = "metal-kernels")]
+        #[cfg(feature = "metal")]
         if is_prefill && self.device.is_metal() {
             drop(logits);
             self.device.as_metal_device()?.drop_unused_buffers()?;
@@ -2122,7 +2130,7 @@ impl ModelRunner {
     /// All runner types finish warmup before acknowledging model readiness.
     pub fn warmup(&mut self, _model_config: &Config, prefill_only: bool) -> Result<()> {
         #[cfg(feature = "metal")]
-        self.warmup_metal(prefill_only)?;
+        metal::objc::rc::autoreleasepool(|| self.warmup_metal(prefill_only))?;
 
         #[cfg(all(feature = "cuda", feature = "graph"))]
         if !prefill_only {
@@ -2255,6 +2263,7 @@ impl ModelRunner {
         self.finished(seq.id);
         self.clear_blocks(seq.block_table)?;
         self.device.synchronize()?;
+        self.device.as_metal_device()?.drop_unused_buffers()?;
         result?;
         if self.is_first_rank {
             let path = if !decode {
