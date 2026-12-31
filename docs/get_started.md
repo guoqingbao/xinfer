@@ -1,11 +1,13 @@
 # Get Started
 
-This guide walks through building and running xInfer across CUDA/Metal, different model formats, multi-rank, PD Disaggregation, and OpenAI-compatible APIs. Commands assume repo root.
+This guide walks through building and running xInfer across CUDA/Metal, different model formats, multi-rank, PD Disaggregation, and OpenAI-compatible APIs. The examples assume that `xinfer` is installed and on your `PATH`.
 
 ## Build & features
 - **Backends**: `--features cuda[,nccl,graph,flashinfer,cutlass]` or `--features metal`. CPU-only is supported but slow.
 - **Quant/accel toggles**: `--kvcache-dtype fp8|turbo8|turbo4|turbo3` (KV cache quantization), `flashattn` or `flashinfer` (Ampere+), `--prefix-cache` (prefix KV reuse).
 - **Python bindings**: add feature `python` when building wheels (`./build.sh --features python`).
+
+If you build from source, run the build commands from the repository root. Use `./target/release/xinfer` in place of `xinfer` to run your local build.
 
 ### Build (CUDA)
 ```shell
@@ -22,49 +24,53 @@ cargo build --release --features metal
 ## Model formats
 - **Safetensors (HF layout)**: `--m <hf_id>` for cached download, or `--m <local_dir>` for offline weights + configs. `--w <local_dir>` still works as a legacy alias.
 - **Safetensors (HF layout) + ISQ**: in-situ quantize into GGUF with args `--isq <q4k|q2k|q6k|...>`.
-- **GGUF**: multiple loading modes:
-  - `--m <local.gguf>` — load a single local GGUF file.
-  - `--m <local_dir>` — auto-detect the main GGUF file in a directory (picks the largest non-mmproj `.gguf`). Multi-shard files (`*-00001-of-00007.gguf`) and auxiliary files (`mmproj-*.gguf` for vision towers) are auto-discovered.
-  - `--f <local.gguf>` — load a single local GGUF file (alternative syntax).
-  - `--m <hf_id> --f <remote_file.gguf>` — download a GGUF file from a Hugging Face repo.
-  - `--m <hf_id> --f <subfolder>` — auto-detect all GGUF files in a HuggingFace repo subfolder (e.g. `--m unsloth/GLM-5.2-GGUF --f UD-Q2_K_XL`).
-- **Vision-Language** (Qwen3-VL, Qwen3.5-VL, Gemma3, Gemma4, Mistral3-VL): require image tokens; use `--ui-server` for uploads or send image_url/base64 in the request. For GGUF multimodal models, place the `mmproj-*.gguf` vision tower file in the same directory as the main model file — it will be auto-detected.
+- **GGUF** supports local directories and Hugging Face IDs with quantizations at the root or in subfolders.
+  - Run `--m <hf_id_or_directory>` in a terminal to choose a backbone. Numbered shards appear as one choice. Use `--f` to choose a specific format.
+  - Use `--m <hf_id_or_directory> --f <filename_or_subfolder>` in scripts. A unique quantization suffix also works, such as `--f IQ2_XXS`. Both `--m <local.gguf>` and `--f <local.gguf>` still work.
+  - xInfer checks the Hugging Face cache before requesting a listing. Set `HF_HUB_OFFLINE=1` for cached files only or add `--refresh-gguf` to refresh the saved file list. A repository `chat_template.jinja` is used when available.
+  - See [DeepSeek V4.1 Flash 1214](deepseek41.md#gguf-setup) for `--ngram`, `--draft-model` and projector filenames.
+- **Vision-Language** (Qwen3-VL, Qwen3.5-VL, Gemma3, Gemma4, Mistral3-VL): require image tokens; use `--ui-server` for uploads or send image_url/base64 in the request. For GGUF multimodal models, select a projector with `--mmproj <filename_or_path>` or use `--mmproj none` for text only. A single projector is detected automatically.
 
 
 ## 3) Run patterns (single host)
 - **CUDA text model (chat/server)**  
   ```bash
-  target/release/xinfer --m Qwen/Qwen2.5-7B-Instruct --max-model-len 131072 \
+  xinfer --m Qwen/Qwen2.5-7B-Instruct --max-model-len 131072 \
     --kv-fraction 0.6 --ui-server
   ```
 - **Metal (Mac) text model**  
   ```bash
-  target/release/xinfer --m meta-llama/Llama-3-8b --max-model-len 32768 --ui-server
+  xinfer --m meta-llama/Llama-3-8b --max-model-len 32768 --ui-server
   ```
 - **GGUF quantized (single file)**  
   ```bash
-  target/release/xinfer --m /path/model-Q4_K_M.gguf --max-model-len 65536
+  xinfer --m /path/model-Q4_K_M.gguf --max-model-len 65536
   ```
 - **GGUF quantized (folder with auto-detection)**  
   ```bash
-  target/release/xinfer --m /path/GLM-5.2-GGUF/ --ui-server
+  xinfer --m /path/GLM-5.2-GGUF/ --ui-server
   ```
+- **DeepSeek V4.1 Flash 1214 GGUF**
+  ```bash
+  xinfer --m ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF
+  ```
+  Choose a quantization in the terminal. To run locally, replace the repository ID with a model directory. See [manual selection](deepseek41.md#choose-files-manually) to specify `--ngram` and `--draft-model` yourself.
 - **Remote GGUF quantized (multi-shard subfolder)**  
   ```bash
-  target/release/xinfer --d 0,1,2,3 --m unsloth/GLM-5.2-GGUF --f UD-Q2_K_XL --ui-server
+  xinfer --d 0,1,2,3 --m unsloth/GLM-5.2-GGUF --f UD-Q2_K_XL --ui-server
   ```
 - **Remote GGUF quantized (single file)**  
   ```bash
-  target/release/xinfer --m unsloth/Qwen3-0.6B-GGUF --f Qwen3-0.6B-Q4_K_M.gguf --ui-server
+  xinfer --m unsloth/Qwen3-0.6B-GGUF --f Qwen3-0.6B-Q4_K_M.gguf --ui-server
   ```
 - **Embeddings** (same server; OpenAI `/v1/embeddings`)  
   ```bash
-  target/release/xinfer --m Qwen/Qwen2.5-7B-Instruct  # curl -d '{"input":"hello","embedding_type":"mean"}' http://localhost:8000/v1/embeddings
+  xinfer --m Qwen/Qwen2.5-7B-Instruct  # curl -d '{"input":"hello","embedding_type":"mean"}' http://localhost:8000/v1/embeddings
   ```
 - **Multimodal**  
   ```bash
   # Update image in the Chat UI
-  target/release/xinfer --m Qwen/Qwen3-VL-8B-Instruct --ui-server
+  xinfer --m Qwen/Qwen3-VL-8B-Instruct --ui-server
   ```
 
 Common runtime knobs: `--max-model-len`, `--max-num-seqs`, `--kv-fraction` (CUDA KV share), `--cpu-mem-fold` (CPU swap ratio), `--port`, `--kvcache-dtype` (fp8/turbo8/turbo4/turbo3), `--prefix-cache`, `--prefix-cache-max-tokens`, `--ui-server`, `--batch` (perf test), `--num-speculative-tokens` (built-in MTP), `--draft-model` (DFlash2).
@@ -77,12 +83,12 @@ Speed up decode with speculative token drafting + target verification. See [spec
 
 - **Built-in MTP** (Qwen3.5 / Qwen3.6 with MTP weights): `--num-speculative-tokens N`
   ```bash
-  target/release/xinfer --m Qwen/Qwen3.5-35B-A3B --d 0,1 \
+  xinfer --m Qwen/Qwen3.5-35B-A3B --d 0,1 \
     --num-speculative-tokens 3 --ui-server
   ```
 - **DFlash2** (external draft checkpoint): `--draft-model <hf_id_or_local_path>` plus optional `--num-speculative-tokens`
   ```bash
-  target/release/xinfer --m Qwen/Qwen3.8-... --d 0,1 \
+  xinfer --m Qwen/Qwen3.8-... --d 0,1 \
     --draft-model <dflash2-draft> --num-speculative-tokens 7 --ui-server
   ```
 
@@ -91,7 +97,7 @@ If `--draft-model` is set, DFlash2 is used instead of built-in MTP. Build with `
 ## 4) Multi-rank (single node)
 - **NCCL multi-GPU**  
   ```bash
-  target/release/xinfer --m Qwen/Qwen3-30B-A3B-Instruct-2507 --d 0,1 --max-num-seqs 2 --kv-fraction 0.5
+  xinfer --m Qwen/Qwen3-30B-A3B-Instruct-2507 --d 0,1 --max-num-seqs 2 --kv-fraction 0.5
   ```
 - **Graph capture**: CUDA graph is auto-enabled with `cuda` feature. Use `--disable-cuda-graph` at runtime to skip graph capture.
 
@@ -144,12 +150,12 @@ export NCCL_DEBUG=INFO          # Enable NCCL debug logging
 ## 5) PD Disaggregation (prefill/decoding split)
 - **PD server (prefill host, usually memory-rich)**  
   ```bash
-  target/release/xinfer --pd-server --port 8000 \
+  xinfer --pd-server --port 8000 \
     --m Qwen/Qwen3-30B-A3B-Instruct-2507
   ```
 - **PD client (decode host)**  
   ```bash
-  target/release/xinfer --server --pd-client --pd-url 0.0.0.0:8000 \
+  xinfer --server --pd-client --pd-url 0.0.0.0:8000 \
     --m Qwen/Qwen3-30B-A3B-Instruct-2507
   ```
 - Same weights/config on both ends; Local IPC used automatically on same node CUDA, TCP when `--pd-url` is set. Monitor logs for transfer and swap events.

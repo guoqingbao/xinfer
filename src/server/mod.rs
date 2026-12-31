@@ -11,6 +11,7 @@ use crate::server::streaming::Streamer;
 use crate::transfer::PdRole;
 use crate::utils::chat_template::Message;
 use crate::utils::config::{EngineConfig, SamplingParams};
+use crate::utils::downloader::selection::Request;
 use crate::utils::guidance::GuidanceTokens;
 use crate::utils::image::{
     compute_tokens_per_image, get_tensor_raw_data, load_image_from_base64, load_image_from_url,
@@ -205,6 +206,24 @@ pub fn resolve_engine_model_id(econfig: &EngineConfig) -> Option<String> {
     if let Some(weight_path) = &econfig.weight_path {
         let trimmed = weight_path.trim_end_matches(['/', '\\']);
         let path = Path::new(trimmed);
+        // For paired DeepSeek GGUFs the loader uses weight_path for Engram.
+        // Advertise the backbone family while preserving explicit IDs.
+        if path.extension().is_some_and(|ext| ext == "gguf")
+            && econfig
+                .gguf_paths
+                .as_ref()
+                .is_some_and(|p| p.deepseek_engram.is_some())
+        {
+            if let Some(file) = econfig
+                .weight_file
+                .as_deref()
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|s| s.to_str())
+            {
+                let family = crate::utils::downloader::selection::family_name(file);
+                return Some(family.strip_suffix(".gguf").unwrap_or(family).to_owned());
+            }
+        }
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
             if !name.is_empty() {
                 return Some(name.to_string());
@@ -228,6 +247,25 @@ pub fn resolve_engine_model_id(econfig: &EngineConfig) -> Option<String> {
     }
 
     None
+}
+
+#[test]
+fn paired_gguf_advertises_backbone() {
+    let mut config = EngineConfig {
+        gguf_paths: Some(crate::utils::downloader::ModelPaths {
+            deepseek_engram: Some("engram.gguf".into()),
+            ..Default::default()
+        }),
+        weight_path: Some("/aux/engram.gguf".into()),
+        weight_file: Some("/models/DeepSeek-IQ1_M-00001-of-00003.gguf".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_engine_model_id(&config).as_deref(),
+        Some("DeepSeek-IQ1_M")
+    );
+    config.model_id = Some("alias".into());
+    assert_eq!(resolve_engine_model_id(&config).as_deref(), Some("alias"));
 }
 
 /// Only interpret a suffix when the operator enabled LoRA. An exact match
@@ -750,12 +788,28 @@ pub struct Args {
     #[arg(long = "m")]
     pub model_id: Option<String>,
 
+    /// List current Hub GGUF choices even when a complete selection is cached.
+    #[arg(long)]
+    pub refresh_gguf: bool,
+
+    /// GGUF vision projector filename or local path. Use none for text only.
+    #[arg(long, value_name = "FILE")]
+    pub mmproj: Option<String>,
+
+    /// DeepSeek V4.1 Engram GGUF filename, local path or checkpoint directory.
+    #[arg(long, value_name = "PATH")]
+    pub ngram: Option<String>,
+
+    /// Engram host MiB (default 20% of available RAM, -1 preloads all, 0 disables caching).
+    #[arg(long, value_name = "MIB", allow_negative_numbers = true, value_parser = clap::value_parser!(i64).range(-1..))]
+    pub ngram_cache_mib: Option<i64>,
+
     /// Legacy local directory containing safetensor weights and json files.
     /// Prefer --m <local_dir> for new commands.
     #[arg(long = "w")]
     pub weight_path: Option<String>,
 
-    /// GGUF file path, or GGUF file name when --m is a Hugging Face repo id.
+    /// GGUF filename, subfolder or quantization under --m, or a standalone local GGUF path.
     #[arg(long = "f")]
     pub weight_file: Option<String>,
 
@@ -939,12 +993,12 @@ pub struct Args {
     #[arg(long, default_value_t = 29500)]
     pub master_port: u16,
 
-    /// Number of speculative draft tokens per decode step (built-in MTP or DFlash2 verify width).
+    /// Maximum draft tokens per step (MTP, DFlash2, or 1–5 for DeepSeek V4.1 DSpark).
     #[arg(long, default_value = None)]
     pub num_speculative_tokens: Option<usize>,
 
-    /// External DFlash2 draft model (HuggingFace id or local directory).
-    /// When set, enables DFlash2 speculative decoding instead of built-in MTP.
+    /// DFlash2 model (HF id or directory) or a DSpark-3 GGUF filename, local path or checkpoint directory.
+    /// DeepSeek V4.1 uses its original DSpark weights when only the token count is set.
     #[arg(long, default_value = None)]
     pub draft_model: Option<String>,
 
@@ -971,13 +1025,126 @@ pub struct Args {
 }
 
 impl Args {
-    pub fn normalize_model_args(&mut self) -> Result<()> {
-        normalize_model_source(
+    /// Select and materialize files once, before spawning any workers.
+    pub fn prepare_model_args(&mut self) -> Result<Option<crate::utils::downloader::ModelPaths>> {
+        let paths = prepare_server_model(
             &mut self.model_id,
             &mut self.weight_path,
             &mut self.weight_file,
+            &mut self.draft_model,
+            self.agent,
+            Request {
+                engram: self.ngram.as_deref(),
+                speculative: self.num_speculative_tokens.is_some_and(|n| n > 0),
+                vision: self.mmproj.as_deref(),
+                refresh: self.refresh_gguf,
+                token: self.hf_token.clone(),
+                token_path: self.hf_token_path.clone(),
+                ..Default::default()
+            },
+        )?;
+        self.ngram = None;
+        Ok(paths)
+    }
+
+    pub fn normalize_model_args(&mut self) -> Result<()> {
+        normalize_server_paths(
+            &mut self.model_id,
+            &mut self.weight_path,
+            &mut self.weight_file,
+            self.ngram.take().as_deref(),
         )
     }
+}
+
+/// Shared by the CLI and the Python server worker. Embedded engines never prompt.
+pub(crate) fn prepare_server_model(
+    model_id: &mut Option<String>,
+    weight_path: &mut Option<String>,
+    weight_file: &mut Option<String>,
+    draft_model: &mut Option<String>,
+    agent: bool,
+    options: Request<'_>,
+) -> Result<Option<crate::utils::downloader::ModelPaths>> {
+    if model_id.is_some() && weight_path.is_some() {
+        candle_core::bail!("Use either --m <model> or legacy --w <local_dir>, not both.");
+    }
+    let source = model_id
+        .as_ref()
+        .or(weight_path.as_ref())
+        .or(weight_file.as_ref())
+        .ok_or_else(|| candle_core::Error::msg("Supply --m <model> or --f <local.gguf>"))?;
+    let single = model_id.is_none() && weight_path.is_none();
+    if weight_path.is_some() && !Path::new(source).is_dir() {
+        candle_core::bail!("Local directory not found: {source}");
+    }
+    if single && !Path::new(source).is_file() {
+        candle_core::bail!("Local GGUF file not found: {source}");
+    }
+    let selected = Request {
+        source,
+        selector: if single { None } else { weight_file.as_deref() },
+        draft: draft_model.as_deref(),
+        interactive: true,
+        native_loader: true,
+        ..options
+    }
+    .resolve()
+    .map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
+    let Some(selected) = selected else {
+        normalize_server_paths(model_id, weight_path, weight_file, options.engram)?;
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    if agent {
+        crate::agent::control::GgufSelection {
+            ngram_cache_mib: None,
+            file: (!single && !Path::new(source).is_file()).then_some(selected.selector),
+            engram: selected.engram.clone(),
+            draft: selected.draft.clone(),
+            vision: selected.paths.auxiliary_filenames.first().cloned(),
+        }
+        .remember();
+    }
+    if Path::new(source).exists() {
+        *model_id = None;
+    }
+    *weight_file = Some(selected.primary.to_string_lossy().into_owned());
+    *weight_path = selected.engram.map(|p| p.to_string_lossy().into_owned());
+    if let Some(path) = selected.draft {
+        *draft_model = Some(path.to_string_lossy().into_owned());
+    }
+    Ok(Some(selected.paths))
+}
+
+fn normalize_server_paths(
+    model_id: &mut Option<String>,
+    weight_path: &mut Option<String>,
+    weight_file: &mut Option<String>,
+    ngram: Option<&str>,
+) -> Result<()> {
+    normalize_model_source(model_id, weight_path, weight_file)?;
+    if let Some(dir) = ngram {
+        let source = weight_file
+            .as_ref()
+            .or(weight_path.as_ref())
+            .ok_or_else(|| {
+                candle_core::Error::msg("--ngram requires a local GGUF file or directory with --m")
+            })?;
+        // Preserve the shard filename when it is a symlink.
+        let path = std::path::absolute(source)?;
+        let aux = std::path::absolute(dir)?;
+        if model_id.is_some()
+            || (aux.is_file() && !has_gguf_extension(&aux))
+            || !crate::models::deepseek4::is_checkpoint(&aux)
+            || (!has_gguf_extension(&path) && !crate::utils::contains_gguf(&path))
+        {
+            candle_core::bail!("Expected --m <GGUF backbone> --ngram <Engram directory or GGUF>.");
+        }
+        *weight_file = Some(path.to_string_lossy().into_owned());
+        *weight_path = Some(aux.to_string_lossy().into_owned());
+    }
+    Ok(())
 }
 
 /// Keep local paths distinct from repository IDs in the API and agent catalog.
@@ -996,11 +1163,8 @@ pub(crate) fn normalize_model_source(
     if !path.exists() {
         return Ok(());
     }
-    if weight_file.is_some() {
-        candle_core::bail!(
-            "--m <repo_id> --f <file.gguf> is for remote GGUF repositories. \
-             For local GGUF files, use --m <path/to/model.gguf> or --f <path/to/model.gguf>."
-        );
+    if weight_file.is_some() && !path.is_dir() {
+        candle_core::bail!("Use --f with a repository or directory, or --m <local.gguf> alone.");
     }
     if path.is_dir() || crate::utils::downloader::is_ferm_v51(path) {
         *weight_path = model_id.take();
@@ -1856,6 +2020,50 @@ mod tests {
     }
 
     #[test]
+    fn normalize_model_args_pairs_gguf_with_original_directory() {
+        let dir = temp_test_path("ngram");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"deepseek_v41"}"#).unwrap();
+        let shard = dir.join("model.gguf");
+        std::fs::write(&shard, b"").unwrap();
+        for source in [&dir, &shard] {
+            let mut args = Args::try_parse_from([
+                "xinfer",
+                "--m",
+                source.to_str().unwrap(),
+                "--ngram",
+                dir.to_str().unwrap(),
+                "--ngram-cache-mib",
+                "4096",
+            ])
+            .unwrap();
+            assert_eq!(args.ngram_cache_mib, Some(4096));
+            args.normalize_model_args().unwrap();
+            assert!(args.model_id.is_none());
+            assert_eq!(args.weight_path.as_deref(), dir.to_str());
+            assert_eq!(args.weight_file.as_deref(), source.to_str());
+        }
+        let engram = dir.join("Engram-IQ4_NL.gguf");
+        std::fs::write(&engram, b"").unwrap();
+        let mut args = Args::try_parse_from([
+            "xinfer",
+            "--m",
+            shard.to_str().unwrap(),
+            "--ngram",
+            engram.to_str().unwrap(),
+            "--draft-model",
+            "dspark.gguf",
+            "--num-speculative-tokens",
+            "5",
+        ])
+        .unwrap();
+        args.normalize_model_args().unwrap();
+        assert_eq!(args.weight_path.as_deref(), engram.to_str());
+        assert_eq!(args.weight_file.as_deref(), shard.to_str());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn normalize_model_args_maps_local_dir_from_m_to_weight_path() {
         let dir = temp_test_path("local-dir");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2511,4 +2719,21 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+}
+
+#[test]
+fn engram_budget_cli() {
+    for flag in [
+        "--ngram-cache-mib=-1",
+        "--ngram-cache-mib -1",
+        "--ngram-cache-mib 0",
+    ] {
+        let args =
+            Args::try_parse_from(std::iter::once("xinfer").chain(flag.split_whitespace())).unwrap();
+        assert_eq!(
+            args.ngram_cache_mib,
+            Some(if flag.ends_with('0') { 0 } else { -1 })
+        );
+    }
+    assert!(Args::try_parse_from(["xinfer", "--ngram-cache-mib", "-2"]).is_err());
 }

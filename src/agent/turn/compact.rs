@@ -111,7 +111,13 @@ fn summary_request(model: &str, source: &[Value], budget: usize) -> Value {
         "tool_choice":"none", "max_tokens":budget, "messages":messages})
 }
 
-async fn summarize(app: &App, model: &str, source: &[Value], budget: usize) -> Result<String> {
+async fn summarize(
+    app: &App,
+    session: &str,
+    model: &str,
+    source: &[Value],
+    budget: usize,
+) -> Result<String> {
     let mut body = summary_request(model, source, budget);
     let limit = app.limit.saturating_sub(budget + 64);
     if tokens(app, &body)? >= limit {
@@ -130,7 +136,7 @@ async fn summarize(app: &App, model: &str, source: &[Value], budget: usize) -> R
             room = room.saturating_sub((used - limit + 32).max(room / 10));
         }
     }
-    let (msg, _, finish) = generate(app, None, body).await?;
+    let (msg, _, finish) = generate(app, Some(session), body).await?;
     let text = msg["content"].as_str().unwrap_or("").trim();
     ensure!(
         finish == "stop"
@@ -439,10 +445,11 @@ pub(super) async fn prepare(
             job.status = "compacting".into();
             job.compacting_tokens = Some(before);
         }
-        let summary = summarize(app, model, plan.source, plan.budget).await;
+        let summary = summarize(app, &s.id, model, plan.source, plan.budget).await;
         if let Some(job) = app.jobs.lock().get_mut(&s.id) {
             job.status = "thinking".into();
             job.compacting_tokens = None;
+            job.decode = None;
         }
         let fallback = summary.is_err();
         let text = match summary {
@@ -585,6 +592,52 @@ mod tests {
             build_messages_and_images(&req.messages, None)?;
         }
         assert_eq!(db.events_before("one", 0)?.0.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deepseek_tool_round_trip_with_local_agent() -> Result<()> {
+        use crate::server::parser::StreamToolParser;
+        use crate::utils::{chat_template::ChatTemplate, config::ModelType};
+        let (db, mut history) = test_turn()?;
+        let tools = toolbox::definitions(true, true, false);
+        let parser = StreamToolParser::new(ModelType::DeepSeekV4, String::new());
+        let output = concat!(
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"bash\">\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">pwd</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"description\" string=\"true\">Check directory</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        );
+        let calls = parser.parse_complete_with_fallback(output).await;
+        assert_eq!(calls.len(), 1);
+        let id = calls[0].id.clone();
+        let assistant = json!({"role":"assistant","content":"","tool_calls":calls});
+        let proposed = record_batch(&db, "one", &mut history, assistant, &tools)?.unwrap();
+        let native = toolbox::native(proposed.into_iter().next().unwrap(), ".");
+        assert_eq!(native.name, "run");
+        assert_eq!(native.arg("command")?, "pwd");
+        // Use a recorded tool result. The parser must not execute commands.
+        history.push(json!({"role":"tool", "tool_call_id":id, "content":"/test"}));
+        let body = request("model", false, &history, &tools, NextStep::Continue);
+        let req: ChatCompletionRequest = serde_json::from_value(body)?;
+        let (messages, _) = build_messages_and_images(&req.messages, None)?;
+        let mut template = ChatTemplate::new(
+            None,
+            Some(crate::models::deepseek4::CHAT_TEMPLATE.into()),
+            None,
+            None,
+            None,
+            true,
+            false,
+        );
+        template.set_messages(&messages);
+        let prompt = template.apply_chat_template(&req.tools.unwrap(), false)?;
+        assert!(prompt.contains("Execute a foreground Bash command"));
+        assert!(prompt.contains(output));
+        assert!(
+            prompt.ends_with("<｜User｜><tool_result>/test</tool_result><｜Assistant｜></think>")
+        );
         Ok(())
     }
 

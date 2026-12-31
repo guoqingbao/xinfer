@@ -230,6 +230,7 @@ pub fn run_runner() -> anyhow::Result<()> {
         }
     };
 
+    xinfer::runner::observe_cache(&runner,&stream)?;
     // mark model as loaded
     model_loaded.store(true, Ordering::SeqCst);
     loop {

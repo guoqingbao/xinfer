@@ -176,6 +176,12 @@ export function Review({ revision, close }) {
         {revision.diff && <Changes diff={revision.diff} />}
         {revision.diff && <CopyButton text={revision.diff} />}
       </div>
+      {revision.observed && (
+        <p className="muted small">{t(
+          'This change appeared during the command. Another editor or process may have made it.',
+          '此更改出现在命令执行期间，也可能来自其他编辑器或进程。',
+        )}</p>
+      )}
       {revision.kind && !revision.diff ? (
         <p className="muted">{t('No text preview available', '无可用文本预览')}</p>
       ) : (

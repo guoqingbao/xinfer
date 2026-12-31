@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>使用指南 — xInfer</title>
   <link rel="icon" href="assets/images/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="assets/css/main.css?v=2">
+  <link rel="stylesheet" href="assets/css/main.css?v=3">
 </head>
 <body>
 
@@ -37,6 +37,7 @@
           <h4 data-zh="扩展" data-en="Scaling">扩展</h4>
           <a href="#multi-gpu" data-zh="多 GPU 推理" data-en="Multi-GPU">多 GPU 推理</a>
           <a href="#pd-disagg" data-zh="PD 分离" data-en="PD Disaggregation">PD 分离</a>
+          <a href="#dspark">DeepSeek DSpark-3</a>
           <a href="#mtp" data-zh="多 Token 预测" data-en="MTP">多 Token 预测</a>
         </div>
         <div class="doc-sidebar-group">
@@ -61,7 +62,7 @@
             <thead><tr><th data-zh="格式" data-en="Format">格式</th><th data-zh="精度" data-en="Precision">精度</th><th data-zh="说明" data-en="Notes">说明</th></tr></thead>
             <tbody>
               <tr><td><strong>Safetensors</strong></td><td>FP16/BF16</td><td data-zh="完整精度，需要更多显存" data-en="Full precision, higher VRAM usage">完整精度，需要更多显存</td></tr>
-              <tr><td><strong>GGUF</strong></td><td>Q2–Q8</td><td data-zh="最广泛的量化格式，社区支持好" data-en="Most popular quant format, great community">最广泛的量化格式，社区支持好</td></tr>
+              <tr><td><strong>GGUF</strong></td><td>IQ1, IQ2, Q2–Q8</td><td data-zh="最广泛的量化格式，社区支持好" data-en="Most popular quant format, great community">最广泛的量化格式，社区支持好</td></tr>
               <tr><td><strong>GPTQ / AWQ</strong></td><td>4-bit</td><td data-zh="GPU 优化的 4-bit 量化" data-en="GPU-optimized 4-bit quantization">GPU 优化的 4-bit 量化</td></tr>
               <tr><td><strong>FP8</strong></td><td>E4M3/E5M2</td><td data-zh="SM89+（Ada）原生支持" data-en="Native on SM89+ (Ada)">SM89+（Ada）原生支持</td></tr>
               <tr><td><strong>NVFP4</strong></td><td>4-bit</td><td data-zh="SM100+（Blackwell）原生；V100 可用软件 FP4" data-en="Native SM100+ (Blackwell); software FP4 on V100">SM100+（Blackwell）原生；V100 可用软件 FP4</td></tr>
@@ -166,9 +167,19 @@
           <p data-zh="Metal/macOS 不支持 Local IPC，需要使用 --pd-url 指定 TCP 或 File 模式。" data-en="Metal/macOS doesn't support Local IPC — use --pd-url with TCP or File mode.">Metal/macOS 需要 --pd-url。</p>
         </div>
 
+        <h2 id="dspark">DeepSeek V4.1 Flash · DSpark-3</h2>
+        <p data-zh="在 CUDA 或 Metal 上，使用 --f 指定量化版本，--ngram 指定 Engram，--draft-model 指定 DSpark。DSpark 默认每步最多提议 5 个 token。" data-en="On CUDA or Metal, use --f for the quantization, --ngram for Engram and --draft-model for DSpark. DSpark proposes up to five tokens per step by default.">在 CUDA 或 Metal 上，使用 --f 指定量化版本，--ngram 指定 Engram，--draft-model 指定 DSpark。DSpark 默认每步最多提议 5 个 token。</p>
+        <pre><code><span class="token-keyword">xinfer</span> <span class="token-flag">--m</span> <span class="token-string">ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF</span> \
+  <span class="token-flag">--f</span> <span class="token-string">IQ1_S</span> \
+  <span class="token-flag">--ngram</span> <span class="token-string">DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf</span> \
+  <span class="token-flag">--draft-model</span> <span class="token-string">dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf</span> \
+  <span class="token-flag">--mmproj</span> <span class="token-string">none</span> <span class="token-flag">--temperature</span> <span class="token-string">0</span></code><button class="copy-btn" data-copy-text="xinfer --m ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF \&#10;  --f IQ1_S \&#10;  --ngram DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \&#10;  --draft-model dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf \&#10;  --mmproj none --temperature 0">Copy</button></pre>
+        <p data-zh="也可以将 --m 换成本地模型目录，并传入 Engram 和 DSpark 文件的本地路径。DeepSeek 目前只支持文本推理。--mmproj none 跳过视觉投影文件，也可选择下载 BF16 或 Q8_0 版本。" data-en="For local inference, pass the model directory to --m and local paths for Engram and DSpark. DeepSeek currently runs text only. Use --mmproj none to skip the projector or choose BF16 or Q8_0 in the download menu.">也可以将 --m 换成本地模型目录，并传入 Engram 和 DSpark 文件的本地路径。DeepSeek 目前只支持文本推理。--mmproj none 跳过视觉投影文件，也可选择下载 BF16 或 Q8_0 版本。</p>
+        <a href="getting-started.html#deepseek41" data-zh="在终端选择量化版本" data-en="Choose a quantization in the terminal">在终端选择量化版本</a> · <a href="https://github.com/guoqingbao/xinfer/blob/main/docs/deepseek41.md#choose-files-manually" data-zh="本地路径示例" data-en="Local path examples">本地路径示例</a>
+
         <h2 id="mtp" data-zh="多 Token 预测 (MTP)" data-en="Multi-Token Prediction (MTP)">多 Token 预测 (MTP)</h2>
-        <p data-zh="MTP 允许每次前向传播预测多个 Token，显著提升吞吐量。当前支持 DeepSeek V3/R1 模型。" data-en="MTP predicts multiple tokens per forward pass, boosting throughput. Currently supports DeepSeek V3/R1.">MTP 允许每次前向传播预测多个 Token：</p>
-        <pre><code><span class="token-keyword">xinfer</span> <span class="token-flag">--m</span> <span class="token-string">deepseek-ai/DeepSeek-R1</span> <span class="token-flag">--mtp</span> <span class="token-number">2</span></code><button class="copy-btn" data-copy-text="xinfer --m deepseek-ai/DeepSeek-R1 --mtp 2">Copy</button></pre>
+        <p data-zh="支持 MTP 的模型可通过 --num-speculative-tokens 指定每步提议的 token 数。" data-en="For models with built-in MTP, set the number of proposals per step with --num-speculative-tokens.">支持 MTP 的模型可通过 --num-speculative-tokens 指定每步提议的 token 数。</p>
+        <pre><code><span class="token-keyword">xinfer</span> <span class="token-flag">--m</span> <span class="token-string">Qwen/Qwen3.5-35B-A3B</span> <span class="token-flag">--num-speculative-tokens</span> <span class="token-number">2</span></code><button class="copy-btn" data-copy-text="xinfer --m Qwen/Qwen3.5-35B-A3B --num-speculative-tokens 2">Copy</button></pre>
 
         <h2 id="structured" data-zh="结构化输出" data-en="Structured Outputs">结构化输出</h2>
         <p data-zh="xInfer 支持 JSON Schema / 正则表达式 / 选择约束引导解码，确保输出严格遵循预期格式：" data-en="xInfer supports guided decoding with JSON Schema / regex / choice constraints:">xInfer 支持引导解码（Guided Decoding）：</p>
@@ -382,6 +393,6 @@
 </section>
 
 <footer class="site-footer"><div class="container"><div class="footer-grid"><div class="footer-brand"><a href="index.html" class="logo"><img src="assets/images/logo.svg" alt="xInfer"><span>xInfer</span></a><p data-zh="纯 Rust 构建的极速 LLM 推理引擎。" data-en="Blazing-fast LLM inference in pure Rust.">纯 Rust 构建的极速 LLM 推理引擎。</p></div><div class="footer-col"><h4 data-zh="文档" data-en="Docs">文档</h4><a href="getting-started.html" data-zh="快速开始" data-en="Getting Started">快速开始</a><a href="user-guide.html" data-zh="使用指南" data-en="User Guide">使用指南</a><a href="developer-guide.html" data-zh="开发指南" data-en="Developer Guide">开发指南</a><a href="api-reference.html" data-zh="API 参考" data-en="API Reference">API 参考</a></div><div class="footer-col"><h4 data-zh="资源" data-en="Resources">资源</h4><a href="https://github.com/guoqingbao/xinfer" target="_blank" data-zh="GitHub 仓库" data-en="GitHub Repo">GitHub 仓库</a></div><div class="footer-col"><h4 data-zh="社区" data-en="Community">社区</h4><a href="https://github.com/guoqingbao/xinfer/issues" target="_blank" data-zh="报告问题" data-en="Report Issue">报告问题</a></div></div><div class="footer-bottom"><span data-zh="MIT 许可证 © 2024 xInfer Team" data-en="MIT License © 2026 xInfer Team">MIT 许可证 © 2024 xInfer Team</span><span data-zh="由 Candle ML 框架驱动" data-en="Powered by Candle ML Framework">由 Candle ML 框架驱动</span><span class="webdoc-credit"><span data-zh="由" data-en="Generated by">Generated by</span> <a href="https://github.com/guoqingbao/webdoc/" target="_blank" rel="noopener">webdoc skill</a><span data-zh=" 生成" data-en=""></span></span></div></div></footer>
-<script src="assets/js/main.js?v=2"></script>
+<script src="assets/js/main.js?v=3"></script>
 </body>
 </html>

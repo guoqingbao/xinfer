@@ -2,6 +2,7 @@
 use super::runner::{ModelRunner, RunnerType, Seqs};
 use super::scheduler::Scheduler;
 use super::sequence::Sequence;
+use crate::agent::metrics::Recorder;
 use crate::core::scheduler::PD_PREFILL_STATUS_CHECK_COOLING_PERIOD;
 use crate::core::sequence::{DecodeSequence, SequenceStatus};
 use crate::core::GenerationOutput;
@@ -115,6 +116,7 @@ pub struct LLMEngine {
     last_check_throughput_time: usize,
     pub(crate) telemetry: Option<crate::agent::metrics::Recorder>,
     pub(crate) weight_bytes: u64,
+    pub(crate) draft_source: Option<String>,
     pub(crate) fp8_cache: Option<crate::utils::kvcache_allocator::Fp8Cache>,
     active_requests: HashSet<usize>,
     cancelled_sequences: Vec<usize>,
@@ -201,6 +203,8 @@ impl LLMEngine {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let model_loaded = Arc::new(AtomicBool::new(false));
+        // Native drafters consume the launch path while preparing the runner.
+        let draft_source = econfig.draft_model.clone();
         let (mut econfig, use_runner) =
             prepare_engine_config(econfig, &config, &config_tokenizer, &mut generation_cfg);
         config.kvcache_dtype = econfig.kvcache_dtype;
@@ -494,12 +498,16 @@ impl LLMEngine {
                         nccl_id: crate::runner::NcclId(nccl_id.clone()),
                     });
 
-                    send_and_expect_ack(&mut stream, &init_msg, "initialize", global_rank)?;
+                    let cache_plan =
+                        send_and_expect_ack(&mut stream, &init_msg, "initialize", global_rank)?;
 
                     // Always validate/plan allocation after model loading for accurate memory readings
                     let ecfg = engine_config.get_or_init(|| {
                         let mut econfig = econfig.clone();
                         let allocator = KVCacheAllocator::new(&econfig, &config, dtype);
+                        if let Some(plan) = cache_plan {
+                            allocator.apply_to_config(&plan, &mut econfig);
+                        }
                         // Propagate resolved dtype (e.g. TurboQuant → Auto on MLA) before plan/IPC.
                         econfig.kvcache_dtype = allocator.resolved_kvcache_dtype();
                         let device_ids = econfig.device_ids.clone().unwrap_or(vec![0]);
@@ -681,6 +689,7 @@ impl LLMEngine {
             last_check_throughput_time: 0,
             telemetry: None,
             weight_bytes,
+            draft_source,
             active_requests: HashSet::new(),
             cancelled_sequences: Vec::new(),
             work_ready: Arc::new(tokio::sync::Notify::new()),
@@ -1250,13 +1259,14 @@ impl LLMEngine {
         } else {
             ForwardInputs::Decode(owned_seqs.iter().map(DecodeSequence::new).collect())
         };
-        Self::run_inputs(runners, inputs, true)
+        Self::run_inputs(runners, inputs, true, None)
     }
 
     fn run_inputs(
         runners: &Arc<RwLock<RunnerType>>,
         inputs: ForwardInputs,
         lora_enabled: bool,
+        telemetry: Option<&Recorder>,
     ) -> Result<Vec<u32>> {
         match &mut *runners.write() {
             RunnerType::Thread(model_runner) => match inputs {
@@ -1269,6 +1279,7 @@ impl LLMEngine {
             RunnerType::Process(runner_streams) => Self::run_forward_on_local_streams(
                 runner_streams,
                 &inputs.into_request(lora_enabled),
+                telemetry,
             ),
             RunnerType::MultiNodeMaster {
                 local_streams,
@@ -1287,7 +1298,7 @@ impl LLMEngine {
                 }
 
                 // Run on local runners (which also participate in the NCCL collective)
-                let result = Self::run_forward_on_local_streams(local_streams, &request);
+                let result = Self::run_forward_on_local_streams(local_streams, &request, telemetry);
 
                 // Collect acks from remote workers
                 for tcp_stream in remote_streams.iter_mut() {
@@ -1316,9 +1327,26 @@ impl LLMEngine {
         }
     }
 
+    fn step_response(
+        stream: &mut LocalStream,
+        telemetry: Option<&Recorder>,
+    ) -> std::io::Result<MessageType> {
+        loop {
+            match receive_local(stream, false)? {
+                MessageType::CacheStatus(event) => {
+                    if let Some(rec) = telemetry {
+                        rec.cache_event(event);
+                    }
+                }
+                response => return Ok(response),
+            }
+        }
+    }
+
     fn run_forward_on_local_streams(
         runner_streams: &mut Vec<LocalStream>,
         request: &MessageType,
+        telemetry: Option<&Recorder>,
     ) -> Result<Vec<u32>> {
         let cloned_streams: Vec<LocalStream> = runner_streams
             .iter_mut()
@@ -1329,7 +1357,7 @@ impl LLMEngine {
             .into_par_iter()
             .map(|mut stream| {
                 send_local(&mut vec![stream.try_clone()?], request, false)?;
-                let response = receive_local(&mut stream, false)?;
+                let response = Self::step_response(&mut stream, telemetry)?;
 
                 match response {
                     MessageType::RunResponse(output_ids) => {
@@ -1357,6 +1385,7 @@ impl LLMEngine {
     fn run_mtp_on_local_streams(
         runner_streams: &mut Vec<LocalStream>,
         request: &MessageType,
+        telemetry: Option<&Recorder>,
     ) -> Result<Vec<Vec<u32>>> {
         // MTP executes tensor-parallel attention/MoE kernels and therefore every
         // local runner must enter the same NCCL collectives. Send the request to
@@ -1371,7 +1400,7 @@ impl LLMEngine {
             .into_par_iter()
             .map(|mut stream| {
                 send_local(&mut vec![stream.try_clone()?], request, false)?;
-                match receive_local(&mut stream, false)? {
+                match Self::step_response(&mut stream, telemetry)? {
                     MessageType::RunResponseMTP(multi_tokens) if !multi_tokens.is_empty() => {
                         Ok(multi_tokens)
                     }
@@ -1397,6 +1426,7 @@ impl LLMEngine {
     fn run_forward_mtp(
         runners: &Arc<RwLock<RunnerType>>,
         sequences: Vec<DecodeSequence>,
+        telemetry: Option<&Recorder>,
     ) -> Result<Vec<Vec<u32>>> {
         match &mut *runners.write() {
             RunnerType::Thread(model_runner) => {
@@ -1406,7 +1436,7 @@ impl LLMEngine {
                 use crate::runner::MessageType;
 
                 let request = MessageType::RunDecodeMTP(sequences);
-                Self::run_mtp_on_local_streams(runner_streams, &request)
+                Self::run_mtp_on_local_streams(runner_streams, &request, telemetry)
             }
             RunnerType::MultiNodeMaster {
                 ref mut local_streams,
@@ -1424,7 +1454,7 @@ impl LLMEngine {
                     }
                 }
 
-                let result = Self::run_mtp_on_local_streams(local_streams, &request);
+                let result = Self::run_mtp_on_local_streams(local_streams, &request, telemetry);
 
                 for tcp_stream in remote_streams.iter_mut() {
                     let _ = crate::utils::multi_node::recv_tcp(tcp_stream);
@@ -2427,16 +2457,17 @@ impl LLMEngine {
                 let mut task_processed = 0;
 
                 // Phase 1: Schedule (engine lock held briefly)
-                let prep = {
+                let (prep, telemetry) = {
                     let mut guard = engine.write();
-                    match guard.prepare_inputs() {
+                    let prep = match guard.prepare_inputs() {
                         Ok(p) => p,
                         Err(e) => {
                             crate::log_error!("[Engine Loop] Prepare error: {:?}", e);
                             guard.cancel_all_with_reason(Some(e.to_string()));
                             None
                         }
-                    }
+                    };
+                    (prep, guard.telemetry.clone())
                 };
                 // Engine lock released -- server can accept new requests during forward pass
 
@@ -2468,10 +2499,12 @@ impl LLMEngine {
                                     && rows.len() == 1
                                     && rows[0].sampling_params.lora_adapters.is_empty() =>
                             {
-                                Self::run_forward_mtp(&runners, rows)
+                                Self::run_forward_mtp(&runners, rows, telemetry.as_ref())
                             }
-                            inputs => Self::run_inputs(&runners, inputs, lora_enabled)
-                                .map(|ids| ids.into_iter().map(|t| vec![t]).collect()),
+                            inputs => {
+                                Self::run_inputs(&runners, inputs, lora_enabled, telemetry.as_ref())
+                                    .map(|ids| ids.into_iter().map(|t| vec![t]).collect())
+                            }
                         }
                     };
                     // Tokio workers can outlive the server. Release temporary

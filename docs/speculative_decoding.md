@@ -1,15 +1,16 @@
-# Speculative Decoding (MTP & DFlash2)
+# Speculative decoding with MTP, DSpark-3 and DFlash2
 
-xInfer speeds up autoregressive decode with **speculative decoding**: a small set of candidate tokens is proposed each step, then verified by the target model in a single batched forward pass. Accepted drafts advance the sequence without extra per-token decode rounds.
-
-Two modes are supported:
+At each step a drafter proposes candidate tokens and the target model verifies them. The scheduler commits the accepted prefix and a target continuation. Speed depends on how many proposals are accepted and how much time verification saves.
 
 | Mode | When to use | CLI |
 |------|-------------|-----|
+| **DSpark-3** | [DeepSeek V4.1 Flash](deepseek41.md#dspark-3) with original draft weights or a matching DSpark GGUF | `--num-speculative-tokens 5`, optionally `--draft-model <path>` |
 | **Built-in MTP** | Target model ships MTP prediction heads (e.g. Qwen3.5 / Qwen3.6 with MTP weights) | `--num-speculative-tokens N` |
 | **DFlash2** | External DFlash2 draft model (separate safetensors checkpoint) | `--draft-model <id_or_path>` |
 
-**Rule:** If `--draft-model` is set, xInfer uses **DFlash2** (DFlash1 checkpoints are not supported). Otherwise, `--num-speculative-tokens` enables **built-in MTP** when the target model has MTP layers.
+For DeepSeek V4.1, use one GPU and greedy sampling (`--temperature 0`). The official model includes DSpark-3. For the [1214 GGUF repository](deepseek41.md#gguf-setup), choose DSpark in the draft model menu or [set `--ngram` and `--draft-model` manually](deepseek41.md#choose-files-manually) using repository filenames or local paths. See [DSpark-3 examples and limits](deepseek41.md#dspark-3).
+
+For other supported targets, `--draft-model` selects DFlash2. DFlash1 checkpoints are unsupported. With no external drafter, `--num-speculative-tokens` selects the target's built-in MTP heads.
 
 ---
 
@@ -75,8 +76,7 @@ On CUDA, xInfer replays a verification graph when it has captured the requested 
 Metal runs verification directly at the configured width. The drafter reuses per-layer key and value projections from committed target rows. It applies rotary positions after trimming the sliding context window. Use a matching DFlash2 safetensors directory and a target that fits in unified memory alongside the draft and both models' working buffers.
 
 ```bash
-cargo build --release --features metal
-target/release/xinfer --m /path/to/target \
+xinfer --m /path/to/target \
   --draft-model /path/to/matching-dflash2 --temperature 0 \
   --prompts "What is the capital of France?" --max-tokens 32
 ```
@@ -171,8 +171,8 @@ engine = Engine(cfg, "bf16")
 
 | Flag | Description |
 |------|-------------|
-| `--num-speculative-tokens N` | Draft tokens per decode step. Enables **MTP** when the target has MTP heads and `--draft-model` is unset. With `--draft-model`, sets DFlash2 draft width (optional; defaults from draft config). |
-| `--draft-model <id_or_path>` | External **DFlash2** draft model. Enables DFlash2 and disables built-in MTP. |
+| `--num-speculative-tokens N` | Maximum number of proposals, 1–5 for DSpark-3. Enables **MTP** when the target has MTP heads and `--draft-model` is unset. With `--draft-model`, the default is five for DSpark-3 or the configured draft width for DFlash2. |
+| `--draft-model <id_or_path>` | Local DSpark-3 source for DeepSeek V4.1 or an external DFlash2 model for other supported targets. |
 
 **Removed:** `--mtp` (use `--num-speculative-tokens`), `--draft-model-id` / `--draft-model-path` (use `--draft-model`).
 

@@ -32,7 +32,7 @@ impl Engine {
     #[new]
     #[pyo3(text_signature = "(econfig, dtype)")]
     pub fn new(mut econfig: EngineConfig, dtype: String) -> PyResult<Self> {
-        if econfig.server_mode == Some(true) {
+        if econfig.server_mode == Some(true) && econfig.gguf_paths.is_none() {
             crate::server::normalize_model_source(
                 &mut econfig.model_id,
                 &mut econfig.weight_path,
@@ -340,6 +340,41 @@ impl Message {
 
 #[pymethods]
 impl EngineConfig {
+    /// Resolve GGUF choices once in the launcher, before Engine starts any GPU runners.
+    #[pyo3(signature = (*, ngram=None, mmproj=None, refresh_gguf=false, agent=false))]
+    fn _prepare_server_model(
+        &mut self,
+        py: Python<'_>,
+        ngram: Option<String>,
+        mmproj: Option<String>,
+        refresh_gguf: bool,
+        agent: bool,
+    ) -> PyResult<()> {
+        use crate::utils::downloader::selection::Request;
+        self.prompt_ngram_cache = true;
+        self.gguf_paths = py
+            .allow_threads(|| {
+                crate::server::prepare_server_model(
+                    &mut self.model_id,
+                    &mut self.weight_path,
+                    &mut self.weight_file,
+                    &mut self.draft_model,
+                    agent,
+                    Request {
+                        engram: ngram.as_deref(),
+                        vision: mmproj.as_deref(),
+                        refresh: refresh_gguf,
+                        speculative: self.num_speculative_tokens.is_some_and(|n| n > 0),
+                        token: self.hf_token.clone(),
+                        token_path: self.hf_token_path.clone(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(())
+    }
+
     /// Configure a named startup adapter before constructing the engine.
     fn add_lora(&mut self, name: String, source: String) -> PyResult<()> {
         if !crate::core::lora::valid_name(&name) || source.trim().is_empty() {

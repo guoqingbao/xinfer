@@ -111,6 +111,7 @@ mod tests {
             id,
             last_token: id as u32 + 30,
             len,
+            output_len: 0,
             last_block_tokens: len.saturating_sub(1) % 4 + 1,
             block_table_last: pages.last().copied().unwrap_or_default(),
             block_tables: pages.to_vec(),

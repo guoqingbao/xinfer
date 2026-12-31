@@ -466,6 +466,11 @@ pub struct EngineConfig {
     pub model_id: Option<String>,
     pub weight_path: Option<String>,
     pub weight_file: Option<String>,
+    #[serde(default)]
+    pub gguf_paths: Option<crate::utils::downloader::ModelPaths>,
+    /// Only the interactive launcher may read the terminal, never a runner.
+    #[serde(skip)]
+    pub prompt_ngram_cache: bool,
     pub enforce_parser: Option<String>,
     pub hf_token: Option<String>,
     pub hf_token_path: Option<String>,
@@ -555,6 +560,11 @@ pub struct EngineConfig {
     pub weight_path: Option<String>,
     #[pyo3(get, set)]
     pub weight_file: Option<String>,
+    #[serde(default)]
+    pub gguf_paths: Option<crate::utils::downloader::ModelPaths>,
+    /// Only the interactive launcher may read the terminal, never a runner.
+    #[serde(skip)]
+    pub prompt_ngram_cache: bool,
     #[pyo3(get, set)]
     pub enforce_parser: Option<String>,
     #[pyo3(get, set)]
@@ -727,6 +737,8 @@ impl EngineConfig {
             model_id,
             weight_path,
             weight_file,
+            gguf_paths: None,
+            prompt_ngram_cache: false,
             hf_token,
             hf_token_path,
             enforce_parser,
@@ -1087,6 +1099,7 @@ impl ModelType {
             "GLM4MoEForCausalLM" => Some(ModelType::GLM4MoE),
             "YiForCausalLM" => Some(ModelType::Yi),
             "StableLmForCausalLM" => Some(ModelType::StableLM),
+            "DeepseekV41ForCausalLM" | "deepseek_v41" | "deepseek41" => Some(ModelType::DeepSeekV4),
             "DeepSeekForCausalLM" => Some(ModelType::DeepSeek),
             "Mistral3VForConditionalGeneration" => Some(ModelType::Mistral3VL),
             "Qwen3VLMoEForConditionalGeneration" => Some(ModelType::Qwen3VL),

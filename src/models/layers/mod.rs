@@ -2,7 +2,6 @@ pub mod attention;
 pub mod deepstack;
 pub mod deltanet;
 pub mod distributed;
-pub mod ds_v4;
 pub mod indexer;
 pub mod linear;
 pub mod mask;
@@ -124,9 +123,13 @@ impl VarBuilderX<'_> {
             "No weight files found!"
         );
         let weight_files = model_pathes.get_weight_filenames();
-        if model_pathes.is_neutrino2() {
+        if model_pathes.uses_native_loader() {
             // The native loader owns the mmap. Keep the usual builder for
             // device selection and optional-key probes without parsing it as safetensors.
+            let weight_files = match &model_pathes.deepseek_engram {
+                Some(engram) => vec![engram.clone()],
+                None => weight_files,
+            };
             let empty: &[PathBuf] = &[];
             let vb = unsafe {
                 candle_nn::var_builder::ShardedSafeTensors::var_builder(empty, dtype, device)?

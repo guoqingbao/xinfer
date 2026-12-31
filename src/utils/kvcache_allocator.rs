@@ -118,7 +118,7 @@ impl GpuMemoryBudget {
 }
 
 /// Represents the result of KVCache allocation planning
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct KVCacheAllocation {
     /// Number of GPU blocks for KVCache
     pub num_gpu_blocks: usize,
@@ -210,12 +210,6 @@ pub struct KVCacheAllocator {
     mla_qk_rope_head_dim: usize,
     /// First-class KV backend (Flash / Mla / DeepSeekV4).
     kv_backend: crate::utils::KvCacheBackend,
-    /// DeepSeek V4: budget hybrid pages (SWA+compressed+residual).
-    is_deepseek_v4: bool,
-    /// Bytes per native page across all V4 layers (0 if not V4).
-    v4_bytes_per_native_page: usize,
-    /// Layer specs for constructing [`V4HybridPagePool`] (V4 only).
-    v4_cache_specs: Option<Vec<crate::models::layers::ds_v4::V4LayerCacheSpec>>,
     /// Per-layer KV cache config: (num_kv_heads, head_dim) per KV layer.
     /// When set, overrides uniform num_kv_heads/head_dim for cache allocation.
     per_layer_cache_config: Option<Vec<(usize, usize)>>,
@@ -229,6 +223,27 @@ pub struct KVCacheAllocator {
     /// Whether FlashInfer GPU workspace is actually initialized at runtime.
     /// When false, do not reserve FlashInfer memory in the KV-cache budget.
     pub(crate) use_flashinfer_workspace: bool,
+    cutlass: CutlassUsage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutlassUsage {
+    None,
+    Linear,
+    Fp4,
+}
+
+impl CutlassUsage {
+    fn for_model(native: bool, method: Option<&str>) -> Self {
+        if native || !cfg!(feature = "cutlass") {
+            return Self::None;
+        }
+        match method {
+            Some("fp8") => Self::Linear,
+            Some("nvfp4" | "mxfp4") => Self::Fp4,
+            _ => Self::None,
+        }
+    }
 }
 
 /// The runner, memory planner and Agent must agree on whether the FP8
@@ -249,9 +264,9 @@ fn uses_flashinfer(config: &Config, world: usize, cache: KvCacheDtype, is_mla: b
                 | "Gemma3ForCausalLM"
                 | "Gemma4ForConditionalGeneration"
                 | "Gemma4ForCausalLM"
-                | "DeepseekV4ForCausalLM"
-                | "deepseek_v4"
-                | "deepseek4"
+                | "DeepseekV41ForCausalLM"
+                | "deepseek_v41"
+                | "deepseek41"
                 | "HYV4FlashForCausalLM"
                 | "HYV4FlashForConditionalGeneration"
                 | "hy_v4_flash"
@@ -574,107 +589,35 @@ impl KVCacheAllocator {
             (None, 0)
         };
 
-        let (
-            is_mla,
-            mla_kv_lora_rank,
-            mla_qk_rope_head_dim,
-            is_deepseek_v4,
-            v4_bytes_per_native_page,
-            v4_cache_specs,
-            kv_backend,
-        ) = {
+        let (is_mla, mla_kv_lora_rank, mla_qk_rope_head_dim, kv_backend) = {
             use crate::utils::KvCacheBackend;
             let extra: Option<serde_json::Value> = config
                 .extra_config_json
                 .as_ref()
                 .and_then(|s| serde_json::from_str(s).ok());
-            if let Some(ref extra) = extra {
-                let kv_lora_rank = extra.get("kv_lora_rank").and_then(|v| v.as_u64());
-                if let Some(rank) = kv_lora_rank {
-                    let rope_dim = extra
-                        .get("qk_rope_head_dim")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(64) as usize;
-                    (
-                        true,
-                        rank as usize,
-                        rope_dim,
-                        false,
-                        0,
-                        None,
-                        KvCacheBackend::Mla,
-                    )
-                } else {
-                    let model_type = extra.get("model_type").and_then(|v| v.as_str());
-                    let arch = config
-                        .architectures
-                        .as_ref()
-                        .and_then(|a| a.first())
-                        .map(|s| s.as_str())
-                        .unwrap_or("");
-                    if model_type == Some("deepseek_v4")
-                        || crate::utils::is_deepseek_v4_arch_name(arch)
-                    {
-                        let head_dim = extra
-                            .get("head_dim")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(512) as usize;
-                        let index_head_dim = extra
-                            .get("index_head_dim")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(128) as usize;
-                        let sliding_window = extra
-                            .get("sliding_window")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(128) as usize;
-                        let compress_ratios: Vec<usize> = extra
-                            .get("compress_ratios")
-                            .and_then(|v| v.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|x| x.as_u64().map(|n| n as usize))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let specs = crate::models::layers::ds_v4::build_v4_cache_specs(
-                            &compress_ratios,
-                            sliding_window,
-                            head_dim,
-                            index_head_dim,
-                        );
-                        let page_bytes =
-                            crate::models::layers::ds_v4::v4_bytes_per_native_page(&specs);
-                        (
-                            false,
-                            0,
-                            0,
-                            true,
-                            page_bytes,
-                            Some(specs),
-                            KvCacheBackend::DeepSeekV4,
-                        )
-                    } else {
-                        (false, 0, 0, false, 0, None, KvCacheBackend::Flash)
-                    }
-                }
+            if config
+                .architectures
+                .as_ref()
+                .and_then(|a| a.first())
+                .is_some_and(|a| crate::utils::is_deepseek_v4_arch_name(a))
+            {
+                (false, 0, 0, KvCacheBackend::DeepSeekV4)
+            } else if let Some(rank) = extra
+                .as_ref()
+                .and_then(|x| x.get("kv_lora_rank"))
+                .and_then(|v| v.as_u64())
+            {
+                let rope_dim = extra
+                    .as_ref()
+                    .and_then(|x| x.get("qk_rope_head_dim"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(64);
+                (true, rank as usize, rope_dim as usize, KvCacheBackend::Mla)
             } else {
-                (false, 0, 0, false, 0, None, KvCacheBackend::Flash)
+                (false, 0, 0, KvCacheBackend::Flash)
             }
         };
-
-        // V4 logical unit is 256 native tokens (vLLM). Force engine block size.
-        let block_size = if is_deepseek_v4 {
-            crate::models::layers::ds_v4::V4_NATIVE_BLOCK_SIZE
-        } else {
-            econfig.block_size
-        };
-        if is_deepseek_v4 && econfig.block_size != block_size {
-            crate::log_warn!(
-                "DeepSeek V4: forcing engine block_size {} → {} (native hybrid page unit)",
-                econfig.block_size,
-                block_size
-            );
-        }
+        let block_size = econfig.block_size;
 
         let kvcache_dtype = if is_mla && econfig.kvcache_dtype.is_turboquant() {
             crate::log_warn!(
@@ -760,9 +703,6 @@ impl KVCacheAllocator {
             mla_kv_lora_rank,
             mla_qk_rope_head_dim,
             kv_backend,
-            is_deepseek_v4,
-            v4_bytes_per_native_page,
-            v4_cache_specs,
             per_layer_cache_config,
             num_attention_heads: config.num_attention_heads,
             hidden_size: config.hidden_size,
@@ -775,6 +715,13 @@ impl KVCacheAllocator {
                 && uses_flashinfer(config, num_shards, kvcache_dtype, is_mla),
             #[cfg(not(feature = "flashinfer"))]
             use_flashinfer_workspace: false,
+            cutlass: CutlassUsage::for_model(
+                neutrino2 || matches!(kv_backend, crate::utils::KvCacheBackend::DeepSeekV4),
+                config
+                    .quantization_config
+                    .as_ref()
+                    .map(|q| q.quant_method.as_str()),
+            ),
         }
     }
 
@@ -792,27 +739,24 @@ impl KVCacheAllocator {
     /// calculation that accounts for all known persistent and transient GPU
     /// memory consumers that are not tracked in KV cache or mamba budgets.
     pub fn compute_workspace_budget(&self) -> GpuMemoryBudget {
-        // FlashInfer workspace: 512 MiB float + 128 MiB int (GPU) + 128 MiB pinned host (not GPU)
-        // Graph capture duplicates the GPU buffers, but those are tracked separately.
-        // Only reserve when FlashInfer is actually initialized (not skipped for V4, Gemma, etc.).
-        let flashinfer_bytes: u64 = if self.use_flashinfer_workspace {
-            (512 + 128) * 1024 * 1024 // float + int buffers
-        } else {
-            0
+        #[cfg(feature = "cuda")]
+        let (flashinfer_bytes, cutlass_bytes) = {
+            let plan = attention_rs::workspace::BackendWorkspace::planned(
+                self.use_flashinfer_workspace,
+                self.is_mla,
+                self.cutlass != CutlassUsage::None,
+            );
+            (plan.flashinfer as u64, plan.cutlass as u64)
         };
-
-        // CUTLASS workspace: 512 MiB dedicated buffer
-        let cutlass_bytes: u64 = if cfg!(feature = "cutlass") {
-            512 * 1024 * 1024
-        } else {
-            0
-        };
+        #[cfg(not(feature = "cuda"))]
+        let (flashinfer_bytes, cutlass_bytes) = (0, 0);
 
         // MoE activation pool: only for NVFP4/MXFP4 MoE models with cutlass
         // Peak = prefill_chunk_size × topk × max(hidden, 2×intermediate) × dtype_size
         // Covers: gathered, rep_out (largest buffers); act_packed and act_scales are smaller.
         let moe_pool_bytes: u64 =
-            if cfg!(feature = "cutlass") && self.is_moe && self.moe_num_experts_per_tok > 0 {
+            if self.cutlass == CutlassUsage::Fp4 && self.is_moe && self.moe_num_experts_per_tok > 0
+            {
                 let topk = self.moe_num_experts_per_tok;
                 let size_m = self.prefill_chunk_size * topk;
                 let hidden = self.hidden_size / self.num_shards.max(1);
@@ -834,7 +778,9 @@ impl KVCacheAllocator {
             };
 
         // Flash split-K workspace: per KV layer, 64 seqs × q_heads × 8 splits × (head_dim+2) × 4 bytes
-        let flash_splitk_bytes: u64 = if cfg!(feature = "flash") || cfg!(feature = "flashattn") {
+        let flash_splitk_bytes: u64 = if (cfg!(feature = "flash") || cfg!(feature = "flashattn"))
+            && !matches!(self.kv_backend, crate::utils::KvCacheBackend::DeepSeekV4)
+        {
             let q_heads_per_shard = self.num_attention_heads / self.num_shards.max(1);
             let splits = 8usize; // flash::NUM_SPLITS
                                  // One workspace per cache owner (Gemma4 KV-shared layers run on their producer's
@@ -1063,6 +1009,10 @@ impl KVCacheAllocator {
         econfig: &mut EngineConfig,
         reserve: u64,
     ) -> Result<()> {
+        if self.kv_backend.is_deepseek_v4() {
+            // V4.1 co-plans expert storage and KV before loading the weights.
+            return Ok(());
+        }
         match self.get_available_memory(device_ids) {
             Ok(available) => {
                 let available_before_reserve = available.checked_sub(reserve).ok_or_else(|| {
@@ -1239,7 +1189,7 @@ impl KVCacheAllocator {
             0
         } else if self.kv_backend.is_deepseek_v4() {
             // Hybrid page pool (SWA + compressed + residual + indexer).
-            self.v4_bytes_per_native_page.max(1)
+            crate::models::deepseek4::page_bytes()
         } else if self.is_mla {
             self.block_size
                 * (self.mla_kv_lora_rank + self.mla_qk_rope_head_dim)
@@ -1657,9 +1607,6 @@ impl KVCacheAllocator {
         econfig.kvcache_memory_bytes = allocation.kvcache_memory_bytes;
         econfig.max_kv_cache_tokens = allocation.max_kv_cache_tokens;
         econfig.max_num_batched_tokens = allocation.max_num_batched_tokens;
-        if self.is_deepseek_v4 {
-            econfig.block_size = self.block_size;
-        }
     }
 
     /// Check if auto-decide mode is needed
@@ -1696,6 +1643,12 @@ impl KVCacheAllocator {
     ) -> Result<(crate::utils::GpuKvCache, crate::utils::CpuKvCache)> {
         use crate::utils::{CpuKvCache, GpuKvCache, KvCacheBackend};
 
+        if self.kv_backend.is_deepseek_v4() {
+            return Ok((
+                GpuKvCache::DeepSeekV4(self.num_hidden_layers),
+                CpuKvCache::DeepSeekV4,
+            ));
+        }
         let num_gpu_blocks = allocation.num_gpu_blocks;
         let num_cpu_blocks = allocation.num_cpu_blocks;
 
@@ -1751,24 +1704,6 @@ impl KVCacheAllocator {
                 cache_dtype,
                 self.kv_backend
             );
-        }
-
-        if self.kv_backend == KvCacheBackend::DeepSeekV4 {
-            let specs = self.v4_cache_specs.as_ref().ok_or_else(|| {
-                candle_core::Error::Msg("DeepSeek V4 KV backend missing cache specs at init".into())
-            })?;
-            crate::log_warn!(
-                "DeepSeek V4: allocating engine-owned hybrid page pool ({} native pages, {:.2} GB)",
-                num_gpu_blocks,
-                (num_gpu_blocks * self.v4_bytes_per_native_page) as f64 / SIZE_IN_GB
-            );
-            let pool = crate::models::layers::ds_v4::V4HybridPagePool::new(
-                specs,
-                num_gpu_blocks.max(1),
-                device,
-            )?;
-            let pool = std::sync::Arc::new(parking_lot::Mutex::new(Some(pool)));
-            return Ok((GpuKvCache::DeepSeekV4(pool), CpuKvCache::DeepSeekV4));
         }
 
         if self.kv_backend == KvCacheBackend::Mla {
@@ -2110,6 +2045,48 @@ impl KVCacheAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_follows_selected_kernels() {
+        use CutlassUsage as Usage;
+        for method in [None, Some("gguf"), Some("fp8"), Some("nvfp4")] {
+            assert_eq!(Usage::for_model(true, method), Usage::None);
+        }
+        assert_eq!(Usage::for_model(false, None), Usage::None);
+        assert_eq!(Usage::for_model(false, Some("gptq")), Usage::None);
+        #[cfg(feature = "cutlass")]
+        {
+            assert_eq!(Usage::for_model(false, Some("fp8")), Usage::Linear);
+            assert_eq!(Usage::for_model(false, Some("nvfp4")), Usage::Fp4);
+            assert_eq!(Usage::for_model(false, Some("mxfp4")), Usage::Fp4);
+        }
+        #[cfg(feature = "cuda")]
+        {
+            use attention_rs::workspace::{allocated_backend_workspace, BackendWorkspace};
+            let before = allocated_backend_workspace();
+            assert_eq!(
+                BackendWorkspace::planned(false, false, false),
+                BackendWorkspace::default()
+            );
+            #[cfg(feature = "flashinfer")]
+            {
+                assert_eq!(
+                    BackendWorkspace::planned(true, false, false).flashinfer,
+                    384 << 20
+                );
+                assert_eq!(
+                    BackendWorkspace::planned(true, true, false).flashinfer,
+                    640 << 20
+                );
+            }
+            #[cfg(feature = "cutlass")]
+            assert_eq!(
+                BackendWorkspace::planned(false, false, true).cutlass,
+                512 << 20
+            );
+            assert_eq!(before, allocated_backend_workspace());
+        }
+    }
 
     #[test]
     fn fp8_flashinfer_requires_compiled_e4m3_and_supported_decode_shape() {

@@ -21,7 +21,7 @@ pub(super) fn definitions(write: bool, local: bool, web: bool) -> Vec<Value> {
                 json!({"pattern":{"type":"string","description":"Rust regular expression"},
                     "path":{"type":"string","description":"File or directory to search. Defaults to the working directory"},
                     "include":{"type":"string","description":"Optional filename filter, e.g. *.rs or **/*.ts"},
-                    "context":{"type":"integer","minimum":0,"maximum":5,"description":"Lines around each match"}}),
+                    "context":{"type":"integer","minimum":0,"maximum":12,"description":"Lines around each match (0-12, default 0)"}}),
                 json!(["pattern"])),
             Some("write_file") => ("write", "Create a file with the complete content. Replaces an existing file, so read existing content first and prefer edit for modifications.",
                 json!({"filePath":path,"content":{"type":"string","description":"Complete new file text"}}),json!(["filePath","content"])),

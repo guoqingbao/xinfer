@@ -272,3 +272,19 @@ macro_rules! graph_wrapper {
         }
     }};
 }
+
+/// Cumulative per-sequence lookup counters. No prompts or cache keys cross IPC.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct CacheStatus {
+    pub seq: usize,
+    pub prefill: bool,
+    pub hits: u64,
+    pub gpu_hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub used: u64,
+    pub capacity: u64,
+    pub wait_ms: u64,
+    pub waiting: bool,
+    pub log: bool,
+}

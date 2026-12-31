@@ -3,7 +3,7 @@
 Start xInfer from a trusted project directory or specify one with `--agent-root`. The workspace is intended for one trusted operator. Use a dedicated unprivileged account or an isolated container with only the needed project mounted.
 
 ```bash
-./target/release/xinfer --m /data/Qwen4-35B-A3B-FP8 \
+xinfer --m /data/Qwen4-35B-A3B-FP8 \
   --agent --agent-root /path/to/project
 ```
 
@@ -24,7 +24,7 @@ The agent calls the API from the server. Chat UI calls it from the browser, so r
 
 ## Managing the server
 
-Open **Settings → Inference server** to restart or stop the server. Confirm the action after active requests and agent turns finish. Restart reloads the current model and retains the API address, workspace, history and login. Executor sharing ends at shutdown. **Stop** closes all three listeners. Start xInfer from the terminal to bring them back.
+Open **Settings → Inference server** to restart or stop the server. Confirm the action after active requests and agent turns finish. Restart reloads the current model and retains the API address, workspace, history and login. The native CLI also reuses the GGUF quantization, Engram, draft model and vision projector selections with the original launch settings. Restarting from Settings requires no terminal input. Executor sharing ends at shutdown. **Stop** closes all three listeners. Start xInfer from the terminal to bring them back.
 
 **LoRA** appears beside the message box when [adapters are loaded](lora.md). Choose an adapter by name or select **Base model**. Each session remembers its own choice. New sessions start on the base model. The choice is locked during a turn, including tool calls and summaries. If a saved adapter is unavailable, select another adapter or the base before sending. Switching base models clears the previous model’s LoRA launch options.
 
@@ -37,7 +37,13 @@ FlashInfer requires E4M3 support in the compiled kernels and a compatible attent
 
 Confirming a change restarts the same model with `--kvcache-dtype=fp8` or `--kvcache-dtype=q8_0`. **Off · Auto** removes that option. The draft model and other launch settings are preserved. Quantization can change generated text. If startup fails, the launcher restores the previous arguments. When upgrading from an older launcher, stop it and launch the new binary once so the supervisor can advertise its cache controls.
 
-**Model library** scans the local Hugging Face hub cache, including cached snapshots and their linked files. The search path follows `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, then `HF_HOME/hub`, with the usual default of `~/.cache/huggingface/hub` on Linux and macOS. Choose **Add model cache folder** for a trusted absolute path on the server. The library checks the folder and its immediate subfolders. Add a deeper directory directly if needed. Removing a folder only removes its saved scan location. Use **Rescan models** after changing files or GPU workloads.
+**Model library** groups models into three tabs.
+
+- **ModelScope** uses `MODELSCOPE_CACHE` or `~/.cache/modelscope` following the [ModelScope SDK](https://github.com/modelscope/modelscope/blob/master/modelscope/hub/utils/utils.py#L164-L231). It recognizes snapshots under `models/owner--name/snapshots` and older layouts such as `hub/models/owner/name`.
+- **Hugging Face** scans the local hub cache, including cached snapshots and their linked files. The search path follows `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, then `HF_HOME/hub`, with the usual default of `~/.cache/huggingface/hub` on Linux and macOS.
+- **Folders** lists directories you add. Choose **Add model cache folder** for a trusted absolute path on the server. The library checks the folder and its immediate subfolders. Add a deeper directory directly if needed. Removing a folder only removes its saved scan location. Use **Rescan models** after changing files or GPU workloads.
+
+For DeepSeek V4.1, **Engram host memory** lets you cache rows on demand with a suggested 20% of available RAM or load all weights at startup. Confirm the restart after active jobs finish. DSpark uses one GPU and one active sequence per server. Multiple chats on that server queue for inference.
 
 **DFlash2** drafts appear alongside matching Qwen3.5, Qwen3-VL and Qwen4 targets. Discovery checks the model family, hidden size, vocabulary and target layers. Keep the Qwen version in the draft folder name if the checkpoint does not identify its target. For a directly launched local model, xInfer also checks adjacent folders with `dflash` in their names. Older DFlash checkpoints appear with an explanation and cannot be enabled.
 

@@ -8,11 +8,12 @@ Use the **server** file on both backends. The separate Mac checkpoint, draft hea
 
 ## Running locally
 
+Use the installed `xinfer` for your GPU or build from source for [Metal](get_started.md#build-metal) or [CUDA](get_started.md#build-cuda).
+
 On Apple Silicon, start with a small context to leave room for the weights and prefill buffers in unified memory. The Metal backend uses eager execution.
 
 ```bash
-cargo build --release --features metal
-./target/release/xinfer --m /data/Neutrino-2 --kvcache-dtype q8_0 \
+xinfer --m /data/Neutrino-2 --kvcache-dtype q8_0 \
   --max-model-len 2048 --max-num-seqs 1 --temperature 0 \
   --disable-reasoning --max-tokens 64 --prompts 'What is the capital of France?'
 ```
@@ -20,8 +21,7 @@ cargo build --release --features metal
 On CUDA, use the same model directory.
 
 ```bash
-cargo build --release --features cuda --bin xinfer
-CUDA_VISIBLE_DEVICES=0 ./target/release/xinfer --m /data/Neutrino-2 \
+CUDA_VISIBLE_DEVICES=0 xinfer --m /data/Neutrino-2 \
   --max-model-len 10240 --max-num-seqs 1 --temperature 0 \
   --disable-reasoning --max-tokens 64 --prompts 'What is the capital of France?'
 ```

@@ -230,9 +230,13 @@ fn gguf(m: &mut Model, parts: &[PathBuf]) -> Result<()> {
         }
     }
     ensure!(!missing, "Missing GGUF shard");
-    let mut r = BufReader::new(fs::File::open(&m.path)?);
+    let mut r = BufReader::new(fs::File::open(
+        parts.first().context("Missing GGUF shard")?,
+    )?);
     ensure!(
-        u32le(&mut r)? == 0x46554747 && matches!(u32le(&mut r)?, 2 | 3) && u64le(&mut r)? > 0,
+        u32le(&mut r)? == 0x46554747
+            && matches!(u32le(&mut r)?, 2 | 3)
+            && (u64le(&mut r)? > 0 || parts.len() > 1),
         "Invalid GGUF header"
     );
     let mut ftype = None;
@@ -323,7 +327,7 @@ fn gguf(m: &mut Model, parts: &[PathBuf]) -> Result<()> {
 }
 
 fn inspect(path: PathBuf, parts: Option<Vec<PathBuf>>) -> Model {
-    let name = if parts.is_some() {
+    let name = if parts.is_some() && !path.is_dir() {
         path.file_stem()
             .unwrap_or_default()
             .to_string_lossy()
@@ -365,13 +369,106 @@ fn inspect(path: PathBuf, parts: Option<Vec<PathBuf>>) -> Model {
     m
 }
 
+// ModelScope SDKs use both hub/[models/]owner/name and the newer
+// models/owner--name/snapshots/revision format. Keep the path intact for
+// loading, even when the SDK escaped dots in the legacy directory name.
+fn scope_repo(relative: &Path) -> Option<String> {
+    let relative = relative.strip_prefix("hub").unwrap_or(relative);
+    let relative = relative.strip_prefix("models").unwrap_or(relative);
+    let mut parts = relative.iter().map(|v| v.to_str());
+    let owner = parts.next()??;
+    let name = parts.next()??;
+    if name == "snapshots" {
+        parts.next()??;
+        let (owner, name) = owner.split_once("--")?;
+        return Some(format!("{owner}/{name}"));
+    }
+    Some(format!("{owner}/{}", name.replace("___", ".")))
+}
+
+pub(super) fn library(
+    (hub, scope, mut roots): (PathBuf, PathBuf, Vec<PathBuf>),
+    current: Option<PathBuf>,
+    engram: Option<PathBuf>,
+) -> (Vec<Model>, bool) {
+    roots.push(hub.clone());
+    roots.push(scope.clone());
+    let hub = hub.canonicalize().unwrap_or(hub);
+    let scope = scope.canonicalize().unwrap_or(scope);
+    let (mut models, truncated) = include_current(scan_roots(roots, Some(&scope)), current, engram);
+    for m in &mut models {
+        // Resolve only the parent of a GGUF. The file itself can point at a
+        // blob outside the revision directory.
+        let path = if m.path.is_file() {
+            m.path
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .zip(m.path.file_name())
+                .map(|(p, n)| p.join(n))
+        } else {
+            m.path.canonicalize().ok()
+        };
+        let path = path.as_ref().unwrap_or(&m.path);
+        if path.starts_with(&hub) {
+            m.source = Source::HuggingFace;
+        } else if let Ok(relative) = path.strip_prefix(&scope) {
+            m.source = Source::ModelScope;
+            if !path.is_file() {
+                if let Some(name) = scope_repo(relative) {
+                    m.name = name;
+                }
+            }
+        }
+    }
+    (models, truncated)
+}
+
+#[cfg(test)]
+pub(super) fn scan_current(
+    roots: Vec<PathBuf>,
+    current: Option<PathBuf>,
+    engram: Option<PathBuf>,
+) -> (Vec<Model>, bool) {
+    include_current(scan(roots), current, engram)
+}
+
 // A directly launched target may live outside the configured library. Include
 // it and only DFlash sibling folders, without registering its entire parent.
-pub(super) fn scan_current(roots: Vec<PathBuf>, current: Option<PathBuf>) -> (Vec<Model>, bool) {
+fn include_current(
+    (mut models, mut truncated): (Vec<Model>, bool),
+    current: Option<PathBuf>,
+    engram: Option<PathBuf>,
+) -> (Vec<Model>, bool) {
     let Some(path) = current else {
-        return scan(roots);
+        return (models, truncated);
     };
-    let (mut models, mut truncated) = scan(roots);
+    // Use the same main shards as the running model. Engram is supplied
+    // separately and the first split may carry metadata only.
+    if let Some(aux) = engram {
+        if let Ok(parts) = crate::models::deepseek4::gguf_files(&path) {
+            #[cfg(feature = "cuda")]
+            models.retain(|m| m.path != path && !parts.contains(&m.path));
+            #[cfg(feature = "metal")]
+            {
+                // scan() resolves root aliases (e.g. /var -> /private/var on
+                // macOS). Keep the original shard names for loading HF symlinks.
+                let canonical = |p: &PathBuf| p.canonicalize().unwrap_or_else(|_| p.clone());
+                let mut paired: HashSet<_> = parts.iter().map(canonical).collect();
+                paired.insert(canonical(&path));
+                if aux.is_file() {
+                    paired.insert(canonical(&aux));
+                }
+                models.retain(|m| !paired.contains(&canonical(&m.path)));
+            }
+            let mut active = inspect(path.clone(), Some(parts));
+            active.engram = Some(aux);
+            // Disk bytes include offloaded weights, so they cannot be used
+            // as the GPU residency estimate for this active model.
+            active.gpu_bytes = 0;
+            models.push(active);
+            return (models, truncated);
+        }
+    }
     if !models
         .iter()
         .any(|m| m.path.canonicalize().ok().as_ref() == Some(&path))
@@ -412,7 +509,12 @@ pub(super) fn scan_current(roots: Vec<PathBuf>, current: Option<PathBuf>) -> (Ve
     (models, truncated)
 }
 
+#[cfg(test)]
 pub(super) fn scan(roots: Vec<PathBuf>) -> (Vec<Model>, bool) {
+    scan_roots(roots, None)
+}
+
+fn scan_roots(roots: Vec<PathBuf>, scope: Option<&Path>) -> (Vec<Model>, bool) {
     let split = regex::Regex::new(r"^(.+)-\d{5}-of-(\d{5})\.gguf$").unwrap();
     let mut queue: VecDeque<_> = roots
         .into_iter()
@@ -457,9 +559,21 @@ pub(super) fn scan(roots: Vec<PathBuf>) -> (Vec<Model>, bool) {
             if ty.is_dir() {
                 // Scan a user folder and its immediate model directories. HF
                 // caches have an extra models--.../snapshots/revision hierarchy.
-                if depth == 0
-                    || (depth < 5 && (name.starts_with("models--") || repo(&dir).is_some()))
-                {
+                let descend = if let Some(rel) = scope.and_then(|p| dir.strip_prefix(p).ok()) {
+                    let rel = rel.strip_prefix("hub").unwrap_or(rel);
+                    let rel = rel.strip_prefix("models").unwrap_or(rel);
+                    let level = rel.components().count();
+                    match level {
+                        0 => !matches!(name.as_str(), "datasets" | "spaces" | "modules" | "temp"),
+                        1 | 2 => true, // model, revision or GGUF quantization folder
+                        3 => rel.parent().is_some_and(|p| p.ends_with("snapshots")),
+                        _ => false,
+                    }
+                } else {
+                    depth == 0
+                        || (depth < 5 && (name.starts_with("models--") || repo(&dir).is_some()))
+                };
+                if descend {
                     queue.push_back((e.path(), depth + 1))
                 }
                 continue;
@@ -525,6 +639,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_sources_and_modelscope_layouts() -> Result<()> {
+        let root = std::env::temp_dir().join(uuid());
+        let hf = root.join("hf");
+        let ms = root.join("ms");
+        let other = root.join("local");
+        for path in [
+            hf.join("models--org--HF/snapshots/123"),
+            ms.join("models/org--New/snapshots/456"),
+            ms.join("hub/models/org/Model___1"),
+            ms.join("hub/org/Old"),
+            ms.join("org/Flat"),
+            ms.join("datasets/org/Ignore"),
+            ms.join("models/org--New/blobs"),
+            other.join("Local"),
+            other.join("nested/Skipped"),
+        ] {
+            fs::create_dir_all(&path)?;
+            fs::write(path.join("model.safetensors"), b"partial")?;
+        }
+        let (v, truncated) = library((hf, ms.clone(), vec![other, ms.join("hub")]), None, None);
+        assert!(!truncated);
+        assert_eq!(v.len(), 6);
+        for name in ["org/New", "org/Model.1", "org/Old", "org/Flat"] {
+            assert!(
+                v.iter()
+                    .any(|m| m.name == name && m.source == Source::ModelScope),
+                "{name}"
+            );
+        }
+        assert!(v
+            .iter()
+            .any(|m| m.name == "org/HF" && m.source == Source::HuggingFace));
+        assert!(v
+            .iter()
+            .any(|m| m.name == "Local" && m.source == Source::Custom));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn indexed_hf_snapshot_and_partial_downloads() -> Result<()> {
         let root = std::env::temp_dir().join(uuid());
         let model = root.join("models--example--Qwen4/snapshots/123");
@@ -557,6 +711,54 @@ mod tests {
         fs::remove_dir_all(root)?;
         Ok(())
     }
+    #[test]
+    fn active_gguf_with_external_engram_is_one_model() -> Result<()> {
+        let root = std::env::temp_dir().join(uuid());
+        let dir = root.join("model");
+        fs::create_dir_all(&dir)?;
+        let aux = root.join("engram.gguf");
+        let first = dir.join("model-IQ1_M-00001-of-00003.gguf");
+        let mut data = b"GGUF".to_vec();
+        data.extend(3u32.to_le_bytes());
+        data.extend(0u64.to_le_bytes()); // Metadata-only first shard
+        data.extend(3u64.to_le_bytes());
+        for (key, number) in [
+            ("general.architecture", None),
+            ("general.file_type", Some(31u32)),
+            ("deepseek41.attention.head_count", Some(64)),
+        ] {
+            data.extend((key.len() as u64).to_le_bytes());
+            data.extend(key.as_bytes());
+            if let Some(n) = number {
+                data.extend(4u32.to_le_bytes());
+                data.extend(n.to_le_bytes());
+            } else {
+                data.extend(8u32.to_le_bytes());
+                data.extend(10u64.to_le_bytes());
+                data.extend(b"deepseek41");
+            }
+        }
+        fs::write(&first, &data)?;
+        fs::write(dir.join("model-IQ1_M-00002-of-00003.gguf"), [0; 42])?;
+        assert_eq!(
+            scan(vec![dir.clone()]).0[0].reason.as_deref(),
+            Some("Missing GGUF shard")
+        );
+        for current in [dir.clone(), first] {
+            let (models, _) =
+                scan_current(vec![dir.clone()], Some(current.clone()), Some(aux.clone()));
+            assert_eq!(models.len(), 1);
+            let m = &models[0];
+            assert!(m.supported, "{:?}", m.reason);
+            assert_eq!(m.path, current);
+            assert_eq!(m.format, "GGUF · IQ1_M");
+            assert_eq!(m.bytes, data.len() as u64 + 42);
+            assert_eq!(m.engram.as_ref(), Some(&aux));
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[test]
     fn gguf_header_and_shard_validation() -> Result<()> {
         let root = std::env::temp_dir().join(uuid());

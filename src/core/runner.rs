@@ -580,12 +580,18 @@ impl ModelRunner {
         #[cfg(feature = "cuda")]
         crate::models::layers::moe_offload::budget::grow_to_free_vram()?;
 
+        // A model with its own KV pool reports the measured capacity to
+        // the scheduler before either side constructs its block tables.
+        let cache_plan = match &model {
+            Model::DeepSeekV4(m) => Some(m.cache_allocation(econfig)),
+            _ => None::<crate::utils::kvcache_allocator::KVCacheAllocation>,
+        };
         let allocator = if let Some(s) = stream {
             use crate::runner::{receive_local, send_local, MessageType};
             use interprocess::TryClone;
             send_local(
                 &mut vec![s.try_clone()?],
-                &MessageType::InitAck(true),
+                &cache_plan.map_or(MessageType::InitAck(true), MessageType::InitCachePlan),
                 false,
             )?;
             let msg = receive_local(&mut s.try_clone()?, true)?;
@@ -598,6 +604,9 @@ impl ModelRunner {
             KVCacheAllocator::new(econfig, config, dtype)
         } else {
             let allocator = KVCacheAllocator::new(econfig, config, dtype);
+            if let Some(plan) = cache_plan {
+                allocator.apply_to_config(&plan, econfig);
+            }
             econfig.kvcache_dtype = allocator.resolved_kvcache_dtype();
             config.kvcache_dtype = econfig.kvcache_dtype;
             let device_ids = econfig.device_ids.clone().unwrap_or(vec![0]);
@@ -750,16 +759,8 @@ impl ModelRunner {
             );
         }
 
-        let (mut gpu_kv_cache, cpu_kv_cache) =
+        let (gpu_kv_cache, cpu_kv_cache) =
             allocator.init_kv_cache(&allocation, dtype, &device, econfig.pd_config.as_ref())?;
-
-        if let Model::DeepSeekV4(v4) = &model {
-            // Share one Arc between engine GpuKvCache and model layers.
-            if let GpuKvCache::DeepSeekV4(pool_arc) = &gpu_kv_cache {
-                v4.attach_hybrid_page_pool(pool_arc.clone());
-            }
-            gpu_kv_cache = GpuKvCache::DeepSeekV4(v4.hybrid_pool_arc());
-        }
 
         let num_cpu_blocks =
             (econfig.cpu_mem_fold.unwrap_or(0.5f32) * econfig.num_blocks as f32) as usize;
@@ -867,6 +868,8 @@ impl ModelRunner {
             if let Some(num_spec) = econfig.num_speculative_tokens {
                 if requested_num_speculative == 0 {
                     (None, 0)
+                } else if matches!(model, Model::DeepSeekV4(_)) {
+                    (None, num_spec)
                 } else if builtin_mtp_enabled {
                     match crate::models::qwen3_5_mtp::Qwen3_5MtpHead::new(
                         vb,
@@ -2062,6 +2065,15 @@ impl ModelRunner {
         Ok(tokens)
     }
 
+    pub fn observe_cache(
+        &self,
+        send: impl FnMut(crate::core::CacheStatus) + Send + Sync + 'static,
+    ) {
+        if let Model::DeepSeekV4(m) = &self.model {
+            m.observe_cache(Box::new(send));
+        }
+    }
+
     pub fn finished(&self, id: usize) {
         self.seq_tokens.write().remove(&id);
         self.restored_prefix_sequences.write().remove(&id);
@@ -2070,12 +2082,12 @@ impl ModelRunner {
             drafter.clear_seq_hidden(id);
         }
         match &self.model {
+            Model::DeepSeekV4(model) => model.release_sequence_state(id),
             Model::Qwen3_5(model) => model.release_sequence_state(id),
             Model::Qwen3_5MoE(model) => model.release_sequence_state(id),
             Model::Qwen4(model) => model.release_sequence_state(id),
             Model::Qwen3VL(model) => model.release_sequence_state(id),
             Model::Neutrino2(model) => model.release_sequence_state(id),
-            Model::DeepSeekV4(model) => model.clear_seq_state(id),
             _ => {}
         }
     }
@@ -2268,10 +2280,7 @@ impl ModelRunner {
     #[cfg(all(feature = "cuda", feature = "graph"))]
     pub fn warmup_capture(&mut self) -> Result<()> {
         if matches!(self.model_type, ModelType::DeepSeekV4) {
-            // V4 keeps recurrent compressor/indexer state per request and swaps
-            // those GPU handles between requests, which a captured graph cannot
-            // follow. Decode always runs eagerly for this model.
-            crate::log_warn!("CUDA graph capture disabled for DeepSeek V4");
+            // attention.rs captures per-stream graphs for this model.
             return Ok(());
         }
         let kv_cache_lock = self.gpu_kv_cache.lock().unwrap();
@@ -2505,18 +2514,10 @@ impl ModelRunner {
     }
 
     pub fn clear_blocks(&self, block_ids: Vec<u32>) -> Result<bool> {
-        if block_ids.is_empty() {
-            return Ok(true);
-        }
-        let guard = self.get_kv_cache();
-        if let Some(pool_arc) = guard.as_v4_pool() {
-            let pool_guard = pool_arc.lock();
-            if let Some(ref pool) = *pool_guard {
-                for id in block_ids {
-                    pool.zero_page(id as usize)?;
-                    pool.clear_residual_frozen(id as usize);
-                }
-            }
+        // V4.1 writes complete token slots. Each read is bounded by the
+        // current position, so recycling a block needs no device memset.
+        if let Model::DeepSeekV4(model) = &self.model {
+            model.clear_blocks(&block_ids)?;
         }
         Ok(true)
     }
@@ -2569,6 +2570,7 @@ mod tests {
             id,
             last_token: 0,
             len: 1,
+            output_len: 0,
             last_block_tokens: 1,
             block_table_last: 0,
             block_tables: vec![0],

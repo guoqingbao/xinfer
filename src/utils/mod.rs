@@ -159,6 +159,7 @@ fn gguf_value_u32(v: &candle_core::quantized::gguf_file::Value) -> Option<u32> {
 
 pub(crate) fn canonical_gguf_arch(arch: &str) -> String {
     match arch {
+        "deepseek41" => "DeepseekV41ForCausalLM".to_string(),
         "qwen4exp" => "Qwen4ExpForCausalLM".to_string(),
         "qwen35" => "Qwen3_5ForConditionalGeneration".to_string(),
         "qwen35moe" => "Qwen3_5MoeForConditionalGeneration".to_string(),
@@ -206,7 +207,7 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
                 .and_then(|v| v.to_vec())
                 .ok()
                 .and_then(|arr| arr.first().and_then(gguf_value_u32));
-            if matches!(arch.as_str(), "qwen35moe" | "qwen4exp") {
+            if matches!(arch.as_str(), "qwen35moe" | "qwen4exp" | "deepseek41") {
                 Ok(0) // All decoder layers use MoE.
             } else if let Some(first) = per_layer {
                 Ok(first as usize)
@@ -840,6 +841,12 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
         expert_dtype: None,
     };
 
+    if arch == "deepseek41" {
+        // The metadata-only first shard has no output tensors.
+        cfg.tie_word_embeddings = Some(false);
+        cfg.max_model_len = None;
+        cfg.sliding_window = _gguf_sliding_window;
+    }
     if arch == "muse-glimmer" {
         cfg.attention_bias = Some(false);
         cfg.sliding_window = _gguf_sliding_window;
@@ -1349,13 +1356,11 @@ fn is_qwen_chat_template_arch_name(arch: &str) -> bool {
 }
 
 pub fn is_deepseek_v4_arch_name(arch: &str) -> bool {
-    matches!(arch, "DeepseekV4ForCausalLM" | "deepseek_v4" | "deepseek4")
+    matches!(
+        arch,
+        "DeepseekV41ForCausalLM" | "deepseek_v41" | "deepseek41"
+    )
 }
-
-/// DeepSeek-V4 chat template (encoding_dsv4.py / openinfer e2e).
-/// Special tokens use FULLWIDTH vertical bars (U+FF5C ｜), not ASCII |.
-/// Chat mode appends `</think>` after `<｜Assistant｜>`; thinking mode appends `<think>`.
-const DEEPSEEK_V4_CHAT_TEMPLATE: &str = r#"{%- if bos_token -%}{{ bos_token }}{%- endif -%}{%- for message in messages -%}{%- if message['role'] == 'system' -%}{{ message['content'] }}{%- elif message['role'] == 'user' -%}{{ '<｜User｜>' + message['content'] }}{%- elif message['role'] == 'assistant' -%}{{ '<｜Assistant｜></think>' + message['content'] + (eos_token if eos_token else '') }}{%- endif -%}{%- endfor -%}{%- if add_generation_prompt -%}{{ '<｜Assistant｜>' }}{%- if enable_thinking -%}{{ '<think>' }}{%- else -%}{{ '</think>' }}{%- endif -%}{%- endif -%}"#;
 
 const QWEN_THINKING_CHAT_TEMPLATE: &str = r#"
 {%- for message in messages %}
@@ -1676,14 +1681,24 @@ pub fn init_config_tokenizer(
         econfig.weight_path.clone(),
         econfig.weight_file.clone(),
     );
-    let (model_pathes, is_gguf) =
-        loader.prepare_model_weights(econfig.hf_token.clone(), econfig.hf_token_path.clone())?;
+    let (model_pathes, is_gguf) = if let Some(paths) = &econfig.gguf_paths {
+        (paths.clone(), true)
+    } else {
+        loader.prepare_model_weights(econfig.hf_token.clone(), econfig.hf_token_path.clone())?
+    };
     if !is_gguf {
         let config_path = model_pathes.get_config_filename();
         let mut config: Config = if model_pathes.is_neutrino2() {
             crate::models::neutrino2::config(&config_path, econfig)?
         } else if let Ok(cfg) = is_multi_model(&config_path) {
             if matches!(
+                cfg.architectures
+                    .as_deref()
+                    .and_then(ModelType::from_architectures),
+                Some(ModelType::DeepSeekV4)
+            ) {
+                crate::models::deepseek4::text_config(cfg.text_config, cfg.architectures, econfig)?
+            } else if matches!(
                 cfg.architectures
                     .as_deref()
                     .and_then(ModelType::from_architectures),
@@ -1912,20 +1927,6 @@ pub fn init_config_tokenizer(
         }
         let arch_name = config.architectures.as_ref().unwrap()[0].clone();
 
-        // DeepSeek V4: head_dim=512 in config is the MLA attention dim, not RoPE dim.
-        // Clear it so ScalingRotaryEmbedding computes RoPE dim from hidden_size/num_attention_heads.
-        // MlaV4Attention reads head_dim from extra_config_json independently.
-        if arch_name == "DeepseekV4ForCausalLM" {
-            config.head_dim = None;
-            if let Some(ref extra) = config.extra_config_json {
-                if let Ok(root) = serde_json::from_str::<serde_json::Value>(extra) {
-                    if let Some(ed) = root.get("expert_dtype").and_then(|v| v.as_str()) {
-                        config.expert_dtype = Some(ed.to_string());
-                    }
-                }
-            }
-        }
-
         if config.moe_cfg.is_none()
             && matches!(
                 arch_name.as_str(),
@@ -1936,7 +1937,6 @@ pub fn init_config_tokenizer(
                     | "DeepseekV3ForCausalLM"
                     | "DeepseekV32ForCausalLM"
                     | "DeepseekForCausalLM"
-                    | "DeepseekV4ForCausalLM"
                     | "GlmMoeDsaForCausalLM"
                     | "Qwen3_5MoeForCausalLM"
                     | "Qwen3_5MoeForConditionalGeneration"
@@ -2060,9 +2060,10 @@ pub fn init_config_tokenizer(
                     });
                 } else if is_deepseek_v4_arch_name(arch_name.as_str()) {
                     crate::log_warn!(
-                        "No chat_template.jinja found; using built-in DeepSeek-V4 chat template"
+                        "No chat_template.jinja found; using built-in DeepSeek V4.1 chat template"
                     );
-                    config_tokenizer.chat_template = Some(DEEPSEEK_V4_CHAT_TEMPLATE.to_string());
+                    config_tokenizer.chat_template =
+                        Some(crate::models::deepseek4::CHAT_TEMPLATE.to_string());
                 }
             } else if let Some(f) = model_pathes.get_chat_template_filename() {
                 crate::log_warn!("Try loading chat template from chat_template.json");
@@ -2150,10 +2151,21 @@ pub fn init_config_tokenizer(
             ))
         })?;
 
-        let config = {
-            let mut file = std::fs::File::open(&model_pathes.get_weight_filenames()[0]).unwrap();
-            let content = candle_core::quantized::gguf_file::Content::read(&mut file).unwrap();
-            let mut config = config_from_gguf(&content, &mut file)?;
+        let mut file = std::io::BufReader::new(std::fs::File::open(&model_pathes.filenames[0])?);
+        let content = candle_core::quantized::gguf_file::Content::read(&mut file)?;
+        let mut config = config_from_gguf(&content, &mut file)?;
+        let deepseek = content
+            .metadata
+            .get("general.architecture")
+            .is_some_and(|value| value.to_string().is_ok_and(|name| name == "deepseek41"));
+        if deepseek != model_pathes.deepseek_engram.is_some() {
+            candle_core::bail!(
+                "DeepSeek V4.1 requires a matching GGUF backbone and --ngram source"
+            );
+        }
+        let config = if deepseek {
+            crate::models::deepseek4::configure(config, econfig)?
+        } else {
             let arch_name = config
                 .architectures
                 .as_ref()
@@ -2218,14 +2230,18 @@ pub fn init_config_tokenizer(
 
         let config_tokenizer = TokenizerConfig {
             model_max_length: Some(context_length.unwrap_or(config.max_position_embeddings) as f64),
-            add_bos_token: Some(bos.is_some()),
-            add_eos_token: Some(eos.is_some()),
-            chat_template: if config
+            add_bos_token: Some(!deepseek && bos.is_some()),
+            add_eos_token: Some(!deepseek && eos.is_some()),
+            chat_template: if let Some(path) = &model_pathes.chat_template_filename {
+                Some(std::fs::read_to_string(path)?)
+            } else if config
                 .architectures
                 .as_ref()
                 .is_some_and(|a| a.iter().any(|name| is_qwen4_arch_name(name)))
             {
                 Some(qwen4_fallback_template())
+            } else if deepseek {
+                chat_template.or_else(|| Some(crate::models::deepseek4::CHAT_TEMPLATE.into()))
             } else {
                 chat_template
             },
@@ -2363,7 +2379,7 @@ pub fn is_no_cuda_graph_supprt(architectures: String) -> bool {
         "Phi4ForCausalLM",
         "phi3",
         "phi4",
-        "DeepseekV4ForCausalLM",
+        "DeepseekV41ForCausalLM",
         "HYV4FlashForCausalLM",
         "HYV4FlashForConditionalGeneration",
         "hy_v4_flash",
@@ -2396,7 +2412,7 @@ pub fn get_arch_rope(
         ("DeepseekV3ForCausalLM", false),
         ("DeepseekV32ForCausalLM", false),
         ("DeepseekForCausalLM", false),
-        ("DeepseekV4ForCausalLM", false),
+        ("DeepseekV41ForCausalLM", false),
         ("GlmMoeDsaForCausalLM", true),
         ("Phi3ForCausalLM", false),
         ("Phi4ForCausalLM", false),
@@ -2542,7 +2558,7 @@ pub fn get_arch_rope(
         | "deepseek3"
         | "deepseek2"
         | "deepseek" => (ModelType::DeepSeek, "<|User|>{}<|Assistant|>".to_string()),
-        "DeepseekV4ForCausalLM" | "deepseek_v4" | "deepseek4" => (
+        "DeepseekV41ForCausalLM" | "deepseek_v41" | "deepseek41" => (
             ModelType::DeepSeekV4,
             // Fullwidth ｜ (U+FF5C). ASCII <|User|> tokenizes as garbage pieces.
             "<｜begin▁of▁sentence｜><｜User｜>{}<｜Assistant｜></think>".to_string(),
@@ -2655,27 +2671,6 @@ pub fn prepare_engine_config(
     econfig.prefill_chunk_size =
         crate::utils::config::normalize_prefill_chunk_size(econfig.prefill_chunk_size);
 
-    // DeepSeek V4 hybrid pages use a 256-token native unit (vLLM). Force before
-    // BlockManager / runner slot_mapping so page indices match engine blocks.
-    if let Some(arches) = &config.architectures {
-        if arches.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "DeepseekV4ForCausalLM" | "deepseek_v4" | "deepseek4"
-            )
-        }) {
-            let native = crate::models::layers::ds_v4::V4_NATIVE_BLOCK_SIZE;
-            if econfig.block_size != native {
-                crate::log_warn!(
-                    "DeepSeek V4: forcing engine block_size {} → {} (native hybrid page unit)",
-                    econfig.block_size,
-                    native
-                );
-                econfig.block_size = native;
-            }
-        }
-    }
-
     let config_model_len = resolve_config_model_len(config, config_tokenizer);
 
     econfig.config_model_len = Some(config_model_len);
@@ -2722,6 +2717,15 @@ pub fn prepare_engine_config(
     let mut device_ids = econfig.device_ids.clone().unwrap_or_default();
     if device_ids.is_empty() {
         device_ids.push(0);
+    }
+    if matches!(
+        config
+            .architectures
+            .as_deref()
+            .and_then(ModelType::from_architectures),
+        Some(ModelType::DeepSeekV4)
+    ) {
+        crate::models::deepseek4::plan_cache(&mut econfig);
     }
     let local_num_gpus = device_ids.len();
     let num_shards = local_num_gpus * econfig.num_nodes;

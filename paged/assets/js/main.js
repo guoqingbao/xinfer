@@ -120,14 +120,15 @@ function initCounters() {
 }
 
 function animateCounter(el) {
-  const target = parseInt(el.getAttribute('data-target'), 10);
+  const target = Number(el.dataset.target);
+  const decimals = el.dataset.target.split('.')[1]?.length || 0;
   const suffix = el.getAttribute('data-suffix') || '';
   const duration = 2000;
   const start = performance.now();
   function update(now) {
     const t = Math.min((now - start) / duration, 1);
     const ease = 1 - Math.pow(1 - t, 3);
-    el.textContent = Math.round(ease * target) + suffix;
+    el.textContent = (ease * target).toFixed(decimals) + suffix;
     if (t < 1) requestAnimationFrame(update);
   }
   requestAnimationFrame(update);
@@ -178,6 +179,7 @@ function initSidebarTracking() {
 const SEARCH_INDEX = [
   { title: 'Home', url: 'index.html', desc: 'xInfer overview, features, and quick start', keywords: 'home overview features performance xinfer' },
   { title: 'Getting Started', url: 'getting-started.html', desc: 'Installation, prerequisites, and first run', keywords: 'install setup prerequisites cuda metal docker build npm pip' },
+  { title: 'DeepSeek V4.1 Flash 1214', url: 'getting-started.html#deepseek41', desc: 'GGUF selection, Engram and DSpark-3 on CUDA and Metal', keywords: 'deepseek v4.1 1214 iq1_m iq1_s iq2_xxs ngram draft-model mmproj 推测解码 量化' },
   { title: 'User Guide', url: 'user-guide.html', desc: 'Model loading, quantization, KV cache, multi-GPU, PD disaggregation', keywords: 'model gguf fp8 quantization kv cache multi-gpu turbo pd disaggregation mtp' },
   { title: 'Developer Guide', url: 'developer-guide.html', desc: 'Architecture, contributing, extending models', keywords: 'architecture scheduler pipeline contributing extend model rust crate' },
   { title: 'API Reference', url: 'api-reference.html', desc: 'CLI flags, REST endpoints, environment variables', keywords: 'cli api rest openai endpoint flag env structured outputs guided decoding' },
@@ -375,7 +377,7 @@ function initDownloads() {
   const pipGrid = document.getElementById('pip-grid');
   if (!grid) return;
 
-  const XINFER_VER = '0.14.11';
+  const XINFER_VER = '0.14.12';
   const DL_BASE = 'https://github.com/guoqingbao/xinfer/releases/download/v' + XINFER_VER + '/';
   const archs = [
     { sm: 'sm70',  n: '70',  name: 'SM70',  gpu: 'V100',                  cuda: 'CUDA 12.6', arch: 'x64' },

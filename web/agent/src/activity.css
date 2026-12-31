@@ -25,6 +25,10 @@
   --ink: var(--blue);
   --plot: #6ea6e5;
 }
+.activityPage [data-kind='ngram'] {
+  --ink: var(--gold);
+  --plot: #da892d;
+}
 .activityPage [data-kind='git'],
 .activityPage [data-kind='executor'] {
   --ink: var(--gold);

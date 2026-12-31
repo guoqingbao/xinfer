@@ -8,6 +8,14 @@ python3 -m xinfer.server --m Qwen/Qwen3-8B --agent
 
 Open the Agent UI link printed in the terminal and keep it private. To run the Python API server alone, omit `--agent`. See the [agent guide](../docs/agent.md) for port and workspace settings.
 
+### GGUF selection
+
+```bash
+python3 -m xinfer.server --m ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF
+```
+
+Use ↑/↓ and Enter to choose a quantization, draft model and vision projector. The server shares the CLI’s Hugging Face cache and shows download progress for each file. If a download was interrupted, select the same files and confirm the resume prompt. For unattended launches, [specify the files manually](../docs/deepseek41.md#choose-files-manually) with `--f`, `--ngram`, `--draft-model` and `--mmproj`.
+
 #### How to reproduce?
 **xInfer**
 ```shell

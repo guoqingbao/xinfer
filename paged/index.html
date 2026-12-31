@@ -6,7 +6,7 @@
   <title>xInfer — Blazing-Fast LLM Inference in Pure Rust</title>
   <meta name="description" content="Blazing-fast LLM inference in pure Rust. No PyTorch. No Python runtime. Just fast, portable, production-ready inference.">
   <link rel="icon" href="assets/images/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="assets/css/main.css?v=2">
+  <link rel="stylesheet" href="assets/css/main.css?v=3">
   <script>
     (function () {
       var params = new URLSearchParams(window.location.search);
@@ -80,7 +80,7 @@
     <div class="hero-grid">
       <div>
         <div class="hero-badge">
-          <span data-zh="⚡ v0.14.11 — 纯 Rust 高性能推理引擎" data-en="⚡ v0.14.11 — Pure Rust Inference Engine">⚡ v0.14.11 — 纯 Rust 高性能推理引擎</span>
+          <span data-zh="⚡ v0.14.12 — 纯 Rust 高性能推理引擎" data-en="⚡ v0.14.12 — Pure Rust Inference Engine">⚡ v0.14.12 — 纯 Rust 高性能推理引擎</span>
         </div>
         <h1>
           <span data-zh="纯 Rust LLM 推理" data-en="Pure Rust LLM Inference">纯 Rust LLM 推理</span><br>
@@ -95,8 +95,8 @@
         </div>
         <div class="stats-row">
           <div class="stat-card reveal">
-            <div class="stat-number" data-counter data-target="197" data-suffix=" tks/s">0</div>
-            <div class="stat-label" data-zh="30B+ 模型解码速度" data-en="30B+ Model Decode Speed">30B+ 模型解码速度</div>
+            <div class="stat-number" data-counter data-target="149.49" data-suffix=" tok/s">149.49 tok/s</div>
+            <div class="stat-label">DeepSeek V4.1 · DSpark-3</div>
           </div>
           <div class="stat-card reveal">
             <div class="stat-number" data-counter data-target="5000" data-suffix="">0</div>
@@ -138,7 +138,8 @@
       <div class="feature-card reveal">
         <span class="feature-icon">⚡</span>
         <h3 data-zh="极致性能" data-en="Blazing Fast">极致性能</h3>
-        <p data-zh="原生 Flash Attention、FlashInfer、DeepGEMM 后端、CUDA Graph 捕获。30B+ MoE 模型解码高达 197 tks/s。" data-en="Native Flash Attention, FlashInfer, DeepGEMM backends, CUDA Graph capture. 30B+ MoE models decode at up to 197 tks/s.">原生 Flash Attention、FlashInfer、DeepGEMM 后端、CUDA Graph 捕获。30B+ MoE 模型解码高达 197 tks/s。</p>
+        <p data-zh="DeepSeek V4.1 Flash（IQ1_M + DSpark-3）在 80 GB Hopper 上解码达 149.49 tok/s。消费级 GPU（显存 15–32 GB）参考值为 105.22–133.82 tok/s。" data-en="DeepSeek V4.1 Flash (IQ1_M + DSpark-3) reached 149.49 tok/s on 80 GB Hopper. The reference range for consumer GPUs (15–32 GB VRAM) is 105.22–133.82 tok/s.">DeepSeek V4.1 Flash（IQ1_M + DSpark-3）在 80 GB Hopper 上解码达 149.49 tok/s。消费级 GPU（显存 15–32 GB）参考值为 105.22–133.82 tok/s。</p>
+        <a href="#deepseek-benchmark" data-zh="测试条件" data-en="Benchmark details">测试条件</a>
       </div>
       <div class="feature-card reveal">
         <span class="feature-icon">🗜️</span>
@@ -168,7 +169,7 @@
       <div class="feature-card reveal">
         <span class="feature-icon">🚀</span>
         <h3 data-zh="多 Token 预测" data-en="Multi-Token Prediction">多 Token 预测</h3>
-        <p data-zh="MTP 支持每次前向传播预测多个 Token，显著提升吞吐量。使用 --mtp 2 即可启用。" data-en="MTP predicts multiple tokens per forward pass for significantly higher throughput. Enable with --mtp 2.">MTP 支持每次前向传播预测多个 Token，显著提升吞吐量。使用 --mtp 2 即可启用。</p>
+        <p data-zh="使用 --num-speculative-tokens 设置每步提议的 token 数。DeepSeek V4.1 Flash 支持 DSpark-3 推测解码。" data-en="Set the proposal count with --num-speculative-tokens. DeepSeek V4.1 Flash supports DSpark-3 speculative decoding.">使用 --num-speculative-tokens 设置每步提议的 token 数。DeepSeek V4.1 Flash 支持 DSpark-3 推测解码。</p>
       </div>
       <div class="feature-card reveal">
         <span class="feature-icon">🐍</span>
@@ -193,6 +194,7 @@
       <div class="model-family"><span class="model-family-icon">💎</span><span class="model-family-name">Gemma 3/4</span></div>
       <div class="model-family"><span class="model-family-icon">🔬</span><span class="model-family-name">Phi 3/4</span></div>
       <div class="model-family"><span class="model-family-icon">🏔️</span><span class="model-family-name">DeepSeek V3/R1/V3.2</span></div>
+      <div class="model-family"><span class="model-family-icon">🏔️</span><a class="model-family-name" href="getting-started.html#deepseek41">DeepSeek V4.1 Flash</a></div>
       <div class="model-family"><span class="model-family-icon">🧊</span><span class="model-family-name">GLM 4/4.7/5.2</span></div>
       <div class="model-family"><span class="model-family-icon">🌀</span><span class="model-family-name">MiroThinker</span></div>
       <div class="model-family"><span class="model-family-icon">📐</span><span class="model-family-name">Qwen3 Next</span></div>
@@ -212,7 +214,7 @@
         </tr></thead>
         <tbody>
           <tr><td><strong>Safetensors</strong></td><td>BF16/FP16</td><td data-zh="所有" data-en="All">所有</td><td data-zh="完整精度 HuggingFace 格式，本地或远程加载" data-en="Full precision HuggingFace format, local or remote loading">完整精度 HuggingFace 格式</td></tr>
-          <tr><td><strong>GGUF</strong></td><td>Q2–Q8</td><td data-zh="所有" data-en="All">所有</td><td data-zh="最广泛的量化格式，支持单文件、多分片和子目录自动检测" data-en="Most popular quant format, supports single file, multi-shard, and subfolder auto-detection">最广泛的量化格式</td></tr>
+          <tr><td><strong>GGUF</strong></td><td>IQ1, IQ2, Q2–Q8</td><td data-zh="所有" data-en="All">所有</td><td data-zh="最广泛的量化格式，支持单文件、多分片和子目录自动检测" data-en="Most popular quant format, supports single file, multi-shard, and subfolder auto-detection">最广泛的量化格式</td></tr>
           <tr><td><strong>GPTQ / AWQ</strong></td><td>4-bit</td><td data-zh="CUDA SM70+" data-en="CUDA SM70+">CUDA SM70+</td><td data-zh="GPU 优化 4-bit 量化，适合显存受限场景" data-en="GPU-optimized 4-bit quantization for VRAM-constrained setups">GPU 优化 4-bit 量化</td></tr>
           <tr><td><strong>FP8</strong></td><td>E4M3/E5M2</td><td data-zh="SM89+ (Ada) HW / SM80+ SW" data-en="SM89+ (Ada) HW / SM80+ SW">SM89+/SM80+</td><td data-zh="FP8 Blockwise 格式，Hopper 上 CUTLASS 加速" data-en="FP8 blockwise format, CUTLASS acceleration on Hopper">FP8 Blockwise 格式</td></tr>
           <tr><td><strong>NVFP4</strong></td><td>4-bit</td><td data-zh="SM100+ (Blackwell) HW / SM70+ SW" data-en="SM100+ (Blackwell) HW / SM70+ SW">SM100+/SM70+</td><td data-zh="Blackwell 原生硬件 FP4；V100/Hopper 可软件模拟" data-en="Native Blackwell HW FP4; software emulation on V100/Hopper">Blackwell 原生/软件 FP4</td></tr>
@@ -231,6 +233,11 @@
       <h2 data-zh="实测解码速度" data-en="Benchmark Decode Speed">实测解码速度</h2>
       <p data-zh="在 V100-32G、A100-40G、Hopper-80G 和 RTX 5090 上测试" data-en="Tested on V100-32G, A100-40G, Hopper-80G, and RTX 5090">在 V100-32G、A100-40G、Hopper-80G 和 RTX 5090 上测试</p>
     </div>
+    <div class="callout-info reveal" id="deepseek-benchmark">
+      <div class="callout-title">DeepSeek V4.1 Flash · DSpark-3</div>
+      <p data-zh="DeepSeek V4.1 Flash 1017（IQ1_M + DSpark-3）在 80 GB Hopper 上的解码速度为 149.49 tok/s。两项参考值均来自 Hopper 显存预算测试，15 GB 为 105.22 tok/s，30 GB 为 133.82 tok/s。" data-en="DeepSeek V4.1 Flash 1017 (IQ1_M + DSpark-3) reached 149.49 tok/s on 80 GB Hopper. Both reference rates were measured on Hopper with VRAM caps of 15 GB (105.22 tok/s) and 30 GB (133.82 tok/s).">DeepSeek V4.1 Flash 1017（IQ1_M + DSpark-3）在 80 GB Hopper 上的解码速度为 149.49 tok/s。两项参考值均来自 Hopper 显存预算测试，15 GB 为 105.22 tok/s，30 GB 为 133.82 tok/s。</p>
+      <a href="getting-started.html#deepseek41" data-zh="运行 DeepSeek V4.1 Flash 1214" data-en="Run DeepSeek V4.1 Flash 1214">运行 DeepSeek V4.1 Flash 1214</a> · <a href="https://github.com/guoqingbao/xinfer/blob/main/docs/deepseek41.md#benchmarks" data-zh="测试方法" data-en="Benchmark methodology">测试方法</a>
+    </div>
     <div class="table-wrapper reveal">
       <table>
         <thead>
@@ -242,18 +249,15 @@
           </tr>
         </thead>
         <tbody>
-          <tr><td><strong>Qwen3-30B-A3B</strong></td><td>NVFP4</td><td>30B MoE</td><td data-zh="197.29 tks/s (RTX 5090)" data-en="197.29 tks/s (RTX 5090)">197.29 tks/s (RTX 5090)</td></tr>
+          <tr><td><strong>DeepSeek V4.1 Flash</strong></td><td>GGUF IQ1_M + FP8 Engram</td><td><a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017">763B MoE</a></td><td>80 GB Hopper<br><span data-zh="关闭 DSpark-3" data-en="DSpark-3 off">关闭 DSpark-3</span> · 75.80 tok/s<br><span data-zh="开启 DSpark-3" data-en="DSpark-3 on">开启 DSpark-3</span> · <strong>149.49 tok/s</strong></td></tr>
+          <tr><td><strong>Qwen3-30B-A3B</strong></td><td>NVFP4</td><td>30B MoE</td><td>197.29 tok/s (RTX 5090)<br>72.86 tok/s (V100, <span data-zh="软件 FP4" data-en="Software FP4">软件 FP4</span>)</td></tr>
           <tr><td><strong>Ministral-3-3B</strong> (VL)</td><td>ISQ Q4K</td><td>3B</td><td>193.67 tks/s</td></tr>
-          <tr><td><strong>DeepSeek-R1-Qwen3-8B</strong></td><td>Q4_K_M</td><td>8B</td><td>161.60 tks/s</td></tr>
           <tr><td><strong>Gemma4-26B-A4B</strong></td><td>NVFP4</td><td>26B MoE</td><td data-zh="137.23 tks/s (RTX 5090)" data-en="137.23 tks/s (RTX 5090)">137.23 tks/s (RTX 5090)</td></tr>
-          <tr><td><strong>Llama-3.1-8B</strong></td><td>ISQ Q4K</td><td>8B</td><td>133.10 tks/s</td></tr>
           <tr><td><strong>Qwen3-VL-8B</strong> (VL)</td><td>Q8_0</td><td>8B</td><td>112.51 tks/s</td></tr>
           <tr><td><strong>Qwen3.6-35B-A3B</strong> (VL)</td><td>FP8</td><td>35B MoE</td><td data-zh="120 tks/s (Hopper)" data-en="120 tks/s (Hopper)">120 tks/s (Hopper)</td></tr>
-          <tr><td><strong>Qwen3-30B-A3B</strong></td><td>NVFP4</td><td>30B MoE</td><td data-zh="72.86 tks/s (V100, SW FP4)" data-en="72.86 tks/s (V100, SW FP4)">72.86 tks/s (V100, SW FP4)</td></tr>
-          <tr><td><strong>Qwen3.5-27B</strong> (VL)</td><td>Q4_K_M</td><td>27B Dense</td><td data-zh="61.9 tks/s (Hopper)" data-en="61.9 tks/s (Hopper)">61.9 tks/s (Hopper)</td></tr>
+          <tr><td><strong>Qwen3.5/3.6/3.8 27B</strong> (VL)</td><td>Q4_K_M/IQ4, FP8</td><td>27B Dense</td><td>Qwen3.8 · Hopper<br>Q4_K_M · 68.88 tok/s<br>FP8 · 52.37 tok/s</td></tr>
           <tr><td><strong>GLM4.7 Flash</strong></td><td>NVFP4</td><td>30B MoE</td><td data-zh="79 tks/s (Hopper, SW FP4)" data-en="79 tks/s (Hopper, SW FP4)">79 tks/s (Hopper, SW FP4)</td></tr>
           <tr><td><strong>Gemma4-31B</strong></td><td>ISQ Q4K</td><td>31B Dense</td><td data-zh="55 tks/s (Hopper)" data-en="55 tks/s (Hopper)">55 tks/s (Hopper)</td></tr>
-          <tr><td><strong>QwQ-32B</strong></td><td>Q4_K_M</td><td>32B</td><td>55.65 tks/s</td></tr>
           <tr><td><strong>MiniMax-M2.5</strong></td><td>NVFP4</td><td>229B MoE</td><td data-zh="64.50 tks/s (Hopper, TP=2)" data-en="64.50 tks/s (Hopper, TP=2)">64.50 tks/s (Hopper, TP=2)</td></tr>
         </tbody>
       </table>
@@ -544,6 +548,6 @@
   </div>
 </footer>
 
-<script src="assets/js/main.js?v=2"></script>
+<script src="assets/js/main.js?v=3"></script>
 </body>
 </html>

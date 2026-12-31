@@ -42,19 +42,31 @@ for wheel in wheels/*.whl; do
   unzip -Z1 "$wheel" xinfer/server.py >/dev/null
 done
 
+require_package "Windows CUDA runtime" xinfer-cuda-*-windows-x64.zip
+runtime=(xinfer-cuda-*-windows-x64.zip)
+unzip -tq "$runtime"
+for file in CUDA-LICENSE.txt cudart64_13.dll cublas64_13.dll cublasLt64_13.dll \
+            curand64_10.dll nvJitLink_130_0.dll nvrtc64_130_0.dll nvrtc-builtins64_130.dll; do
+  unzip -Z1 "$runtime" "$file" >/dev/null
+done
 for sm in 75 86 89 120; do
   zip="xinfer-$VERSION-windows-x64-sm$sm.zip"
   require_package "Windows SM $sm" "$zip"
   unzip -tq "$zip"
-  for file in xinfer.exe LICENSE.txt CUDA-LICENSE.txt cudart64_13.dll cublas64_13.dll \
-              cublasLt64_13.dll curand64_10.dll nvJitLink_130_0.dll nvrtc64_130_0.dll nvrtc-builtins64_130.dll; do
+  for file in xinfer.exe LICENSE.txt cuda-runtime.json; do
     unzip -Z1 "$zip" "$file" >/dev/null
   done
+  if unzip -Z1 "$zip" '*.dll' >/dev/null 2>&1; then
+    echo "Unexpected CUDA DLL in $zip" >&2
+    exit 1
+  fi
+  unzip -p "$zip" cuda-runtime.json | jq -e --arg name "$runtime" '.archive == $name' >/dev/null
+  cmp <(unzip -p "$zip" cuda-runtime.json) <(unzip -p "xinfer-$VERSION-windows-x64-sm75.zip" cuda-runtime.json)
   unzip -p "$zip" build.txt | grep -Fq "SM $sm,"
 done
 
 packages=(*.tar.gz *.deb *.zip wheels/*.whl)
-if (( ${#packages[@]} != 30 )); then
+if (( ${#packages[@]} != 31 )); then
   echo "Unexpected release files: ${packages[*]}" >&2
   exit 1
 fi

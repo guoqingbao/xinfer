@@ -1,12 +1,9 @@
 //! First-class KV cache backends: Flash (paged K/V), classical MLA, DeepSeek V4 hybrid.
 //!
-//! Engine owns the physical tensors for all three. Models consume the matching
-//! variant; DeepSeek V4 writes through `slot_mapping` into hybrid pages (vLLM-style).
+//! V4.1 reserves its pages alongside expert storage in attention.rs.
+//! The engine schedules the physical page IDs for all three backends.
 
-use crate::models::layers::ds_v4::V4HybridPagePool;
 use candle_core::Tensor;
-use parking_lot::Mutex;
-use std::sync::Arc;
 
 /// Which physical KV layout the engine allocated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,12 +32,11 @@ impl KvCacheBackend {
 
 /// GPU-resident KV tensors owned by [`crate::core::runner::ModelRunner`].
 ///
-/// DeepSeek V4 shares the same `Arc<Mutex<Option<V4HybridPagePool>>>` with the
-/// model so layers and the engine see one pool.
+/// V4.1 stores the layer count here and owns the backing memory in its decoder.
 pub enum GpuKvCache {
     Flash(Vec<(Tensor, Tensor)>),
     Mla(Vec<(Tensor, Tensor)>),
-    DeepSeekV4(Arc<Mutex<Option<V4HybridPagePool>>>),
+    DeepSeekV4(usize),
 }
 
 impl GpuKvCache {
@@ -67,18 +63,11 @@ impl GpuKvCache {
         }
     }
 
-    pub fn as_v4_pool(&self) -> Option<&Arc<Mutex<Option<V4HybridPagePool>>>> {
-        match self {
-            Self::DeepSeekV4(p) => Some(p),
-            _ => None,
-        }
-    }
-
     /// Number of attention layers represented (pairs len, or V4 layer count).
     pub fn num_layers(&self) -> usize {
         match self {
             Self::Flash(v) | Self::Mla(v) => v.len(),
-            Self::DeepSeekV4(p) => p.lock().as_ref().map(|pool| pool.layers.len()).unwrap_or(0),
+            Self::DeepSeekV4(layers) => *layers,
         }
     }
 }

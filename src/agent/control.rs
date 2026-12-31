@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 enum Action {
     Stop,
     Restart,
+    SetEngram {
+        mib: i64,
+    },
     SetFp8 {
         enabled: bool,
     },
@@ -50,7 +53,109 @@ mod unix {
     pub(super) const DRAFT_ACTIONS: u8 = 2;
     pub(super) const CACHE_ACTIONS: u8 = 4;
     pub(super) const FP8_ACTIONS: u8 = 8;
-    const ACTIONS: u8 = DRAFT_ACTIONS | CACHE_ACTIONS | FP8_ACTIONS;
+    const GGUF_SELECTION: u8 = 16;
+    pub(super) const ENGRAM_ACTIONS: u8 = 32;
+    const ACTIONS: u8 =
+        ENGRAM_ACTIONS | DRAFT_ACTIONS | CACHE_ACTIONS | FP8_ACTIONS | GGUF_SELECTION;
+
+    // The supervisor already owns the full argv. Only send choices resolved
+    // by the worker, on its private socket, after startup has succeeded.
+    #[derive(Serialize, Deserialize, Default)]
+    pub(crate) struct GgufSelection {
+        pub file: Option<String>,
+        pub engram: Option<PathBuf>,
+        pub draft: Option<PathBuf>,
+        pub vision: Option<PathBuf>,
+        #[serde(default)]
+        pub ngram_cache_mib: Option<i64>,
+    }
+    static SELECTION: Mutex<Option<GgufSelection>> = Mutex::new(None);
+
+    pub(crate) fn remember_ngram(mib: i64) {
+        if CHILD
+            .get()
+            .is_some_and(|child| child.3 & ENGRAM_ACTIONS != 0)
+        {
+            SELECTION
+                .lock()
+                .get_or_insert_with(Default::default)
+                .ngram_cache_mib = Some(mib);
+        }
+    }
+
+    impl GgufSelection {
+        pub(crate) fn remember(self) {
+            if CHILD
+                .get()
+                .is_some_and(|child| child.3 & GGUF_SELECTION != 0)
+            {
+                *SELECTION.lock() = Some(self);
+            }
+        }
+
+        fn replay(&self, args: &[String]) -> Vec<String> {
+            match self.ngram_cache_mib {
+                // An original safetensors checkpoint has no GGUF selections.
+                Some(mib) if self.engram.is_none() => with_engram(args, mib),
+                Some(mib) => with_engram(&self.replay_files(args), mib),
+                None => self.replay_files(args),
+            }
+        }
+
+        fn replay_files(&self, args: &[String]) -> Vec<String> {
+            let mut next = Vec::new();
+            if let Some(file) = &self.file {
+                next.push(format!("--f={file}"));
+            }
+            if let Some(path) = &self.engram {
+                next.push(format!("--ngram={}", path.display()));
+            }
+            if let Some(path) = &self.draft {
+                next.push(format!("--draft-model={}", path.display()));
+            }
+            // An explicit skip also suppresses automatic projector selection.
+            next.push(format!(
+                "--mmproj={}",
+                self.vision
+                    .as_deref()
+                    .unwrap_or(Path::new("none"))
+                    .display()
+            ));
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "--" {
+                    next.push(arg.clone());
+                    next.extend(iter.cloned());
+                    break;
+                }
+                let replace = match arg.split('=').next().unwrap_or_default() {
+                    "--f" => self.file.is_some(),
+                    "--ngram" => self.engram.is_some(),
+                    "--draft-model" => self.draft.is_some(),
+                    "--mmproj" => true,
+                    "--refresh-gguf" => continue,
+                    _ => false,
+                };
+                if replace {
+                    if !arg.contains('=') {
+                        iter.next();
+                    }
+                } else {
+                    next.push(arg.clone());
+                }
+            }
+            next
+        }
+    }
+
+    pub(super) fn send_ready() -> Result<()> {
+        if let Some(selection) = SELECTION.lock().as_ref() {
+            send(&format!("ready {}", serde_json::to_string(selection)?))
+        } else {
+            send("ready")
+        }
+    }
+
     fn send_login(mut writer: impl Write, secret: &str, restored: bool) -> Result<()> {
         let mut frame = [0; 1 + SECRET_SIZE];
         frame[0] = u8::from(restored) | ACTIONS;
@@ -118,7 +223,14 @@ mod unix {
         fn advance(&mut self, parent: UnixStream) -> Result<bool> {
             let mut lines = BufReader::new(parent).lines();
             self.restored = false;
-            if !matches!(lines.next(), Some(Ok(line)) if line == "ready") {
+            let ready = lines.next().and_then(|line| line.ok());
+            if let Some(json) = ready
+                .as_deref()
+                .and_then(|line| line.strip_prefix("ready "))
+            {
+                let selection: GgufSelection = serde_json::from_str(json)?;
+                self.args = selection.replay(&self.args);
+            } else if ready.as_deref() != Some("ready") {
                 let Some(old) = self.previous.take() else {
                     return Ok(false);
                 };
@@ -134,6 +246,10 @@ mod unix {
             match serde_json::from_str(&line)? {
                 Action::Stop => return Ok(false),
                 Action::Restart => {}
+                Action::SetEngram { mib } => {
+                    let next = with_engram(&self.args, mib);
+                    self.previous = Some(std::mem::replace(&mut self.args, next));
+                }
                 Action::SetQ8_0 { enabled } => {
                     let next = with_cache(&self.args, KvCacheDtype::Q8_0, enabled);
                     self.previous = Some(std::mem::replace(&mut self.args, next));
@@ -160,6 +276,114 @@ mod unix {
             }
             Ok(true)
         }
+    }
+
+    #[test]
+    fn restart_replays_gguf_choices_and_keeps_launch_settings() -> Result<()> {
+        use clap::Parser;
+        let args = [
+            "--agent",
+            "--m",
+            "org/repo",
+            "--f=IQ1_S",
+            "--ngram",
+            "shared.gguf",
+            "--refresh-gguf",
+            "--mmproj=old.gguf",
+            "--draft-model",
+            "draft.gguf",
+            "--num-speculative-tokens=5",
+            "--ngram-cache-mib",
+            "4096",
+            "--max-model-len=8192",
+        ];
+        let mut supervisor = Supervisor::new(args.map(String::from).to_vec());
+        let selection = GgufSelection {
+            ngram_cache_mib: None,
+            file: Some("IQ1_S/model-00001-of-00005.gguf".into()),
+            engram: Some("/cache/engram.gguf".into()),
+            draft: Some("/cache/dspark.gguf".into()),
+            vision: Some("/cache/mmproj-Q8_0.gguf".into()),
+        };
+        let (parent, mut child) = UnixStream::pair()?;
+        writeln!(
+            child,
+            "ready {}\n{}",
+            serde_json::to_string(&selection)?,
+            serde_json::to_string(&Action::Restart)?
+        )?;
+        drop(child);
+        assert!(supervisor.advance(parent)?);
+        let parsed = crate::server::Args::try_parse_from(
+            std::iter::once("xinfer").chain(supervisor.args.iter().map(String::as_str)),
+        )?;
+        assert_eq!(parsed.model_id.as_deref(), Some("org/repo"));
+        assert_eq!(parsed.weight_file, selection.file);
+        assert_eq!(parsed.ngram.as_deref(), Some("/cache/engram.gguf"));
+        assert_eq!(parsed.draft_model.as_deref(), Some("/cache/dspark.gguf"));
+        assert_eq!(parsed.mmproj.as_deref(), Some("/cache/mmproj-Q8_0.gguf"));
+        assert_eq!(parsed.ngram_cache_mib, Some(4096));
+        assert_eq!(parsed.num_speculative_tokens, Some(5));
+        assert_eq!(parsed.max_model_len, Some(8192));
+        assert!(!parsed.refresh_gguf);
+        assert_eq!(selection.replay(&supervisor.args), supervisor.args);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_of_menu_launch_selects_the_same_files_in_a_multi_format_folder() -> Result<()> {
+        use clap::Parser;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root)?;
+        for name in [
+            "model-Q4_K_M.gguf",
+            "model-Q8_0.gguf",
+            "mmproj-BF16.gguf",
+            "mmproj-Q8_0.gguf",
+        ] {
+            std::fs::write(root.join(name), [])?;
+        }
+        let mut supervisor =
+            Supervisor::new(vec!["--agent".into(), format!("--m={}", root.display())]);
+        let selection = GgufSelection {
+            ngram_cache_mib: None,
+            file: Some("model-Q8_0.gguf".into()),
+            engram: None,
+            draft: None,
+            vision: Some(root.join("mmproj-BF16.gguf")),
+        };
+        let (parent, mut worker) = UnixStream::pair()?;
+        writeln!(
+            worker,
+            "ready {}\n{}",
+            serde_json::to_string(&selection)?,
+            serde_json::to_string(&Action::Restart)?
+        )?;
+        drop(worker);
+        assert!(supervisor.advance(parent)?);
+        let mut cli = crate::server::Args::try_parse_from(
+            std::iter::once("xinfer").chain(supervisor.args.iter().map(String::as_str)),
+        )?;
+        let paths = cli.prepare_model_args()?.unwrap();
+        assert_eq!(paths.filenames, [root.join("model-Q8_0.gguf")]);
+        assert_eq!(paths.auxiliary_filenames, [root.join("mmproj-BF16.gguf")]);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_gguf_restart_keeps_file_and_explicit_projector_skip() {
+        let selection = GgufSelection {
+            ngram_cache_mib: None,
+            file: None,
+            engram: None,
+            draft: None,
+            vision: None,
+        };
+        let original = ["--agent", "--f", "/my model.gguf", "--", "--mmproj"].map(String::from);
+        let replay = selection.replay(&original);
+        assert_eq!(replay[0], "--mmproj=none");
+        assert_eq!(replay[1..], original);
     }
 
     #[test]
@@ -326,12 +550,24 @@ mod unix {
 pub use unix::supervise;
 #[cfg(all(unix, feature = "python"))]
 pub(crate) use unix::Supervisor;
+#[cfg(unix)]
+pub(crate) use unix::{remember_ngram, GgufSelection};
 
 #[cfg(any(unix, test))]
 fn with_cache(args: &[String], dtype: KvCacheDtype, enabled: bool) -> Vec<String> {
+    replace_option(args, "--kvcache-dtype", enabled.then(|| dtype.to_string()))
+}
+
+#[cfg(any(unix, test))]
+fn with_engram(args: &[String], mib: i64) -> Vec<String> {
+    replace_option(args, "--ngram-cache-mib", Some(mib.to_string()))
+}
+
+#[cfg(any(unix, test))]
+fn replace_option(args: &[String], flag: &str, value: Option<String>) -> Vec<String> {
     let mut next = Vec::with_capacity(args.len() + 1);
-    if enabled {
-        next.push(format!("--kvcache-dtype={dtype}"));
+    if let Some(value) = value {
+        next.push(format!("{flag}={value}"));
     }
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -339,9 +575,9 @@ fn with_cache(args: &[String], dtype: KvCacheDtype, enabled: bool) -> Vec<String
             next.push(arg.clone());
             next.extend(iter.cloned());
             break;
-        } else if arg == "--kvcache-dtype" {
+        } else if arg == flag {
             iter.next();
-        } else if !arg.starts_with("--kvcache-dtype=") {
+        } else if !arg.split_once('=').is_some_and(|(k, _)| k == flag) {
             next.push(arg.clone());
         }
     }
@@ -394,6 +630,9 @@ fn switched_args(args: &[String], path: &Path, devices: &[usize]) -> Result<Vec<
             | "--w"
             | "--d"
             | "--isq"
+            | "--mmproj"
+            | "--ngram"
+            | "--ngram-cache-mib"
             | "--enforce-parser"
             | "--dtype"
             | "--draft-model"
@@ -409,7 +648,7 @@ fn switched_args(args: &[String], path: &Path, devices: &[usize]) -> Result<Vec<
                     iter.next();
                 }
             }
-            "--cpu" | "--lora-allow-base-fallback" => {}
+            "--refresh-gguf" | "--cpu" | "--lora-allow-base-fallback" => {}
             _ => next.push(arg.clone()),
         }
     }
@@ -431,7 +670,7 @@ pub(super) fn credentials() -> (String, bool) {
 impl Control {
     pub fn mark_ready(&self) {
         #[cfg(unix)]
-        if unix::send("ready").is_ok() {
+        if unix::send_ready().is_ok() {
             self.ready.store(true, Ordering::Release)
         }
     }
@@ -446,6 +685,13 @@ impl Control {
         #[cfg(unix)]
         if let Some((_, _, _, flags)) = unix::CHILD.get() {
             return flags & unix::CACHE_ACTIONS != 0 && self.available();
+        }
+        false
+    }
+    pub fn engram_actions(&self) -> bool {
+        #[cfg(unix)]
+        if let Some((_, _, _, flags)) = unix::CHILD.get() {
+            return flags & unix::ENGRAM_ACTIONS != 0 && self.available();
         }
         false
     }
@@ -505,6 +751,42 @@ fn switch_action(
     }
 }
 
+// Dropping the parent process without reaping its runners can leave CUDA
+// allocations alive well into the next load. Only wait for our own IPC peers.
+#[cfg(unix)]
+fn release_runners(engine: &RwLock<LLMEngine>) {
+    use crate::core::runner::RunnerType;
+    use interprocess::local_socket::traits::StreamCommon;
+    let streams = {
+        let engine = engine.read();
+        let mut runners = engine.runners.write();
+        match &mut *runners {
+            RunnerType::Process(local) => std::mem::take(local),
+            RunnerType::MultiNodeMaster { local_streams, .. } => std::mem::take(local_streams),
+            RunnerType::Thread(_) => return,
+        }
+    };
+    let children: Vec<_> = streams
+        .iter()
+        .filter_map(|s| s.peer_creds().ok()?.pid())
+        .filter(|pid| *pid > 0)
+        .collect();
+    // Closing all ranks before waiting lets collective resources unwind.
+    drop(streams);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    for pid in children {
+        // SAFETY: positive pid, no status buffer. A non-child or an already
+        // reaped process returns ECHILD without touching unrelated workers.
+        while unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0 {
+            if std::time::Instant::now() >= deadline {
+                crate::log_warn!("Timed out waiting for GPU runner {pid} to exit");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> Reply {
     ensure!(
         req.confirmed && req.instance == app.instance,
@@ -514,6 +796,20 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
     let action = match req.action.as_str() {
         "stop" => Action::Stop,
         "restart" => Action::Restart,
+        "set_engram" => {
+            ensure!(
+                app.control.engram_actions() && app.inventory.has_engram,
+                "Engram controls unavailable"
+            );
+            let all = req.enabled.context("Choose an Engram memory mode")?;
+            Action::SetEngram {
+                mib: if all {
+                    -1
+                } else {
+                    crate::models::deepseek4::host_cache::suggested_mib() as i64
+                },
+            }
+        }
         "set_fp8" => {
             ensure!(app.control.fp8_actions(), "FP8 controls unavailable");
             let current = app
@@ -550,9 +846,11 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
         ensure!(
             jobs.is_empty()
                 && *admission == Some(0)
-                && app.engine.read().agent_snapshot()["active"]
-                    .as_array()
-                    .is_some_and(Vec::is_empty),
+                && app.engine.try_read().is_some_and(|e| {
+                    e.agent_snapshot()["active"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty)
+                }),
             "Wait for active requests and agent sessions to finish"
         );
         ensure!(
@@ -568,8 +866,13 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
         return Err(e.into());
     }
     app.rec.log("system", format!("Server {}", req.action));
-    tokio::spawn(async {
+    tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(550)).await;
+        #[cfg(unix)]
+        {
+            let _ = LLMEngine::shutdown(&app.engine).await;
+            let _ = tokio::task::spawn_blocking(move || release_runners(&app.engine)).await;
+        }
         std::process::exit(0);
     });
     Ok(Json(json!({"accepted":true})))
@@ -626,7 +929,7 @@ fn lora_is_preserved_on_cache_restart_but_removed_on_model_switch() -> Result<()
 
 #[test]
 fn switching_only_replaces_model_options() {
-    let args="--agent --w old --d=3 --isq q4 --draft-model=draft --dtype bf16 --num-speculative-tokens 3 --server 127.0.0.1:8900 --agent-root /a --agent-data /b".split_whitespace().map(String::from).collect::<Vec<_>>();
+    let args="--agent --w old --d=3 --isq q4 --ngram /aux --ngram-cache-mib=8192 --draft-model=draft --dtype bf16 --num-speculative-tokens 3 --server 127.0.0.1:8900 --agent-root /a --agent-data /b".split_whitespace().map(String::from).collect::<Vec<_>>();
     let next = switched_args(&args, Path::new("/model folder/one.gguf"), &[0, 2]).unwrap();
     assert_eq!(
         next,
@@ -642,6 +945,23 @@ fn switching_only_replaces_model_options() {
             "/b"
         ]
     );
+}
+
+#[test]
+fn switching_from_dspark_drops_all_companion_arguments() -> Result<()> {
+    let args = "--agent --m /model --ngram=/aux --ngram-cache-mib 8192 --draft-model /dspark.gguf --num-speculative-tokens=5".split_whitespace().map(String::from).collect::<Vec<_>>();
+    let plain = switched_args(&args, Path::new("/other"), &[0])?;
+    assert_eq!(plain, ["--m=/other", "--d=0", "--agent"]);
+    assert_eq!(
+        with_draft(&plain, Path::new("/matching-draft"))?,
+        [
+            "--draft-model=/matching-draft",
+            "--m=/other",
+            "--d=0",
+            "--agent"
+        ]
+    );
+    Ok(())
 }
 
 #[test]
@@ -674,4 +994,32 @@ fn draft_switch_rejects_unknown_ids_and_stale_devices() {
     let mut model = catalog::Model::default();
     model.devices = vec![2];
     assert!(switch_action(model, None, Some(&[0])).is_err());
+}
+
+#[test]
+fn engram_restart_replaces_only_the_host_budget() {
+    let args = [
+        "--agent",
+        "--ngram",
+        "/aux",
+        "--ngram-cache-mib",
+        "8192",
+        "--",
+        "--ngram-cache-mib=literal",
+    ]
+    .map(String::from);
+    let full = with_engram(&args, -1);
+    assert_eq!(
+        full,
+        [
+            "--ngram-cache-mib=-1",
+            "--agent",
+            "--ngram",
+            "/aux",
+            "--",
+            "--ngram-cache-mib=literal"
+        ]
+    );
+    assert_eq!(with_engram(&full, -1), full);
+    assert_eq!(with_engram(&full, 512)[0], "--ngram-cache-mib=512");
 }

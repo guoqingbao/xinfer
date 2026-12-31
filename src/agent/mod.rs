@@ -99,6 +99,9 @@ struct Workspace {
     fp8: Option<crate::utils::kvcache_allocator::Fp8Cache>,
     db: Arc<Store>,
     engine: Arc<RwLock<LLMEngine>>,
+    last_live: Mutex<Value>,
+    last_adapters: Mutex<Vec<String>>,
+    lora_enabled: bool,
     model: String,
     weights: u64,
     limit: usize,
@@ -117,7 +120,8 @@ struct Workspace {
 }
 pub struct Prepared {
     before: catalog::Snapshot,
-    listener: tokio::net::TcpListener,
+    address: SocketAddr,
+    ready: oneshot::Sender<Router>,
     api: SocketAddr,
     root: PathBuf,
     data: PathBuf,
@@ -153,9 +157,16 @@ pub async fn prepare(
         "Choose a workspace directory"
     );
     let (db, data) = workspaces::open(&root, data)?;
+    let address = listener.local_addr()?;
+    *crate::utils::progress::LOAD_PROGRESS.lock() = (0, 0);
+    let ready = serve_workspace(listener)?;
+    if address.ip().is_loopback() {
+        println!("Agent startup progress at http://{address}/");
+    }
     Ok(Prepared {
         before: catalog::snapshot().await,
-        listener,
+        ready,
+        address,
         api,
         root,
         data,
@@ -200,16 +211,20 @@ impl Prepared {
             )
         };
         let rec = metrics::Recorder::start(self.db.clone(), model.clone());
+        if let crate::core::runner::RunnerType::Thread(r) = &*engine.read().runners.read() {
+            let sink = rec.clone();
+            r.observe_cache(move |event| sink.cache_event(event));
+        }
         engine.write().telemetry = Some(rec.clone());
         let hardware = Arc::new(RwLock::new(json!({})));
-        tokio::spawn(metrics::monitor(hardware.clone()));
         let after = catalog::snapshot().await;
+        tokio::spawn(metrics::monitor(hardware.clone()));
         let (secret, restored) = control::credentials();
         let app = Arc::new(Workspace {
             instance: uuid(),
             restored,
             control: Default::default(),
-            inventory: catalog::Inventory::new(self.before, after, &engine.read().econfig),
+            inventory: catalog::Inventory::new(self.before, after, &engine.read()),
             q8_0,
             fp8,
             limit: engine.read().econfig.max_model_len.unwrap_or(32768),
@@ -217,6 +232,9 @@ impl Prepared {
             root: self.root,
             data: self.data,
             db: self.db,
+            last_live: Mutex::new(engine.read().agent_snapshot()),
+            last_adapters: Mutex::new(adapter_names(&engine.read())),
+            lora_enabled: engine.read().econfig.lora.enabled(),
             engine: engine.clone(),
             model,
             weights,
@@ -236,7 +254,7 @@ impl Prepared {
             sharing: AsyncMutex::new(None),
             gate: Default::default(),
         });
-        let address = self.listener.local_addr()?;
+        let address = self.address;
         let workspace = app.clone();
         tokio::spawn(async move {
             // rustchatui prints its link just before binding. Wait for that
@@ -268,13 +286,61 @@ impl Prepared {
         });
         app.rec
             .log("system", format!("Workspace started · {}", app.model));
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(self.listener, routes(app)).await {
-                tracing::error!("Agent server: {e}");
-            }
-        });
+        self.ready
+            .send(routes(app))
+            .map_err(|_| anyhow::anyhow!("Agent listener closed during startup"))?;
         Ok(())
     }
+}
+
+// Keep the reserved port responsive during multi-minute weight loading.
+// Drop the temporary accept loop before serving the authenticated workspace.
+fn serve_workspace(listener: tokio::net::TcpListener) -> Result<oneshot::Sender<Router>> {
+    let socket = listener.into_std()?;
+    let loading = tokio::net::TcpListener::from_std(socket.try_clone()?)?;
+    let listener = tokio::net::TcpListener::from_std(socket)?;
+    let (tx, rx) = oneshot::channel::<Router>();
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let splash = Router::new().fallback(move || async move {
+            let (done,total) = *crate::utils::progress::LOAD_PROGRESS.lock();
+            let elapsed = started.elapsed().as_secs();
+            let stage = if total == 0 {
+                "Connecting to the model runner".to_owned()
+            } else if done == total {
+                "Starting the inference API".to_owned()
+            } else {
+                format!("Loaded {done} of {total} layers")
+            };
+            let progress = if total > 0 && done < total {
+                format!(r#"<progress value="{done}" max="{total}"></progress>"#)
+            } else {
+                "<progress></progress>".into()
+            };
+            let page = format!(r#"<!doctype html><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="3"><title>xInfer · Starting</title>
+<style>body{{color-scheme:light dark;background:Canvas;color:CanvasText;font:16px/1.6 system-ui;max-width:32rem;margin:15vh auto;padding:1rem}}progress{{width:100%;accent-color:#129777}}small{{opacity:.78}}</style>
+<h2>xInfer is loading the model</h2>{progress}
+<p>{stage} · {minutes}:{seconds:02} elapsed</p>
+<p>The agent will open when loading finishes. Use the private link from the server terminal to sign in.</p>
+<small>Checking again in 3 seconds</small>"#,minutes=elapsed/60,seconds=elapsed%60);
+            (StatusCode::SERVICE_UNAVAILABLE,
+             [(header::RETRY_AFTER, "3"), (header::CACHE_CONTROL, "no-store"), (header::CONNECTION, "close")],
+             Html(page))
+        });
+        let app = tokio::select! {
+            result = axum::serve(loading, splash) => {
+                tracing::error!("Agent startup listener stopped: {result:?}");
+                return;
+            }
+            result = rx => match result { Ok(app) => app, Err(_) => return },
+        };
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!("Agent server: {e}");
+        }
+    });
+    Ok(tx)
 }
 
 fn routes(app: App) -> Router {
@@ -322,6 +388,32 @@ async fn auth(
     next.run(req).await
 }
 
+// UI polling must not wait for the scheduler. Use cached data for display
+// only. Admission and server controls always consult the live engine.
+fn poll_snapshot<E, T: Clone>(
+    engine: &RwLock<E>,
+    last: &Mutex<T>,
+    read: impl FnOnce(&E) -> T,
+) -> T {
+    if let Some(guard) = engine.try_read() {
+        let current = read(&guard);
+        *last.lock() = current.clone();
+        current
+    } else {
+        last.lock().clone()
+    }
+}
+
+fn adapter_names(engine: &LLMEngine) -> Vec<String> {
+    engine
+        .econfig
+        .lora
+        .adapters
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 async fn state(State(app): State<App>) -> Reply {
     let executors: Vec<_> = app.db.executors()?.iter().map(|e| e.public()).collect();
     let sessions = app.db.list()?;
@@ -339,15 +431,7 @@ async fn state(State(app): State<App>) -> Reply {
         .map(|(k, j)| (k.clone(), j.status.clone()))
         .collect();
     // Management can load or unload adapters while the workspace is open.
-    let lora: Vec<_> = app
-        .engine
-        .read()
-        .econfig
-        .lora
-        .adapters
-        .iter()
-        .map(|(name, _)| name.clone())
-        .collect();
+    let lora = poll_snapshot(&app.engine, &app.last_adapters, adapter_names);
     Ok(Json(
         json!({"sessions":sessions,"workspaces":workspaces,"executors":executors,"sharing":share,"jobs":jobs,
         "home":dirs::home_dir().unwrap_or_else(|| app.root.clone()).join(""),
@@ -396,7 +480,8 @@ fn session_adapter(app: &App, name: String) -> Result<Option<String>> {
         return Ok(None);
     }
     app.engine
-        .read()
+        .try_read()
+        .context("Engine busy, retry adapter selection")?
         .econfig
         .lora
         .validate_selection(std::slice::from_ref(&name))?;
@@ -478,7 +563,11 @@ async fn events(
         .get(&id)
         .and_then(|j| j.decode.as_ref())
         .map(|d| d.id);
-    let progress = seq.and_then(|id| app.engine.read().agent_decode_progress(id, now() as usize));
+    let progress = seq.and_then(|id| {
+        app.engine
+            .try_read()?
+            .agent_decode_progress(id, now() as usize)
+    });
     let mut jobs = app.jobs.lock();
     let decode_tps = jobs
         .get_mut(&id)
@@ -489,8 +578,12 @@ async fn events(
             d.sample(tokens, ms)
         });
     let job = jobs.get(&id);
+    let ngram = job
+        .and_then(|j| j.decode.as_ref())
+        .filter(|d| Some(d.id) == seq)
+        .and_then(|d| app.rec.cache_status(d.id, false));
     Ok(Json(json!({
-        "events":events, "older":older, "context":context, "more":more, "decode_tps":decode_tps,
+        "events":events, "older":older, "context":context, "more":more, "decode_tps":decode_tps, "ngram":ngram,
         "earlier_usage":earlier_usage,
         "compacting_tokens":job.and_then(|j|j.compacting_tokens),
         "partial":job.map(|j|&j.partial), "status":job.map(|j|&j.status),

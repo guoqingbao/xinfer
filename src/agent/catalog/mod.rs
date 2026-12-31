@@ -13,12 +13,29 @@ pub(super) struct Inventory {
     current: Option<PathBuf>,
     repo: Option<String>,
     draft: Option<String>,
+    dspark_tokens: Option<usize>,
+    pub(super) has_engram: bool,
+    engram: Option<PathBuf>,
     ranks: Vec<usize>,
     single_node: bool,
     owned: gpu::Ownership,
 }
 impl Inventory {
-    pub fn new(before: Snapshot, after: Snapshot, c: &EngineConfig) -> Self {
+    pub fn new(before: Snapshot, after: Snapshot, engine: &LLMEngine) -> Self {
+        let c = &engine.econfig;
+        let v4 = matches!(
+            engine.model_type,
+            crate::utils::config::ModelType::DeepSeekV4
+        );
+        let dspark_tokens = c.num_speculative_tokens.filter(|&n| v4 && n > 0);
+        let draft = if dspark_tokens.is_some() {
+            engine
+                .draft_source
+                .clone()
+                .or_else(|| c.weight_path.clone())
+        } else {
+            c.draft_model.clone()
+        };
         let ranks = c.device_ids.clone().unwrap_or_else(|| vec![0]);
         Self {
             scan: Default::default(),
@@ -26,9 +43,23 @@ impl Inventory {
                 .weight_file
                 .as_ref()
                 .or(c.weight_path.as_ref())
-                .and_then(|p| fs::canonicalize(p).ok()),
+                .and_then(|p| {
+                    // HF snapshot symlinks carry the shard family name.
+                    if c.gguf_paths.is_some() {
+                        std::path::absolute(p).ok()
+                    } else {
+                        fs::canonicalize(p).ok()
+                    }
+                }),
             repo: c.model_id.clone(),
-            draft: c.draft_model.clone().filter(|name| !name.is_empty()),
+            draft: draft.filter(|name| !name.is_empty()),
+            dspark_tokens,
+            has_engram: v4,
+            engram: if v4 && c.weight_file.is_some() {
+                c.weight_path.as_ref().map(PathBuf::from)
+            } else {
+                None
+            },
             owned: gpu::ownership(before, after, &ranks),
             ranks,
             single_node: c.num_nodes == 1,
@@ -36,8 +67,18 @@ impl Inventory {
     }
 }
 
+#[derive(Serialize, Default, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Source {
+    HuggingFace,
+    ModelScope,
+    #[default]
+    Custom,
+}
+
 #[derive(Serialize, Default)]
 pub(super) struct Model {
+    source: Source,
     pub id: String,
     pub path: PathBuf,
     name: String,
@@ -50,6 +91,8 @@ pub(super) struct Model {
     supported: bool,
     reason: Option<String>,
     pub current: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engram: Option<PathBuf>,
     #[serde(skip)]
     shape: draft::Shape,
     #[serde(skip)]
@@ -65,11 +108,14 @@ pub(super) struct Model {
 #[derive(Serialize)]
 pub(super) struct Catalog {
     hub: PathBuf,
+    modelscope: PathBuf,
+    engram_suggested_mib: Option<usize>,
     folders: Vec<PathBuf>,
     gpus: Vec<Gpu>,
     metal: bool,
     pub models: Vec<Model>,
     active_draft: Option<String>,
+    dspark_tokens: Option<usize>,
     truncated: bool,
     single_node: bool,
 }
@@ -100,6 +146,18 @@ fn hub() -> PathBuf {
         })
 }
 
+fn modelscope() -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_default();
+    let root = std::env::var_os("MODELSCOPE_CACHE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".cache/modelscope"));
+    match root.strip_prefix("~") {
+        Ok(path) => home.join(path),
+        Err(_) => root,
+    }
+}
+
 pub(super) async fn catalog(app: &App) -> Result<Catalog> {
     let inv = &app.inventory;
     let _guard = inv.scan.try_lock().context("Scan in progress")?;
@@ -110,12 +168,12 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
         rows.collect::<rusqlite::Result<_>>()?
     };
     let hub = hub();
-    let roots = std::iter::once(hub.clone())
-        .chain(folders.clone())
-        .collect();
+    let modelscope = modelscope();
+    let roots = (hub.clone(), modelscope.clone(), folders.clone());
     let current = inv.current.clone();
+    let engram = inv.engram.clone();
     let (mut models, truncated) =
-        tokio::task::spawn_blocking(move || discover::scan_current(roots, current)).await?;
+        tokio::task::spawn_blocking(move || discover::library(roots, current, engram)).await?;
     let gpus = gpu::available(snapshot().await, inv);
     let current = inv
         .current
@@ -123,7 +181,7 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
         .and_then(|p| {
             models
                 .iter()
-                .position(|m| m.path.canonicalize().ok().as_ref() == Some(p))
+                .position(|m| &m.path == p || m.path.canonicalize().ok().as_ref() == Some(p))
         })
         .or_else(|| {
             inv.repo
@@ -132,7 +190,11 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
         });
     for (i, model) in models.iter_mut().enumerate() {
         model.current = Some(i) == current;
-        model.required = gpu::plan(model, &gpus, false).map(|v| v.len());
+        model.required = if model.current {
+            Some(inv.ranks.len())
+        } else {
+            gpu::plan(model, &gpus, false).map(|v| v.len())
+        };
         if inv.single_node && model.supported && !model.current && app.control.available() {
             model.devices = gpu::plan(model, &gpus, true).unwrap_or_default();
         }
@@ -154,9 +216,13 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
     });
     Ok(Catalog {
         hub,
+        modelscope,
+        engram_suggested_mib: (inv.has_engram && app.control.engram_actions())
+            .then(crate::models::deepseek4::host_cache::suggested_mib),
         folders,
         models,
         active_draft: inv.draft.clone(),
+        dspark_tokens: inv.dspark_tokens,
         gpus,
         metal: cfg!(feature = "metal"),
         truncated,
@@ -203,6 +269,10 @@ pub(super) async fn folder(State(app): State<App>, Json(req): Json<Folder>) -> R
         ensure!(
             hub().canonicalize().as_ref().ok() != Some(&path),
             "Hugging Face cache is already scanned"
+        );
+        ensure!(
+            modelscope().canonicalize().as_ref().ok() != Some(&path),
+            "ModelScope cache is already scanned"
         );
         db.execute(
             "INSERT OR IGNORE INTO model_folders VALUES (?)",

@@ -1,5 +1,5 @@
 use crate::tools::Tool;
-use minijinja::{context, Environment, Value};
+use minijinja::{context, Environment};
 #[cfg(feature = "python")]
 use pyo3::pyclass;
 use regex::Regex;
@@ -158,8 +158,7 @@ pub struct ChatTemplate {
     add_generation_prompt: bool,
     enable_thinking: bool,
     /// Optional per-request reasoning effort exposed to Jinja templates.
-    /// When unset, rendering passes `"medium"` so Qwen3.8's shipped
-    /// `reasoning_effort|default('xhigh')` does not take effect.
+    /// The renderer adapts the default and aliases to the template's vocabulary.
     reasoning_effort: Option<String>,
 }
 
@@ -448,6 +447,19 @@ impl ChatTemplate {
         env.set_trim_blocks(true);
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         let template = normalize_template_source(self.chat_template.as_ref().unwrap());
+        // V4.1 GGUF templates validate effort even in chat mode. Their middle
+        // level is "high" (75), and their highest level is "max" (100).
+        // Other templates, including Qwen3.8, expect "medium" by default.
+        let effort = self.reasoning_effort.as_deref().unwrap_or("medium");
+        let effort = if template.contains("｜DSML｜") && template.contains("reasoning_effort") {
+            match effort {
+                "medium" => "high",
+                "xhigh" => "max",
+                other => other,
+            }
+        } else {
+            effort
+        };
         let mut template = template.replace("[::-1]", "|reverse");
         if template.find("{{ meta }}").is_some() {
             template = template.replace("{%- set meta = message.get(\"metadata\", \"\") %}", "");
@@ -482,11 +494,7 @@ impl ChatTemplate {
               bos_token => self.bos_token,
               eos_token => self.eos_token,
               enable_thinking => self.enable_thinking,
-              reasoning_effort => self
-                  .reasoning_effort
-                  .as_deref()
-                  .map(Value::from)
-                  .unwrap_or(Value::from("medium")),
+              reasoning_effort => effort,
               tools => tools,
             })
             .map_err(ApplyChatTemplateError::RenderTemplateError)?;
@@ -774,6 +782,91 @@ You are MiniMax.
             .render(context! { value => "hello" })
             .unwrap();
         assert_eq!(rendered, "\"hello\"");
+    }
+
+    #[test]
+    fn deepseek_v41_effort_preserves_system_and_tools_in_chat_and_thinking_modes() {
+        let source = r#"{%- set DSML = "｜DSML｜" -%}
+            {%- set levels = {"low": 50, "high": 75, "max": 100} -%}
+            {%- set budget = levels[reasoning_effort] if reasoning_effort in levels else reasoning_effort | int -%}
+            {{- budget }}:{{ messages[0].content }}:{{ tools[0].function.name }}"#;
+        let tools = vec![crate::tools::function_tool("lookup", "Look up entries").build()];
+        for thinking in [false, true] {
+            let mut template = build_template(source, thinking);
+            template.append_message("system".into(), "Use tools".into(), 0);
+            for (effort, budget) in [
+                (None, 75),
+                (Some("low"), 50),
+                (Some("medium"), 75),
+                (Some("xhigh"), 100),
+                (Some("42"), 42),
+            ] {
+                template.set_reasoning_effort(effort.map(str::to_owned));
+                assert_eq!(
+                    template.apply_chat_template(&tools, false).unwrap(),
+                    format!("{budget}:Use tools:lookup")
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "set XINFER_TEST_JINJA to the V4.1 repository chat_template.jinja"]
+    fn deepseek_v41_repository_template() {
+        let source = std::fs::read_to_string(std::env::var("XINFER_TEST_JINJA").unwrap()).unwrap();
+        let tool = crate::tools::function_tool("lookup", "Look up entries").build();
+        for thinking in [false, true] {
+            let mut template = build_template(&source, thinking);
+            template.set_messages(
+                &serde_json::from_value(serde_json::json!([
+                    {"role":"user","content":"Search","num_images":0},
+                    {"role":"assistant","content":"","num_images":0,"tool_calls":[
+                        {"function":{"name":"lookup","arguments":{"query":"test"}}}
+                    ]},
+                    {"role":"tool","content":"result","num_images":0},
+                    {"role":"user","content":"Continue","num_images":0}
+                ]))
+                .unwrap(),
+            );
+            let rendered = template
+                .apply_chat_template(&vec![tool.clone()], false)
+                .unwrap();
+            assert!(rendered.contains("Look up entries") && rendered.contains("result"));
+            assert!(rendered.contains("<｜DSML｜ invoke name=\"lookup\""));
+            assert!(rendered.ends_with(if thinking { "<think>" } else { "</think>" }));
+        }
+    }
+
+    #[test]
+    fn deepseek_v41_schema_calls_and_results() {
+        let tool = crate::tools::function_tool("lookup", "Look up entries").build();
+        let mut template = build_template(crate::models::deepseek4::CHAT_TEMPLATE, false);
+        template.set_messages(
+            &serde_json::from_value(serde_json::json!([
+                {"role":"system","content":"Answer","num_images":0},
+                {"role":"user","content":"Search","num_images":0},
+                {"role":"assistant","content":"","num_images":0,"tool_calls":[
+                    {"function":{"name":"lookup","arguments":{"query":"x && y","limit":2}}},
+                    {"function":{"name":"lookup","arguments":{}}}
+                ]},
+                {"role":"tool","content":"A","num_images":0},
+                {"role":"tool","content":"B","num_images":0}
+            ]))
+            .unwrap(),
+        );
+        let prompt = template.apply_chat_template(&vec![tool], false).unwrap();
+        assert!(
+            prompt.starts_with("<｜System｜>Answer\n\n## Tools"),
+            "{prompt}"
+        );
+        assert_eq!(prompt.matches("Look up entries").count(), 1);
+        assert_eq!(
+            prompt.matches("<｜DSML｜ invoke name=\"lookup\">").count(),
+            2
+        );
+        assert!(prompt.contains("name=\"query\" string=\"true\">x && y</｜DSML｜ parameter>"));
+        assert!(prompt.contains("name=\"limit\" string=\"false\">2</｜DSML｜ parameter>"));
+        assert!(prompt.ends_with("<｜User｜><tool_result>A</tool_result>\n\n<tool_result>B</tool_result><｜Assistant｜></think>"));
     }
 
     #[test]
