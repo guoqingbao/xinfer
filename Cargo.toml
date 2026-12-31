@@ -5,7 +5,6 @@ edition = "2021"
 default-run = "xinfer"
 description = "xInfer — a minimal, high-performance large language model (LLM) inference engine in Rust."
 repository = "https://github.com/guoqingbao/xinfer"
-homepage = "https://github.com/guoqingbao/xinfer"
 readme = "ReadMe.md"
 keywords = ["llm", "inference", "rust", "candle", "xinfer"]
 categories = ["algorithms", "hardware-support", "science"]
@@ -59,7 +58,7 @@ ahash = "0.8.11"
 reedline = "0.40.0"
 pyo3 = { version = "0.25.1", features = ["extension-module", "abi3-py38"], optional = true }
 parking_lot = "0.12.4"
-attention-rs = { git = "https://github.com/guoqingbao/attention.rs.git", version = "0.7.1", rev = "12b59e7" }
+attention-rs = { git = "https://github.com/guoqingbao/attention.rs.git", version = "0.7.1", rev = "451a3f5" }
 flate2 = "1"
 sha2 = "0.10"
 once_cell = "1.21.3"
