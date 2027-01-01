@@ -45,6 +45,9 @@ pub struct Sequence {
     pub mamba_prefix_hash: Option<u64>,
     #[serde(skip)]
     pub mamba_prefix_warmup_tokens: Option<usize>,
+    /// Scheduler hint for tool prompts with a transient suffix. Never used as a cache key.
+    #[serde(skip)]
+    pub tool_prefix_limit: Option<usize>,
     /// When set (DeepSeek V4), non-final prefill chunks end on this boundary.
     #[serde(skip)]
     pub prefill_boundary_align: Option<usize>,
@@ -186,6 +189,7 @@ impl Sequence {
             prefix_hit_tokens: 0,
             mamba_prefix_hash: None,
             mamba_prefix_warmup_tokens: None,
+            tool_prefix_limit: None,
             // DeepSeek V4: non-final prefill chunks end on native-token boundaries.
             prefill_boundary_align: None,
             sampling_params,
@@ -402,10 +406,12 @@ mod tests {
         let mut seq = test_sequence(10_000);
         seq.mamba_prefix_warmup_tokens = Some(5_824);
 
+        seq.tool_prefix_limit = Some(5_846);
         let encoded = bincode::serialize(&seq).unwrap();
         let decoded: Sequence = bincode::deserialize(&encoded).unwrap();
 
         assert_eq!(decoded.len(), seq.len());
         assert_eq!(decoded.mamba_prefix_warmup_tokens, None);
+        assert_eq!(decoded.tool_prefix_limit, None);
     }
 }

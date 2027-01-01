@@ -62,6 +62,14 @@ impl PrefixCache {
         self.config.enabled && self.config.max_cached_blocks > 0
     }
 
+    pub(super) fn block_id(&self, hash: u64) -> Option<usize> {
+        self.entries.get(&hash).map(|entry| entry.block_id)
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.config.max_cached_blocks
+    }
+
     pub fn cached_blocks(&self) -> usize {
         self.entries.len()
     }
