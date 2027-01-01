@@ -1,0 +1,57 @@
+name: Test macOS desktop DMG
+
+on:
+  push:
+    branches: [ci/test-macos-dmg]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-macos-dmg
+  cancel-in-progress: true
+
+jobs:
+  dmg:
+    if: github.event.repository.private == false
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      CARGO_BUILD_JOBS: "2"
+      RAYON_NUM_THREADS: "2"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check macOS desktop and Metal toolchains
+        run: |
+          xcodebuild -version
+          xcrun swiftc --version
+          xcrun --sdk macosx --show-sdk-path
+          for tool in hdiutil iconutil codesign rsync python3; do command -v "$tool"; done
+          cd "$RUNNER_TEMP"
+          echo 'kernel void probe() {}' > probe.metal
+          if ! xcrun --sdk macosx metal -c probe.metal -o probe.air; then
+            xcodebuild -downloadComponent metalToolchain
+            xcrun --sdk macosx metal -c probe.metal -o probe.air
+          fi
+      - name: Build the Apple silicon Metal CLI
+        run: |
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+          cargo build --release --bin xinfer --features metal
+      - name: Bundle the CLI in xInfer.app
+        env:
+          XINFER_PREBUILT_BIN: target/release/xinfer
+        run: desktop/macos/build.sh
+      - name: Build and verify the ad hoc DMG
+        run: desktop/macos/dmg.sh
+      - name: Save the test image for one day
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-xinfer-desktop-macos-arm64
+          path: dist/xinfer-desktop-*-darwin-arm64-metal-adhoc.dmg
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
