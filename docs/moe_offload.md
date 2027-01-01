@@ -1,7 +1,7 @@
 # Expert and feed-forward weight offload
 
 On Apple silicon, use a [local SSD](#metal-gguf-disk-cache) for large GGUF models.
-On NVIDIA GPUs, use [host RAM](#cuda-host-offload) for MoE models that exceed VRAM.
+On NVIDIA GPUs, use [host RAM](#cuda-host-offload) for MoE and dense GGUF models that exceed VRAM.
 Both options are off by default.
 
 ## Metal GGUF disk cache
@@ -78,6 +78,14 @@ See [speculative decoding](speculative_decoding.md) for draft options.
 
 ## CUDA host offload
 
+### Dense GGUF
+
+On a single GPU, set `XINFER_CUDA_FFN_CACHE_MB` for dense GGUF models with separate, quantized gate, up and down projections. The value is the budget in MiB for resident feed-forward layers. The remaining layers stay in pinned CPU memory and transfer to shared GPU buffers on each forward pass. For example, `XINFER_CUDA_FFN_CACHE_MB=4096` leaves up to 4 GiB of feed-forward weights on the GPU. Allow additional space for the rest of the model, staging buffers and KV cache. Larger budgets reduce PCIe traffic.
+
+The [Agent model library](agent.md#switching-with-offload) estimates the budgets and applies the selected setting only to the new worker.
+
+### Routed experts
+
 Use a CUDA build and enough host RAM for all routed experts. The GPU still
 needs room for the rest of the model and the KV cache. Start with `auto` to
 size the expert cache according to available VRAM.
@@ -91,7 +99,7 @@ For tensor parallelism, build with NCCL and pass multiple devices, for example
 `--d 0,1`. The setting applies to each GPU. Each rank needs local access to the
 model files.
 
-### Options
+### Expert cache options
 
 | Variable | When to use it |
 |---|---|
@@ -103,7 +111,7 @@ model files.
 Keeping more experts on the GPU usually improves decode speed. For longer
 contexts, consider `--kvcache-dtype fp8`, `turbo4` or `turbo3` on supported models.
 
-### Supported
+### Supported MoE formats
 
 - Single-GPU and tensor-parallel MoE inference with BF16, FP16, block FP8,
   MXFP4, ModelOpt NVFP4, ISQ, GGUF and WNA16 (GPTQ, AWQ or compressed-tensors).

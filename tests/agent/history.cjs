@@ -65,7 +65,7 @@ const library = {
     { id: 'a', name: 'Available', supported: true, required: 1, devices: [0] },
     { id: 'b', name: 'Draft', supported: false, reason: 'Unsupported architecture', devices: [] },
     { id: 'c', name: 'Busy', supported: true, required: 1, devices: [] },
-  ].map((m) => ({ ...m, format: 'FP8', path: '/cache/' + m.id, gpu_bytes: 32 * 2 ** 30 })),
+  ].map((m) => ({ ...m, source: 'huggingface', format: 'FP8', path: '/cache/' + m.id, gpu_bytes: 32 * 2 ** 30 })),
 }
 let state = {
   instance: 'test-server',
@@ -399,9 +399,11 @@ const serve = async (r) => {
     await p.getByRole('button', { name: 'Save settings' }).click()
     await p.locator('.inspector .compactHint').getByText('50%').waitFor()
     assert.equal(sessions[2].compact_percent, 50)
-    await timeline.evaluate((el) => {
+    // Let the scroll handler update the anchor before the older page arrives.
+    await timeline.evaluate((el) => new Promise((resolve) => {
+      el.addEventListener('scroll', () => resolve(), { once: true })
       el.scrollTop = 0
-    })
+    }))
     const firstPrompt = p.getByText('Prompt 99', { exact: true })
     const topBefore = (await firstPrompt.boundingBox()).y
     releaseEarlier()
@@ -479,6 +481,33 @@ const serve = async (r) => {
     await group('/other').locator('.session').click()
     await p.locator('.workspaceCrumb[title="/other"]').waitFor()
     console.log('Workspace grouping, search, add, validation and reopen OK')
+    // The last completed context remains in history while a much larger
+    // tool response is being prefilled. Live polling must not overwrite it.
+    const completed = { usage: { prompt_tokens: 3066, completion_tokens: 179, total_tokens: 3245 } }
+    streaming = { status: 'working', events: [{ id: 1, kind: 'context', data: completed }] }
+    const panel = p.locator('.inspector')
+    const contextTotal = (n) => panel.getByText(n + ' / 32.8k', { exact: true }).waitFor()
+    await contextTotal('3,245')
+    const live = (n) => ({
+      status: 'thinking',
+      decode_tps: 87.25,
+      live_context: {
+        live: true,
+        parts: { tool: 12449 },
+        usage: { prompt_tokens: 15694, completion_tokens: n, total_tokens: 15694 + n },
+      },
+    })
+    streaming = live(0)
+    await contextTotal('15,694')
+    await panel.getByText('12,449', { exact: true }).waitFor()
+    await panel.getByText(/Current inference/).waitFor()
+    streaming = live(17)
+    await contextTotal('15,711')
+    await panel.getByText('Current generation').waitFor()
+    streaming = { status: 'thinking', decode_tps: 87.25 }
+    await contextTotal('3,245')
+    await panel.getByText(/Last inference/).waitFor()
+    console.log('Live context during prefill, generation and cancellation OK')
     await p.getByText('Settings', { exact: true }).first().click()
     await p.locator('.modelEntry').first().waitFor()
     assert.equal(await p.locator('.modelEntry button').count(), 1)
@@ -493,9 +522,11 @@ const serve = async (r) => {
     await p.getByText('/models', { exact: true }).waitFor()
     await p.getByRole('button', { name: 'Remove from discovery' }).click()
     await p.getByText('/models', { exact: true }).waitFor({ state: 'detached' })
+    await p.getByRole('tab', { name: /Hugging Face/ }).click()
     for (const name of ['Restart', 'Stop', 'Switch']) {
       await p.getByRole('button', { name, exact: true }).click()
       await p.locator('dialog').waitFor()
+      assert.equal((await p.locator('dialog').innerText()).includes('interrupts active inference'), name !== 'Switch')
       await p.getByRole('button', { name: 'Cancel' }).click()
     }
     assert.deepEqual(changes, [])

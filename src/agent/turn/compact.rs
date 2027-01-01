@@ -412,7 +412,7 @@ pub(super) async fn prepare(
     tools: &[Value],
     next: NextStep,
     retrying: bool,
-) -> Result<(Value, bool)> {
+) -> Result<(Value, usize, bool)> {
     let request = |history: &[Value]| {
         let mut body = request(model, s.thinking, history, tools, next);
         if retrying {
@@ -493,7 +493,7 @@ pub(super) async fn prepare(
     // Normal agent generations use the same configured output budget as
     // chat completions. The engine clamps it to the actual remaining window.
     // Only the separate summarization request needs a smaller explicit budget.
-    Ok((body, used != before))
+    Ok((body, used, used != before))
 }
 
 #[cfg(test)]

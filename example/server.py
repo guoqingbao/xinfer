@@ -131,7 +131,12 @@ def parse_args(argv=None):
             args.enforce_parser = enforce_parser
     return args
 
-def run_server(args, control=None):
+def run_server(args, control=None, offload=None):
+    for key, value in offload or ():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
     if control is not None:
         from xinfer.xinfer import _AgentSupervisor
         with control:
@@ -217,9 +222,9 @@ def run_server(args, control=None):
     )
 
 
-def _run_worker(args, control=None):
+def _run_worker(args, control=None, offload=None):
     ctx = mp.get_context("spawn")
-    server_proc = ctx.Process(target=run_server, args=(args, control))
+    server_proc = ctx.Process(target=run_server, args=(args, control, offload))
     server_proc.start()
     if control is not None:
         control.close()
@@ -260,7 +265,7 @@ def main():
         parent, child = socket.socketpair()
         with parent, child:
             supervisor.login(parent.fileno())
-            status = _run_worker(args, child)
+            status = _run_worker(args, child, supervisor.offload_env())
             argv = supervisor.next_args(parent.fileno())
         if argv is None:
             sys.exit(status)

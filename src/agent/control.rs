@@ -5,6 +5,26 @@ use super::*;
 use crate::utils::config::KvCacheDtype;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Offload {
+    cache: Option<String>,
+    dense: Option<String>,
+}
+
+#[cfg(unix)]
+impl Offload {
+    fn env(&self) -> Vec<(String, Option<String>)> {
+        let mut vars = vec![(catalog::offload::ENV.to_owned(), self.cache.clone())];
+        if cfg!(feature = "cuda") {
+            vars.push((
+                crate::utils::env::CUDA_FFN_CACHE_ENV.to_owned(),
+                self.dense.clone(),
+            ));
+        }
+        vars
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Action {
@@ -26,6 +46,8 @@ enum Action {
         path: PathBuf,
         devices: Vec<usize>,
         draft: Option<PathBuf>,
+        #[serde(default)]
+        offload: Offload,
     },
 }
 
@@ -55,8 +77,13 @@ mod unix {
     pub(super) const FP8_ACTIONS: u8 = 8;
     const GGUF_SELECTION: u8 = 16;
     pub(super) const ENGRAM_ACTIONS: u8 = 32;
-    const ACTIONS: u8 =
-        ENGRAM_ACTIONS | DRAFT_ACTIONS | CACHE_ACTIONS | FP8_ACTIONS | GGUF_SELECTION;
+    pub(super) const OFFLOAD_ACTIONS: u8 = 64;
+    const ACTIONS: u8 = OFFLOAD_ACTIONS
+        | ENGRAM_ACTIONS
+        | DRAFT_ACTIONS
+        | CACHE_ACTIONS
+        | FP8_ACTIONS
+        | GGUF_SELECTION;
 
     // The supervisor already owns the full argv. Only send choices resolved
     // by the worker, on its private socket, after startup has succeeded.
@@ -204,7 +231,8 @@ mod unix {
     #[cfg_attr(feature = "python", pyo3::pyclass(name = "_AgentSupervisor"))]
     pub(crate) struct Supervisor {
         args: Vec<String>,
-        previous: Option<Vec<String>>,
+        offload: Offload,
+        previous: Option<(Vec<String>, Offload)>,
         secret: String,
         restored: bool,
     }
@@ -213,6 +241,10 @@ mod unix {
         fn new(args: Vec<String>) -> Self {
             Self {
                 args,
+                offload: Offload {
+                    cache: std::env::var(catalog::offload::ENV).ok(),
+                    dense: std::env::var(crate::utils::env::CUDA_FFN_CACHE_ENV).ok(),
+                },
                 previous: None,
                 secret: login_token(),
                 restored: false,
@@ -235,7 +267,7 @@ mod unix {
                     return Ok(false);
                 };
                 eprintln!("Model failed to start. Restoring the previous xInfer launch.");
-                self.args = old;
+                (self.args, self.offload) = old;
                 self.restored = true;
                 return Ok(true);
             }
@@ -243,37 +275,32 @@ mod unix {
             let Some(Ok(line)) = lines.next() else {
                 return Ok(false);
             };
-            match serde_json::from_str(&line)? {
+            let mut offload = self.offload.clone();
+            let next = match serde_json::from_str(&line)? {
                 Action::Stop => return Ok(false),
-                Action::Restart => {}
-                Action::SetEngram { mib } => {
-                    let next = with_engram(&self.args, mib);
-                    self.previous = Some(std::mem::replace(&mut self.args, next));
-                }
-                Action::SetQ8_0 { enabled } => {
-                    let next = with_cache(&self.args, KvCacheDtype::Q8_0, enabled);
-                    self.previous = Some(std::mem::replace(&mut self.args, next));
-                }
-                Action::SetFp8 { enabled } => {
-                    let next = with_cache(&self.args, KvCacheDtype::Fp8, enabled);
-                    self.previous = Some(std::mem::replace(&mut self.args, next));
-                }
-                Action::EnableDraft { path } => {
-                    let next = with_draft(&self.args, &path)?;
-                    self.previous = Some(std::mem::replace(&mut self.args, next));
-                }
+                Action::Restart => return Ok(true),
+                Action::SetEngram { mib } => with_engram(&self.args, mib),
+                Action::SetQ8_0 { enabled } => with_cache(&self.args, KvCacheDtype::Q8_0, enabled),
+                Action::SetFp8 { enabled } => with_cache(&self.args, KvCacheDtype::Fp8, enabled),
+                Action::EnableDraft { path } => with_draft(&self.args, &path)?,
                 Action::Switch {
                     path,
                     devices,
                     draft,
+                    offload: budget,
                 } => {
+                    offload = budget;
                     let mut next = switched_args(&self.args, &path, &devices)?;
                     if let Some(draft) = draft {
                         next = with_draft(&next, &draft)?;
                     }
-                    self.previous = Some(std::mem::replace(&mut self.args, next));
+                    next
                 }
-            }
+            };
+            self.previous = Some((
+                std::mem::replace(&mut self.args, next),
+                std::mem::replace(&mut self.offload, offload),
+            ));
             Ok(true)
         }
     }
@@ -387,6 +414,36 @@ mod unix {
     }
 
     #[test]
+    fn offload_follows_the_model_through_restart_and_rollback() -> Result<()> {
+        let mut supervisor = Supervisor::new(vec!["--agent".into(), "--m=a".into()]);
+        let switch = |budget| Action::Switch {
+            path: "b.gguf".into(),
+            devices: vec![0],
+            draft: None,
+            offload: Offload {
+                cache: budget,
+                dense: None,
+            },
+        };
+        for (action, expected) in [
+            (Some(switch(Some("2048".into()))), Some("2048")),
+            (Some(Action::Restart), Some("2048")),
+            (Some(switch(None)), None),
+            (None, Some("2048")),
+        ] {
+            let (parent, mut child) = UnixStream::pair()?;
+            if let Some(action) = action {
+                writeln!(child, "ready\n{}", serde_json::to_string(&action)?)?;
+            }
+            drop(child);
+            assert!(supervisor.advance(parent)?);
+            assert_eq!(supervisor.offload.cache.as_deref(), expected);
+        }
+        assert!(supervisor.restored);
+        Ok(())
+    }
+
+    #[test]
     fn cache_restart_can_restore_the_exact_previous_launch() -> Result<()> {
         let original = vec![
             "--agent".into(),
@@ -482,6 +539,10 @@ mod unix {
                 .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
         }
 
+        fn offload_env(&self) -> Vec<(String, Option<String>)> {
+            self.offload.env()
+        }
+
         fn next_args(&mut self, fd: i32) -> pyo3::PyResult<Option<Vec<String>>> {
             let again = self
                 .advance(python_socket(fd)?)
@@ -515,6 +576,14 @@ mod unix {
             let fd = child.as_raw_fd();
             let mut cmd = Command::new(&exe);
             cmd.args(&supervisor.args).env(CHANNEL, fd.to_string());
+            // Configure only this worker. Never mutate the supervisor environment.
+            for (key, value) in supervisor.offload.env() {
+                if let Some(value) = value {
+                    cmd.env(key, value);
+                } else {
+                    cmd.env_remove(key);
+                }
+            }
             // SAFETY: only async-signal-safe syscalls before exec. The child's
             // copy alone inherits the socket, leaving stdin and the TTY intact.
             unsafe {
@@ -657,7 +726,7 @@ fn switched_args(args: &[String], path: &Path, devices: &[usize]) -> Result<Vec<
 
 #[derive(Default)]
 pub(super) struct Control {
-    pub closing: AtomicBool,
+    pub closing: CancellationToken,
     pub ready: AtomicBool,
 }
 pub(super) fn credentials() -> (String, bool) {
@@ -688,6 +757,13 @@ impl Control {
         }
         false
     }
+    pub fn offload_actions(&self) -> bool {
+        #[cfg(unix)]
+        if let Some((_, _, _, flags)) = unix::CHILD.get() {
+            return flags & unix::OFFLOAD_ACTIONS != 0 && self.available();
+        }
+        false
+    }
     pub fn engram_actions(&self) -> bool {
         #[cfg(unix)]
         if let Some((_, _, _, flags)) = unix::CHILD.get() {
@@ -703,7 +779,7 @@ impl Control {
         false
     }
     pub fn available(&self) -> bool {
-        self.ready.load(Ordering::Acquire) && !self.closing.load(Ordering::Acquire)
+        self.ready.load(Ordering::Acquire) && !self.closing.is_cancelled()
     }
 }
 
@@ -716,6 +792,7 @@ pub(super) struct Request {
     model: Option<String>,
     draft: Option<String>,
     devices: Option<Vec<usize>>,
+    offload: Option<u64>,
 }
 // Resolve opaque IDs against a fresh scan. Neither the path nor the GPU
 // placement comes from the browser.
@@ -723,8 +800,25 @@ fn switch_action(
     model: catalog::Model,
     draft: Option<&str>,
     devices: Option<&[usize]>,
+    offload: Option<u64>,
 ) -> Result<Action> {
-    let (path, planned) = if let Some(id) = draft {
+    let mut budget = Offload::default();
+    let (path, planned) = if let Some(value) = offload {
+        ensure!(
+            !model.current && draft.is_none(),
+            "Offload requires a new target without a draft"
+        );
+        let plan = model
+            .offload
+            .context("Offload unavailable. Refresh the library.")?;
+        let value = Some(plan.resolve(value)?);
+        if plan.cpu_dense {
+            budget.dense = value;
+        } else {
+            budget.cache = value;
+        }
+        (None, plan.devices)
+    } else if let Some(id) = draft {
         let d = model
             .drafts
             .into_iter()
@@ -747,6 +841,7 @@ fn switch_action(
             path: model.path,
             devices: planned,
             draft: path,
+            offload: budget,
         })
     }
 }
@@ -787,23 +882,38 @@ fn release_runners(engine: &RwLock<LLMEngine>) {
     }
 }
 
-// Hold the job table through submission so a decision cannot race Stop.
-// An approved tool may still display "approval" until its task resumes, but
-// approve() takes the sender before handing the decision to the task.
+// Hold both admission locks until the supervisor has the command. On a failed
+// handoff, existing requests must retain their count and jobs must keep running.
 fn submit_change(
     action: &Action,
     jobs: &HashMap<String, Job>,
+    admission: &mut Option<usize>,
+    idle: impl FnOnce() -> Result<bool>,
     submit: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    ensure!(
-        jobs.values().all(|job| job.approval.is_some()),
-        "An agent turn or Git operation is running. Wait for it to finish or stop the turn."
-    );
-    ensure!(
-        jobs.is_empty() || matches!(action, Action::Stop),
-        "An agent is waiting for approval. Resolve the approval or stop the turn first."
-    );
+    ensure!(admission.is_some(), "Already shutting down");
+    if matches!(action, Action::Stop | Action::Restart) {
+        // Explicit Git mutations have no cancellation handler.
+        ensure!(
+            !jobs.values().any(|job| job.status == "git"),
+            "Wait for the Git operation to finish."
+        );
+    } else {
+        ensure!(
+            jobs.is_empty(),
+            "An agent turn or Git operation is running. Finish it or stop the turn first."
+        );
+        ensure!(
+            *admission == Some(0),
+            "An API request is still in progress. Try again when it finishes."
+        );
+        ensure!(
+            idle()?,
+            "Wait for inference to finish before changing the server."
+        );
+    }
     submit()?;
+    *admission = None;
     for job in jobs.values() {
         job.stop.cancel();
     }
@@ -858,37 +968,45 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
                 .into_iter()
                 .find(|m| m.id == id)
                 .context("Model no longer available")?;
-            switch_action(model, req.draft.as_deref(), req.devices.as_deref())?
+            switch_action(
+                model,
+                req.draft.as_deref(),
+                req.devices.as_deref(),
+                req.offload,
+            )?
         }
         _ => return Err(anyhow::anyhow!("Unknown action").into()),
     };
     let message = serde_json::to_string(&action)?;
-    submit_change(&action, &app.jobs.lock(), || {
-        let mut admission = app.rec.requests.lock();
-        ensure!(
-            *admission == Some(0),
-            "An API request is still in progress. Try again when it finishes."
-        );
-        ensure!(
-            app.engine
+    submit_change(
+        &action,
+        &app.jobs.lock(),
+        &mut app.rec.requests.lock(),
+        || {
+            Ok(app
+                .engine
                 .try_read()
                 .context("Engine busy, try again")?
-                .is_idle(),
-            "Wait for inference to finish before changing the server."
-        );
-        ensure!(
-            !app.control.closing.swap(true, Ordering::AcqRel),
-            "Already shutting down"
-        );
-        *admission = None;
-        #[cfg(unix)]
-        if let Err(e) = unix::send(&message) {
-            *admission = Some(0);
-            app.control.closing.store(false, Ordering::Release);
-            return Err(e);
-        }
-        Ok(())
-    })?;
+                .is_idle())
+        },
+        || {
+            #[cfg(unix)]
+            unix::send(&message)?;
+            app.control.closing.cancel();
+            Ok(())
+        },
+    )?;
+    #[cfg(unix)]
+    if matches!(action, Action::Stop | Action::Restart) {
+        // A synchronous GPU forward can outlive cancellation and block shutdown.
+        // Give the response and normal cleanup time, independently of Tokio.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            // SAFETY: only the disposable worker reaches here, after handoff.
+            // Skip driver exit handlers while a kernel may still be running.
+            unsafe { libc::_exit(0) }
+        });
+    }
     app.rec.log("system", format!("Server {}", req.action));
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(550)).await;
@@ -903,28 +1021,52 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
 }
 
 #[test]
-fn stop_cancels_only_pending_approvals_after_successful_submission() {
-    let pending = || Job {
-        steer: tokio::sync::mpsc::channel(1).0,
-        status: "approval".into(),
-        compacting_tokens: None,
-        partial: String::new(),
-        decode: None,
-        stop: CancellationToken::new(),
-        approval: Some(("ticket".into(), oneshot::channel().0)),
-    };
-    let mut jobs = HashMap::from([("one".into(), pending()), ("two".into(), pending())]);
-    assert!(submit_change(&Action::Restart, &jobs, || panic!()).is_err());
-    assert!(submit_change(&Action::Stop, &jobs, || anyhow::bail!("busy")).is_err());
-    // A decision was delivered but the tool has not updated its status yet.
-    jobs.get_mut("two").unwrap().approval.take();
-    assert!(submit_change(&Action::Stop, &jobs, || panic!()).is_err());
-    assert!(jobs.values().all(|job| !job.stop.is_cancelled()));
-    jobs.insert("two".into(), pending());
-    submit_change(&Action::Stop, &jobs, || Ok(())).unwrap();
-    assert!(jobs.values().all(|job| job.stop.is_cancelled()));
-    jobs.clear();
-    submit_change(&Action::Restart, &jobs, || Ok(())).unwrap();
+fn stop_and_restart_interrupt_busy_inference_only_after_handoff() {
+    for action in [Action::Stop, Action::Restart] {
+        let job = |status: &str| Job {
+            steer: tokio::sync::mpsc::channel(1).0,
+            status: status.into(),
+            compacting_tokens: None,
+            live_context: None,
+            partial: String::new(),
+            decode: None,
+            stop: CancellationToken::new(),
+            approval: (status == "approval").then(|| ("ticket".into(), oneshot::channel().0)),
+        };
+        let mut jobs = HashMap::from([
+            ("one".into(), job("working")),
+            ("two".into(), job("approval")),
+        ]);
+        let mut requests = Some(2);
+        let idle = || panic!("interrupts must not acquire the engine lock");
+        jobs.insert("git".into(), job("git"));
+        assert!(submit_change(&action, &jobs, &mut requests, idle, || panic!()).is_err());
+        jobs.remove("git");
+        assert!(
+            submit_change(&action, &jobs, &mut requests, idle, || anyhow::bail!(
+                "disconnected"
+            ))
+            .is_err()
+        );
+        assert_eq!(requests, Some(2));
+        assert!(jobs.values().all(|job| !job.stop.is_cancelled()));
+        submit_change(&action, &jobs, &mut requests, idle, || Ok(())).unwrap();
+        assert_eq!(requests, None);
+        assert!(jobs.values().all(|job| job.stop.is_cancelled()));
+        assert!(submit_change(&action, &jobs, &mut requests, idle, || panic!()).is_err());
+    }
+}
+
+#[test]
+fn reconfiguration_still_requires_idle_inference() {
+    let action = Action::SetQ8_0 { enabled: true };
+    let jobs = HashMap::new();
+    let mut requests = Some(1);
+    assert!(submit_change(&action, &jobs, &mut requests, || panic!(), || panic!()).is_err());
+    requests = Some(0);
+    assert!(submit_change(&action, &jobs, &mut requests, || Ok(false), || panic!()).is_err());
+    submit_change(&action, &jobs, &mut requests, || Ok(true), || Ok(())).unwrap();
+    assert_eq!(requests, None);
 }
 
 #[test]
@@ -1039,10 +1181,10 @@ fn draft_restart_preserves_target_options_and_resets_width() -> Result<()> {
 fn draft_switch_rejects_unknown_ids_and_stale_devices() {
     let mut model = catalog::Model::default();
     model.devices = vec![2];
-    assert!(switch_action(model, Some("unknown"), Some(&[2])).is_err());
+    assert!(switch_action(model, Some("unknown"), Some(&[2]), None).is_err());
     let mut model = catalog::Model::default();
     model.devices = vec![2];
-    assert!(switch_action(model, None, Some(&[0])).is_err());
+    assert!(switch_action(model, None, Some(&[0]), None).is_err());
 }
 
 #[test]

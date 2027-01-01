@@ -5,6 +5,10 @@ use std::fs::File;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+pub(crate) fn padded_dims(arch: &str) -> bool {
+    matches!(arch, "muse-glimmer" | "dflash")
+}
+
 struct GgufShard {
     content: candle_core::quantized::gguf_file::Content,
     file: Arc<File>,
@@ -26,6 +30,8 @@ pub struct VarBuilder {
     file_path: Arc<String>,
     #[cfg(feature = "metal")]
     pub(crate) disk: Option<Arc<crate::models::layers::moe_offload::disk::Plan>>,
+    #[cfg(feature = "cuda")]
+    pub(crate) ffn_remaining: Option<Arc<Mutex<usize>>>,
 }
 
 impl VarBuilder {
@@ -38,7 +44,6 @@ impl VarBuilder {
         let file_path = paths[0].to_string_lossy().to_string();
         let mut shards = Vec::with_capacity(paths.len());
         let mut tensor_to_shard = std::collections::HashMap::new();
-        #[cfg(feature = "metal")]
         let mut is_draft = false;
 
         for (shard_idx, path) in paths.iter().enumerate() {
@@ -52,12 +57,9 @@ impl VarBuilder {
                 _ => "",
             };
             let draft = arch == "dflash";
-            #[cfg(feature = "metal")]
-            {
-                is_draft |= draft;
-            }
+            is_draft |= draft;
             // GGML exporters may pad these tensors to four dimensions.
-            if matches!(arch, "muse-glimmer" | "dflash") {
+            if padded_dims(arch) {
                 for info in content.tensor_infos.values_mut() {
                     let mut dims = info.shape.dims();
                     while dims.len() > 1 && dims[0] == 1 {
@@ -95,6 +97,12 @@ impl VarBuilder {
             file_path: Arc::new(file_path),
             #[cfg(feature = "metal")]
             disk: None,
+            #[cfg(feature = "cuda")]
+            ffn_remaining: if !is_draft && device.is_cuda() {
+                crate::models::layers::moe_offload::dense::budget()?
+            } else {
+                None
+            },
         };
         #[cfg(feature = "metal")]
         let builder = if device.is_metal() && !is_draft {
@@ -154,6 +162,8 @@ impl VarBuilder {
             file_path: self.file_path.clone(),
             #[cfg(feature = "metal")]
             disk: self.disk.clone(),
+            #[cfg(feature = "cuda")]
+            ffn_remaining: self.ffn_remaining.clone(),
         }
     }
 

@@ -5,6 +5,7 @@ use std::{collections::HashSet, fs};
 mod discover;
 mod draft;
 mod gpu;
+pub(super) mod offload;
 use gpu::Gpu;
 pub(super) use gpu::{snapshot, Snapshot};
 
@@ -103,6 +104,12 @@ pub(super) struct Model {
     pub drafts: Vec<draft::Companion>,
     required: Option<usize>,
     pub devices: Vec<usize>,
+    #[serde(skip)]
+    weights: Option<offload::Weights>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offload: Option<offload::Plan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resident_bytes: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -188,15 +195,30 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
                 .as_ref()
                 .and_then(|repo| models.iter().position(|m| m.name == *repo))
         });
+    #[cfg(feature = "cuda")]
+    let host = Some(crate::models::deepseek4::host_cache::available());
+    #[cfg(feature = "metal")]
+    let host = None;
     for (i, model) in models.iter_mut().enumerate() {
         model.current = Some(i) == current;
         model.required = if model.current {
+            model.resident_bytes = model
+                .weights
+                .as_ref()
+                .and_then(|w| w.resident(model.gpu_bytes));
             Some(inv.ranks.len())
         } else {
             gpu::plan(model, &gpus, false).map(|v| v.len())
         };
         if inv.single_node && model.supported && !model.current && app.control.available() {
             model.devices = gpu::plan(model, &gpus, true).unwrap_or_default();
+            if app.control.offload_actions() {
+                model.offload = model
+                    .weights
+                    .as_ref()
+                    .and_then(|w| w.plan(model, &gpus, host))
+                    .filter(|p| model.devices.is_empty() || !p.devices.is_empty());
+            }
         }
     }
     draft::pair(
@@ -209,7 +231,7 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
     models.sort_by_key(|m| {
         (
             !m.current,
-            m.devices.is_empty(),
+            m.devices.is_empty() && !m.offload.as_ref().is_some_and(|p| !p.devices.is_empty()),
             !m.supported,
             m.name.to_lowercase(),
         )

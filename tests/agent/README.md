@@ -30,6 +30,16 @@ The browser test redirects a pending write, confirms the original file is absent
 
 The parallel test creates six read-only sessions with a shared long prefix. It checks all 12 responses against distinct tags and requires at least 75% prompt reuse on each follow-up. Run with prefix caching enabled and enough free capacity for the batch. This threshold is a regression check for the fixture.
 
+## Live Stop and Restart during inference
+
+This check **restarts and then stops** a disposable local Agent. Give it a separate workspace and profile. Use an instruction model such as Qwen3.5-4B GGUF with `--max-model-len 8192 --prefill-chunk-size 8192`. The test needs a long enough prefill to observe a GPU request after session cancellation. It checks that Restart saves an interrupted turn, the same browser reconnects, and Stop works even after the session has disappeared from the active jobs.
+
+```bash
+read -rsp "Disposable local agent URL " XINFER_DISPOSABLE_AGENT_URL
+XINFER_DISPOSABLE_AGENT_URL="$XINFER_DISPOSABLE_AGENT_URL" NODE_PATH="$tools/node_modules" node tests/agent/control-live.cjs
+unset XINFER_DISPOSABLE_AGENT_URL
+```
+
 ## Live CUDA or Metal KV-cache restart
 
 Launch a disposable local Agent with a compatible CUDA target using Auto or FP8, or a Metal GGUF target using Auto or Q8_0. Redirect the server output to a private log and set `XINFER_AGENT_URL` as above. The test cancels each change first, then restarts twice, checks the live cache dtype in the log, requests a completion after each restart, and verifies that the original model, draft and cache mode return.

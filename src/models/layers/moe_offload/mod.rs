@@ -60,3 +60,12 @@ pub struct Nvfp4Weights {
 
 #[cfg(feature = "metal")]
 pub(crate) mod disk;
+
+#[cfg(feature = "cuda")]
+pub(crate) mod dense;
+
+// Both loaders expose quantized projections backed by shared device buffers.
+#[cfg(feature = "cuda")]
+pub(crate) use dense::Dense as DenseOffload;
+#[cfg(feature = "metal")]
+pub(crate) use disk::Dense as DenseOffload;

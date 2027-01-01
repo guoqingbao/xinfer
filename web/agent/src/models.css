@@ -238,6 +238,7 @@
   padding: 0;
   background: none;
 }
+.splitPath summary::before,
 .modelEntry details summary::before {
   content: '›';
   display: inline-block;
@@ -245,6 +246,7 @@
   font-size: 14px;
   transition: transform 0.16s;
 }
+.splitPath[open] summary::before,
 .modelEntry details[open] summary::before {
   transform: rotate(90deg);
 }
@@ -373,5 +375,78 @@
     gap: 3px;
     white-space: normal;
     text-align: center;
+  }
+}
+
+.weightSplit {
+  margin-top: 16px;
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.weightSplit .autoSplit {
+  color: var(--accent);
+  background: var(--light);
+  padding: 4px 8px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+.weightSplit .autoSplit:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.splitValues {
+  margin-top: 16px;
+}
+.splitValues b:first-child {
+  color: var(--accent);
+}
+.weightSplit input[type='range'] {
+  width: 100%;
+  margin: 8px 0 3px;
+  padding: 0;
+  height: 22px;
+  cursor: pointer;
+  accent-color: var(--accent);
+}
+.splitLimits,
+.weightSplit small,
+.weightSplit dt {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.weightSplit dl {
+  border-top: 1px solid var(--border);
+  margin: 14px 0 10px;
+  padding-top: 8px;
+}
+.weightSplit dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+}
+.weightSplit dd {
+  margin: 0;
+  white-space: nowrap;
+}
+
+.weightSplit small {
+  display: block;
+  background: none;
+  padding: 0;
+}
+@media (max-width: 520px) {
+  dialog > div:has(.weightSplit) {
+    padding: 16px;
+  }
+  .weightSplit {
+    padding: 12px;
+  }
+  .weightSplit + .deleteActions {
+    margin-top: 12px;
   }
 }

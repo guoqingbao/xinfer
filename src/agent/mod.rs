@@ -84,6 +84,7 @@ struct Job {
     steer: tokio::sync::mpsc::Sender<String>,
     status: String,
     compacting_tokens: Option<usize>,
+    live_context: Option<metrics::LiveContext>,
     partial: String,
     decode: Option<metrics::Decode>,
     stop: CancellationToken,
@@ -121,7 +122,7 @@ struct Workspace {
 pub struct Prepared {
     before: catalog::Snapshot,
     address: SocketAddr,
-    ready: oneshot::Sender<Router>,
+    ready: oneshot::Sender<(Router, CancellationToken)>,
     api: SocketAddr,
     root: PathBuf,
     data: PathBuf,
@@ -287,7 +288,7 @@ impl Prepared {
         app.rec
             .log("system", format!("Workspace started · {}", app.model));
         self.ready
-            .send(routes(app))
+            .send((routes(app.clone()), app.control.closing.clone()))
             .map_err(|_| anyhow::anyhow!("Agent listener closed during startup"))?;
         Ok(())
     }
@@ -295,11 +296,13 @@ impl Prepared {
 
 // Keep the reserved port responsive during multi-minute weight loading.
 // Drop the temporary accept loop before serving the authenticated workspace.
-fn serve_workspace(listener: tokio::net::TcpListener) -> Result<oneshot::Sender<Router>> {
+fn serve_workspace(
+    listener: tokio::net::TcpListener,
+) -> Result<oneshot::Sender<(Router, CancellationToken)>> {
     let socket = listener.into_std()?;
     let loading = tokio::net::TcpListener::from_std(socket.try_clone()?)?;
     let listener = tokio::net::TcpListener::from_std(socket)?;
-    let (tx, rx) = oneshot::channel::<Router>();
+    let (tx, rx) = oneshot::channel::<(Router, CancellationToken)>();
     tokio::spawn(async move {
         let started = std::time::Instant::now();
         let splash = Router::new().fallback(move || async move {
@@ -329,14 +332,19 @@ fn serve_workspace(listener: tokio::net::TcpListener) -> Result<oneshot::Sender<
              [(header::RETRY_AFTER, "3"), (header::CACHE_CONTROL, "no-store"), (header::CONNECTION, "close")],
              Html(page))
         });
-        let app = tokio::select! {
+        let (app, closing) = tokio::select! {
             result = axum::serve(loading, splash) => {
                 tracing::error!("Agent startup listener stopped: {result:?}");
                 return;
             }
             result = rx => match result { Ok(app) => app, Err(_) => return },
         };
-        if let Err(e) = axum::serve(listener, app).await {
+        // Flush the confirmation and close the listener before GPU teardown,
+        // so reconnecting browsers don't hang on a half-closed worker.
+        if let Err(e) = axum::serve(listener, app)
+            .with_graceful_shutdown(closing.cancelled_owned())
+            .await
+        {
             tracing::error!("Agent server: {e}");
         }
     });
@@ -569,14 +577,17 @@ async fn events(
             .agent_decode_progress(id, now() as usize)
     });
     let mut jobs = app.jobs.lock();
-    let decode_tps = jobs
+    let (generated, decode_tps) = jobs
         .get_mut(&id)
         .and_then(|j| j.decode.as_mut())
         .filter(|d| Some(d.id) == seq)
-        .and_then(|d| {
-            let (tokens, ms) = progress?;
-            d.sample(tokens, ms)
-        });
+        .zip(progress)
+        .map(|(d, (tokens, ms))| (Some(tokens), d.sample(tokens, ms)))
+        .unwrap_or_default();
+    let live_context = jobs
+        .get_mut(&id)
+        .and_then(|j| j.live_context.as_mut())
+        .map(|ctx| ctx.snapshot(generated));
     let job = jobs.get(&id);
     let ngram = job
         .and_then(|j| j.decode.as_ref())
@@ -584,7 +595,7 @@ async fn events(
         .and_then(|d| app.rec.cache_status(d.id, false));
     Ok(Json(json!({
         "events":events, "older":older, "context":context, "more":more, "decode_tps":decode_tps, "ngram":ngram,
-        "earlier_usage":earlier_usage,
+        "earlier_usage":earlier_usage, "live_context":live_context,
         "compacting_tokens":job.and_then(|j|j.compacting_tokens),
         "partial":job.map(|j|&j.partial), "status":job.map(|j|&j.status),
         "approval":job.and_then(|j|j.approval.as_ref().map(|p|&p.0))
@@ -730,12 +741,7 @@ async fn git(State(app): State<App>, Param(id): Param<String>, Json(args): Json<
     let _reservation = if call.writes() {
         ensure!(call.args["confirmed"] == true, "Confirm this Git operation");
         let mut jobs = app.jobs.lock();
-        ensure!(
-            !app.control
-                .closing
-                .load(std::sync::atomic::Ordering::Acquire),
-            "Server shutting down"
-        );
+        ensure!(!app.control.closing.is_cancelled(), "Server shutting down");
         ensure!(
             !jobs.contains_key(&id),
             "Wait for the current turn to finish"
@@ -746,6 +752,7 @@ async fn git(State(app): State<App>, Param(id): Param<String>, Json(args): Json<
                 steer: tokio::sync::mpsc::channel(1).0,
                 status: "git".into(),
                 compacting_tokens: None,
+                live_context: None,
                 partial: String::new(),
                 decode: None,
                 stop: CancellationToken::new(),

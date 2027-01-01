@@ -1082,12 +1082,30 @@ async fn loading_workspace_is_responsive_until_ready() -> Result<()> {
             && html.contains("<progress")
     );
     assert!(!html.contains("#token="));
-    ready
-        .send(Router::new().route("/", get(|| async { "ready" })))
-        .unwrap();
+    let closing = CancellationToken::new();
+    let shutdown = closing.clone();
+    let app = Router::new().route("/", get(|| async { "ready" })).route(
+        "/stop",
+        post(move || async move {
+            shutdown.cancel();
+            "accepted"
+        }),
+    );
+    ready.send((app, closing)).unwrap();
     for _ in 0..20 {
         if client.get(&url).send().await?.text().await? == "ready" {
-            return Ok(());
+            let response = client.post(format!("{url}/stop")).send().await?;
+            assert_eq!(response.text().await?, "accepted");
+            for _ in 0..20 {
+                if tokio::net::TcpStream::connect(url.trim_start_matches("http://"))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            anyhow::bail!("workspace listener stayed open after shutdown");
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

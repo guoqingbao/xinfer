@@ -80,21 +80,25 @@ fn quant(config: &Value) -> (String, bool) {
 }
 
 // Qwen4's n-gram embedding tables are always RAM-backed or memory mapped.
-fn ple_bytes(p: &Path) -> Result<u64> {
+fn tensor_sizes(p: &Path, mut banks: Option<&mut offload::Banks>) -> Result<u64> {
     let mut f = fs::File::open(p)?;
     let n = u64le(&mut f)?;
     ensure!(n <= 32 << 20, "Invalid tensor header");
-    let v: Value = serde_json::from_reader(f.take(n))?;
+    let v: Value = serde_json::from_reader(BufReader::new(f.take(n)))?;
     let mut bytes = 0u64;
     for (k, t) in v.as_object().context("Missing tensors")? {
+        if k == "__metadata__" {
+            continue;
+        }
+        let off = &t["data_offsets"];
+        let len = off[1]
+            .as_u64()
+            .and_then(|end| end.checked_sub(off[0].as_u64()?))
+            .context("Invalid tensor range")?;
         if k.contains(".ple_embedding.ngram_embedding.") {
-            let off = &t["data_offsets"];
-            bytes = bytes.saturating_add(
-                off[1]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .saturating_sub(off[0].as_u64().unwrap_or(0)),
-            );
+            bytes = bytes.saturating_add(len);
+        } else if let Some(b) = banks.as_deref_mut() {
+            b.safetensor(k, len).context("Invalid expert bank")?;
         }
     }
     Ok(bytes)
@@ -150,13 +154,26 @@ fn safetensors(m: &mut Model) -> Result<()> {
         files.insert("model.safetensors".to_string(), m.arch.starts_with("Qwen4"));
     }
     let mut cpu = 0;
+    let mut banks = (cfg!(feature = "cuda") && !m.arch.starts_with("DeepseekV4"))
+        .then(|| {
+            offload::Banks::experts(
+                dim("num_experts")
+                    .max(dim("num_local_experts"))
+                    .max(dim("n_routed_experts")),
+                dim("num_experts_per_tok"),
+            )
+        })
+        .flatten();
     let mut missing = files.is_empty();
     for (name, ple) in files {
         let path = p.join(name);
         if let Some(size) = file_size(&path) {
             m.bytes = m.bytes.saturating_add(size);
-            if ple {
-                cpu += ple_bytes(&path).unwrap_or_default().min(size)
+            if ple || banks.is_some() {
+                match tensor_sizes(&path, banks.as_mut()) {
+                    Ok(n) => cpu += n.min(size),
+                    Err(_) => banks = None,
+                }
             }
         } else {
             missing = true
@@ -167,6 +184,7 @@ fn safetensors(m: &mut Model) -> Result<()> {
         "Missing or incomplete weights"
     );
     m.gpu_bytes = m.bytes.saturating_sub(cpu);
+    m.weights = banks.and_then(|b| b.finish(m.shape.layers));
     ensure!(ok, "Unsupported quantization for this build");
     if m.draft_kind.is_some() {
         return draft_result;
@@ -216,6 +234,59 @@ fn skip(r: &mut BufReader<fs::File>, ty: u32, n: u64) -> Result<()> {
     };
     r.seek_relative((width * n) as i64)?;
     Ok(())
+}
+
+// Read tensor descriptors across shards without decoding the vocabulary or
+// touching weight data. A failed estimate must not block normal loading.
+fn gguf_banks(parts: &[PathBuf], layers: usize) -> Result<offload::Weights> {
+    let mut banks = offload::Banks::default();
+    for path in parts {
+        let mut r = BufReader::with_capacity(256 << 10, fs::File::open(path)?);
+        ensure!(
+            u32le(&mut r)? == 0x46554747 && matches!(u32le(&mut r)?, 2 | 3),
+            "Invalid GGUF"
+        );
+        let tensors = u64le(&mut r)?;
+        let count = u64le(&mut r)?;
+        ensure!(count <= 4096 && tensors <= 200_000, "Oversized GGUF header");
+        let mut padded = false;
+        for _ in 0..count {
+            let key = string(&mut r)?;
+            let ty = u32le(&mut r)?;
+            if ty == 8 && key == "general.architecture" {
+                padded = crate::utils::gguf_varbuilder::padded_dims(&string(&mut r)?);
+            } else if ty == 4 && key.ends_with(".expert_count") {
+                banks.experts = u32le(&mut r)? as u64;
+            } else if ty == 4 && key.ends_with(".expert_used_count") {
+                banks.topk = u32le(&mut r)? as u64;
+            } else if ty == 9 {
+                let elem = u32le(&mut r)?;
+                let n = u64le(&mut r)?;
+                skip(&mut r, elem, n)?;
+            } else {
+                skip(&mut r, ty, 1)?;
+            }
+        }
+        for _ in 0..tensors {
+            let name = string(&mut r)?;
+            let mut rank = u32le(&mut r)? as usize;
+            ensure!(rank <= 4, "Invalid GGUF rank");
+            let mut dims = [0; 4];
+            for d in &mut dims[..rank] {
+                *d = u64le(&mut r)?;
+            }
+            let ty = u32le(&mut r)?;
+            let _offset = u64le(&mut r)?;
+            // GGUF stores dimensions in reverse order from Candle.
+            while padded && rank > 1 && dims[rank - 1] == 1 {
+                rank -= 1;
+            }
+            banks
+                .gguf_tensor(&name, &dims[..rank], ty)
+                .context("Unsupported FFN layout")?;
+        }
+    }
+    banks.finish(layers).context("Missing feed-forward weights")
 }
 
 // Read only the metadata prefix. Avoid materializing tokenizer arrays or
@@ -277,8 +348,8 @@ fn gguf(m: &mut Model, parts: &[PathBuf]) -> Result<()> {
         if !m.arch.is_empty()
             && ftype.is_some()
             && m.heads > 0
-            && (!m.arch.starts_with("Qwen")
-                || (m.shape.vocab > 0 && m.shape.layers > 0 && m.shape.hidden > 0))
+            && m.shape.layers > 0
+            && (!m.arch.starts_with("Qwen") || (m.shape.vocab > 0 && m.shape.hidden > 0))
         {
             break;
         }
@@ -319,6 +390,9 @@ fn gguf(m: &mut Model, parts: &[PathBuf]) -> Result<()> {
     };
     m.format = format!("GGUF · {kind}");
     m.gpu_bytes = m.bytes;
+    if !m.arch.starts_with("DeepseekV4") {
+        m.weights = gguf_banks(parts, m.shape.layers).ok();
+    }
     ensure!(
         kind != "Unknown" && !m.arch.is_empty() && m.heads > 0,
         "Unsupported GGUF metadata"
@@ -637,6 +711,32 @@ fn scan_roots(roots: Vec<PathBuf>, scope: Option<&Path>) -> (Vec<Model>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "metal")]
+    #[ignore = "set XINFER_TEST_GGUF to a local Muse GGUF"]
+    fn muse_disk_budget() -> Result<()> {
+        let path = PathBuf::from(std::env::var("XINFER_TEST_GGUF")?);
+        let model = inspect(path.clone(), Some(vec![path]));
+        assert!(model.supported, "{:?}", model.reason);
+        let cards = [gpu::test_device(0, 12_713_115_648)];
+        assert!(gpu::plan(&model, &cards, true).is_none());
+        let weights = model.weights.as_ref().context("Missing Muse weights")?;
+        let plan = weights.plan(&model, &cards, None).unwrap();
+        assert_eq!(plan.devices, [0]);
+        let json = serde_json::to_value(&plan)?;
+        let choices = json["choices"].as_array().unwrap();
+        println!(
+            "{} bytes, {} bank, {} layers, {} to {}",
+            model.gpu_bytes,
+            json["bank_bytes"],
+            weights.layers.len(),
+            choices.first().unwrap(),
+            choices.last().unwrap()
+        );
+        assert!(choices.len() > 1);
+        Ok(())
+    }
 
     #[test]
     fn cache_sources_and_modelscope_layouts() -> Result<()> {
