@@ -74,7 +74,7 @@ python3 -m xinfer.server --m unsloth/Qwen4-35B-A3B-GGUF --kvcache-dtype turbo4 -
 
 ### ⚡ DeepSeek V4.1 Flash
 
-Run this command in a terminal. Use ↑/↓ and Enter to choose IQ1_M, IQ1_S or IQ2_XXS. xInfer selects the IQ4_NL Engram automatically. For speculative decoding, choose DSpark in the draft model menu.
+Run this command in a terminal. Use ↑/↓ and Enter to choose IQ1_M, IQ1_S or IQ2_XXS. xInfer selects the IQ4_NL Engram automatically. For speculative decoding, choose DSpark in the draft model menu. The ISTA 1214 IQ1_S checkpoint mixes Q1_0 routed experts with IQ tensors; it requires the extended packed-expert support. See [GGUF setup](docs/deepseek41.md#gguf-setup).
 
 ```bash
 xinfer --m ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF

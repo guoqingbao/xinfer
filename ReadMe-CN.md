@@ -75,7 +75,7 @@ python3 -m xinfer.server --m unsloth/Qwen4-35B-A3B-GGUF --kvcache-dtype turbo4 -
 
 ### ⚡ DeepSeek V4.1 Flash
 
-在终端运行以下命令，用 ↑/↓ 选择 IQ1_M、IQ1_S 或 IQ2_XXS，按 Enter 确认。xInfer 自动选择 IQ4_NL Engram。需要推测解码时，在草稿模型菜单中选择 DSpark。
+在终端运行以下命令，用 ↑/↓ 选择 IQ1_M、IQ1_S 或 IQ2_XXS，按 Enter 确认。xInfer 自动选择 IQ4_NL Engram。需要推测解码时，在草稿模型菜单中选择 DSpark。 ISTA 1214 的 IQ1_S 检查点混合了 Q1_0 路由专家和 IQ 张量，需要支持扩展 GGUF 打包专家的版本。详情见 [GGUF 配置](docs/deepseek41.md#gguf-setup)。
 
 ```bash
 xinfer --m ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF
