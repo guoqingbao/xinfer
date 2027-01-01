@@ -18,8 +18,6 @@ python3 -m xinfer.server --m ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF
 
 Use ↑/↓ and Enter to choose IQ1_M, IQ1_S or IQ2_XXS. Each choice includes all five shards and shows their combined size. xInfer also recognizes repositories with a separate subfolder for each quantization.
 
-The 1214 IQ1_S file mixes IQ types with Q1_0 routed expert tensors. Use a build with the extended packed-expert support on CUDA or Metal. These banks stay in their original packed layout; the optional CUDA CPU-expert compute path still supports only its existing IQ formats. Leave `XINFER_V4_CPU_EXPERT_THREADS` unset or set it to `0` for such a mixed checkpoint. GPU expert caching and disk-backed reads remain available.
-
 xInfer selects the single matching IQ4_NL Engram automatically. Choose [DSpark-3](#dspark-3) for speculative decoding or **Skip** for ordinary decoding. Engram, DSpark and the vision projector have separate sizes.
 
 For a local collection, use `xinfer --m /path/to/model-directory`. You can also [pass the Engram and DSpark paths manually](#choose-files-manually).

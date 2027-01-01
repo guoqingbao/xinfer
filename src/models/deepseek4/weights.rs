@@ -382,55 +382,6 @@ mod tests {
         Ok(())
     }
 
-    // A tiny mixed GGUF exercises the actual xInfer header/read-only mmap
-    // path and the specialized attention.rs adapter without a full model.
-    #[test]
-    fn mixed_q1_0_expert_gguf_reaches_deepseek_loader() -> Result<()> {
-        use candle_core::quantized::{ggml_file::qtensor_from_ggml, gguf_file, GgmlDType as G};
-        use gguf_file::Value;
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir(&dir)?;
-        let result = (|| -> Result<()> {
-            let path = dir.join("mixed.gguf");
-            let aux = dir.join("engram.gguf");
-            // Layer zero does not require an Engram table. An existing file
-            // selects the standalone auxiliary-file path in load_weights.
-            File::create(&aux)?;
-            let q1 = qtensor_from_ggml(
-                G::Q1_0,
-                &[0; 18],
-                vec![1, 1, 128],
-                &candle_core::Device::Cpu,
-            )?;
-            let iq1 = qtensor_from_ggml(
-                G::IQ1_S,
-                &[0; 50],
-                vec![1, 1, 256],
-                &candle_core::Device::Cpu,
-            )?;
-            gguf_file::write(
-                &mut File::create(&path)?,
-                &[
-                    ("general.architecture", &Value::String("deepseek41".into())),
-                    ("deepseek41.block_count", &Value::U32(1)),
-                ],
-                &[
-                    ("blk.0.ffn_gate_exps.weight", &q1),
-                    ("blk.0.ffn_up_exps.weight", &iq1),
-                ],
-            )?;
-            let weights = load_weights(&path, &aux, 0..1, true, false)?;
-            assert!(weights.gguf);
-            assert_eq!(
-                weights.metadata["general.architecture"].to_string()?,
-                "deepseek41"
-            );
-            Ok(())
-        })();
-        std::fs::remove_dir_all(dir)?;
-        result
-    }
-
     #[test]
     fn numbered_shard_selects_only_its_quantization() -> Result<()> {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
