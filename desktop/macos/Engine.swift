@@ -68,6 +68,7 @@ struct KVRange: Decodable {
         }
     }
     let auto_tokens: Int
+    let context_tokens: Int
     let recommended_tokens: Int
     let max_tokens: Int
     let step_bytes: Int64
@@ -377,9 +378,7 @@ final class Engine: ObservableObject {
             process.arguments?.append("--kvcache-dtype=\(range.dtype)")
         }
         if let steps = kvSteps, let range = kvRange, steps > 0, steps <= range.steps {
-            process.arguments?.append("--max-model-len=\(steps * KVRange.step)")
-            // One sequence and one pool of physical blocks, including prefix reuse.
-            process.environment?["XINFER_KV_BLOCK_MULTIPLIER"] = "1"
+            process.arguments?.append("--desktop-kv-tokens=\(steps * KVRange.step)")
         }
         process.currentDirectoryURL = workspace
         if let lanKey {

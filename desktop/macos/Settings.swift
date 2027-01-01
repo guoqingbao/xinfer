@@ -327,15 +327,9 @@ struct CacheControls: View {
                             Text(tr("Custom", "自定义")).tag(true)
                         }.labelsHidden().pickerStyle(.segmented).frame(width: 136)
                         Spacer()
-                        if let steps = engine.kvSteps {
-                            let bytes = Int64(steps) * range.step_bytes
-                            let memory = bytes < 1 << 30 ? "\(bytes >> 20) MiB" : gib(bytes)
-                            Text("\(steps * 4)K · ≈ \(memory)").fontWeight(.medium).monospacedDigit()
-                        } else {
-                            let pool = String(format: "%.1fK", Double(range.auto_tokens) / 1024)
-                            Text(tr("Estimated pool · \(pool) tokens", "预计缓存池 · \(pool) 个词元"))
-                                .monospacedDigit().foregroundStyle(.secondary)
-                        }
+                        Text(poolSummary(range))
+                            .monospacedDigit().multilineTextAlignment(.trailing)
+                            .foregroundStyle(engine.kvSteps == nil ? .secondary : .primary)
                     } else {
                         Spacer()
                         automatic
@@ -359,8 +353,25 @@ struct CacheControls: View {
         .font(.callout).padding(.horizontal, 16).padding(.vertical, 10)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(.quaternary))
-        .help(tr("Auto sizes the shared pool after loading. The pool can be larger than one request’s context. Custom sets the context and pool in 4,096-token steps.",
-                 "自动模式在模型加载后分配共享缓存池，容量可大于单个请求的上下文。自定义模式以 4,096 个词元为步长设置上下文和缓存池。"))
+        .help(tr("Auto sizes the shared pool after loading. Custom sets it in 4,096-token steps. Extra space can hold cached prefixes. Each request is limited by the pool and the model’s context window.",
+                 "自动模式在模型加载后分配共享缓存池。自定义模式以 4,096 个词元为步长设置容量。额外空间可用于缓存前缀，单个请求的长度受缓存池容量和模型上下文窗口限制。"))
+    }
+
+    private func poolSummary(_ range: KVRange) -> String {
+        let pool: String
+        if let steps = engine.kvSteps {
+            let bytes = Int64(steps) * range.step_bytes
+            let memory = bytes < 1 << 30 ? "\(bytes >> 20) MiB" : gib(bytes)
+            pool = tr("\(steps * 4)K pool · ≈ \(memory)", "缓存池 \(steps * 4)K · 约 \(memory)")
+        } else {
+            let size = String(format: "%.1fK", Double(range.auto_tokens) / 1024)
+            pool = tr("Est. pool \(size)", "预计缓存池 \(size)")
+        }
+        let tokens = engine.kvSteps.map { $0 * KVRange.step } ?? range.auto_tokens
+        guard tokens > range.context_tokens else { return pool }
+        let limit = range.context_tokens.isMultiple(of: 1024)
+            ? "\(range.context_tokens / 1024)K" : String(range.context_tokens)
+        return pool + tr(" · \(limit) per request", " · 单次请求上限 \(limit)")
     }
 
     private var automatic: some View {

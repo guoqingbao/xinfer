@@ -314,11 +314,6 @@ mod unix {
                 } => {
                     offload = budget;
                     let mut next = switched_args(&self.args, &path, &devices)?;
-                    // The desktop slider was sized for the old model. A
-                    // same-model restart keeps it, a different model uses Auto.
-                    if crate::server::desktop_chat_dir().is_some() {
-                        next = replace_option(&next, "--max-model-len", None);
-                    }
                     if let Some(draft) = draft {
                         next = with_draft(&next, &draft)?;
                     }
@@ -756,6 +751,7 @@ fn switched_args(args: &[String], path: &Path, devices: &[usize]) -> Result<Vec<
             | "--num-speculative-tokens"
             | "--yarn-scaling-factor"
             | "--kvcache-dtype"
+            | "--desktop-kv-tokens"
             | "--lora"
             | "--lora-admin-dir"
             | "--lora-max-tenants"
@@ -1168,7 +1164,7 @@ fn lora_is_preserved_on_cache_restart_but_removed_on_model_switch() -> Result<()
 
 #[test]
 fn switching_only_replaces_model_options() {
-    let args="--agent --w old --d=3 --isq q4 --ngram /aux --ngram-cache-mib=8192 --draft-model=draft --dtype bf16 --num-speculative-tokens 3 --server 127.0.0.1:8900 --agent-root /a --agent-data /b".split_whitespace().map(String::from).collect::<Vec<_>>();
+    let args="--agent --w old --desktop-kv-tokens=409600 --d=3 --isq q4 --ngram /aux --ngram-cache-mib=8192 --draft-model=draft --dtype bf16 --num-speculative-tokens 3 --server 127.0.0.1:8900 --agent-root /a --agent-data /b".split_whitespace().map(String::from).collect::<Vec<_>>();
     let next = switched_args(&args, Path::new("/model folder/one.gguf"), &[0, 2]).unwrap();
     assert_eq!(
         next,

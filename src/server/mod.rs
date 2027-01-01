@@ -794,6 +794,11 @@ pub struct Args {
     #[arg(long, hide = true, value_name = "RESIDENT_BYTES")]
     pub estimate_kv_cache: Option<u64>,
 
+    /// Exact shared KV pool selected by the desktop launcher.
+    #[cfg(feature = "metal")]
+    #[arg(long, hide = true, conflicts_with_all = ["max_model_len", "estimate_kv_cache"])]
+    pub desktop_kv_tokens: Option<usize>,
+
     /// Model source: Hugging Face model id, local HF-style directory, or local GGUF file.
     #[arg(long = "m")]
     pub model_id: Option<String>,

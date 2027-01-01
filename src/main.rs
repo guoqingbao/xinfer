@@ -285,6 +285,10 @@ async fn run(cli: Option<Args>) -> Result<()> {
     );
     econfig.gguf_paths = gguf_paths;
     #[cfg(feature = "metal")]
+    {
+        econfig.desktop_kv_tokens = args.desktop_kv_tokens;
+    }
+    #[cfg(feature = "metal")]
     if let Some(resident) = args.estimate_kv_cache {
         use xinfer::utils::{
             init_config_tokenizer, kvcache_allocator::KVCacheAllocator, prepare_engine_config,

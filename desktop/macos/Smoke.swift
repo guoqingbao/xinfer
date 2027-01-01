@@ -283,6 +283,7 @@ enum Smoke {
                     try FileManager.default.createDirectory(at: engine.workspace, withIntermediateDirectories: true)
                     try Data("invalid".utf8).write(to: URL(fileURLWithPath: bad.path))
                 }
+                let contextLimit = engine.kvRange?.context_tokens
                 let autoEstimate = engine.kvSteps == nil ? engine.kvRange?.auto_tokens : nil
                 let preview = engine.settings.previewURL
                 engine.start()
@@ -364,9 +365,14 @@ enum Smoke {
                     print("PASS physical KV capacity", actual)
                     if mode == "capacity" {
                         let catalog = try JSONSerialization.jsonObject(with: modelData) as? [String: Any]
-                        guard let id = (catalog?["data"] as? [[String: Any]])?.first?["id"] as? String else {
-                            throw Failure(message: "No model ID")
+                        guard let model = (catalog?["data"] as? [[String: Any]])?.first,
+                              let id = model["id"] as? String,
+                              let context = model["max_model_len"] as? Int,
+                              let contextLimit,
+                              context == min(actual, contextLimit) else {
+                            throw Failure(message: "Unexpected per-request context limit")
                         }
+                        print("PASS per-request context", context)
                         var request = URLRequest(url: models.deletingLastPathComponent().appendingPathComponent("chat/completions"))
                         request.httpMethod = "POST"
                         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

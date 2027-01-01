@@ -509,6 +509,9 @@ pub struct EngineConfig {
     pub max_num_batched_tokens: usize,
     #[serde(default)]
     pub max_kv_cache_tokens: usize,
+    #[cfg(feature = "metal")]
+    #[serde(default)]
+    pub desktop_kv_tokens: Option<usize>,
     pub config_model_len: Option<usize>,
     pub max_model_len: Option<usize>,
     pub max_tokens: Option<usize>,
@@ -612,6 +615,9 @@ pub struct EngineConfig {
     #[pyo3(get, set)]
     #[serde(default)]
     pub max_kv_cache_tokens: usize,
+    #[cfg(feature = "metal")]
+    #[serde(default)]
+    pub desktop_kv_tokens: Option<usize>,
     #[pyo3(get, set)]
     pub max_model_len: Option<usize>,
     #[pyo3(get, set)]
@@ -773,6 +779,8 @@ impl EngineConfig {
             #[cfg(feature = "python")]
             max_num_batched_tokens: 32768, //placeholder
             max_kv_cache_tokens: 0,
+            #[cfg(feature = "metal")]
+            desktop_kv_tokens: None,
             config_model_len,
             max_model_len, //placeholder
             max_tokens,

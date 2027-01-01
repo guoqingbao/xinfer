@@ -209,10 +209,14 @@ impl fmt::Display for KVCacheError {
 impl std::error::Error for KVCacheError {}
 
 #[cfg(feature = "metal")]
+const DESKTOP_KV_STEP: usize = 4096;
+
+#[cfg(feature = "metal")]
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub struct DesktopKVRange {
     dtype: String,
     auto_tokens: usize,
+    context_tokens: usize,
     recommended_tokens: usize,
     max_tokens: usize,
     step_bytes: usize,
@@ -237,6 +241,8 @@ pub struct KVCacheAllocator {
     block_size: usize,
     // User constraints (None = auto-decide)
     user_max_model_len: Option<usize>,
+    #[cfg(feature = "metal")]
+    desktop_kv_tokens: Option<usize>,
     user_max_num_seqs: Option<usize>,
     config_model_len: usize,
     kv_fraction: f64,
@@ -524,6 +530,9 @@ impl KVCacheAllocator {
         };
         let model_dtype_size = dtype.size_in_bytes();
 
+        let pinned = econfig.max_model_len.is_some();
+        #[cfg(feature = "metal")]
+        let pinned = pinned || econfig.desktop_kv_tokens.is_some();
         let kv_fraction = econfig
             .kv_fraction
             .unwrap_or(if cfg!(feature = "flashattn") {
@@ -748,13 +757,15 @@ impl KVCacheAllocator {
             num_shards,
             block_size,
             user_max_model_len: econfig.max_model_len,
+            #[cfg(feature = "metal")]
+            desktop_kv_tokens: econfig.desktop_kv_tokens,
             // The user request capacity is independent from the automatically
             // derived parallel-request limit. Auto-sizing may choose a shorter
             // context, but it must never silently turn the request preallocation
             // knob into a batching knob.
             user_max_num_seqs: Some(econfig.max_num_seqs.max(1)),
             config_model_len,
-            kv_fraction: if econfig.max_model_len.is_some() && econfig.kv_fraction.is_none() {
+            kv_fraction: if pinned && econfig.kv_fraction.is_none() {
                 if cfg!(feature = "cuda") {
                     0.8
                 } else {
@@ -1420,26 +1431,24 @@ impl KVCacheAllocator {
 
     #[cfg(feature = "metal")]
     fn desktop_kv_steps(&self, budget: u64, mamba_fraction: Option<f32>) -> DesktopKVRange {
-        const STEP: usize = 4096;
         let (bytes, _) =
             self.cache_budgets(budget, &self.compute_workspace_budget(), mamba_fraction);
-        // Auto can keep more physical blocks than fit in one request's
-        // context. The Custom slider controls a single context in 4K steps.
-        let (auto_tokens, steps) = self.plan_allocation(bytes, 1).map_or((0, 0), |plan| {
-            (
-                plan.max_kv_cache_tokens,
-                plan.max_model_len.min(self.config_model_len) / STEP,
-            )
-        });
-        // Round the 30% extension down to whole steps and never exceed the
-        // model's context, even when memory would allow a larger cache.
-        let max_steps = (steps + steps * 3 / 10).min(self.config_model_len / STEP);
+        let auto_tokens = self
+            .plan_allocation(bytes, 1)
+            .map_or(0, |plan| plan.max_kv_cache_tokens);
+        let steps = auto_tokens / DESKTOP_KV_STEP;
+        let mut max_steps = steps + steps * 3 / 10;
+        // Neutrino2 cannot reuse prefixes and only allocates active contexts.
+        if self.neutrino2 {
+            max_steps = max_steps.min(self.config_model_len / DESKTOP_KV_STEP);
+        }
         DesktopKVRange {
             dtype: self.kvcache_dtype.to_string(),
             auto_tokens,
-            recommended_tokens: steps * STEP,
-            max_tokens: max_steps * STEP,
-            step_bytes: self.calculate_required_memory(1, STEP),
+            context_tokens: self.config_model_len,
+            recommended_tokens: steps.min(max_steps) * DESKTOP_KV_STEP,
+            max_tokens: max_steps * DESKTOP_KV_STEP,
+            step_bytes: self.calculate_required_memory(1, DESKTOP_KV_STEP),
         }
     }
 
@@ -1657,6 +1666,32 @@ impl KVCacheAllocator {
                 ),
             });
         }
+
+        // Feed the exact pool budget through Auto's request planner. Pinning
+        // max_model_len instead would tie prefix capacity to one context.
+        #[cfg(feature = "metal")]
+        let min_available_memory = if let Some(tokens) = self.desktop_kv_tokens {
+            if tokens == 0
+                || tokens % DESKTOP_KV_STEP != 0
+                || tokens % self.block_size != 0
+                || (self.neutrino2 && tokens > self.config_model_len)
+            {
+                return Err(KVCacheError::InvalidConfiguration {
+                    message: format!("Invalid desktop KV pool size: {tokens} tokens"),
+                });
+            }
+            let required = (tokens / self.block_size).saturating_mul(per_block) as u64;
+            if required > min_available_memory {
+                return Err(KVCacheError::InsufficientGpuMemory {
+                    available_mb: min_available_memory as f64 / SIZE_IN_MB,
+                    required_mb: required as f64 / SIZE_IN_MB,
+                    reserved_mb: 0.0,
+                });
+            }
+            required
+        } else {
+            min_available_memory
+        };
 
         let (max_num_seqs, max_model_len) = if let (Some(max_num_seqs), Some(max_model_len)) =
             (self.user_max_num_seqs, self.user_max_model_len)
@@ -2226,7 +2261,7 @@ mod tests {
 
     #[cfg(feature = "metal")]
     #[test]
-    fn desktop_cache_range_rounds_down_after_workspace_and_model_limits() {
+    fn desktop_cache_range_rounds_down_shared_pool_after_workspace() {
         let model: Config = serde_json::from_value(serde_json::json!({
             "architectures": ["LlamaForCausalLM"], "num_attention_heads": 16,
             "num_key_value_heads": 4, "max_position_embeddings": 10000,
@@ -2253,12 +2288,12 @@ mod tests {
         assert_eq!(check(&allocator, 0, 0, 0), 0);
         assert_eq!(check(&allocator, budget(2) - 1, 1, 1), 8192 - 32);
         assert_eq!(check(&allocator, budget(2), 2, 2), 8192);
-        assert_eq!(check(&allocator, budget(3), 2, 2), 12288);
+        assert_eq!(check(&allocator, budget(3), 3, 3), 12288);
         allocator.config_model_len = 12 * 4096 + 4095;
         check(&allocator, budget(3), 3, 3);
         check(&allocator, budget(4), 4, 5);
         check(&allocator, budget(9), 9, 11);
-        check(&allocator, budget(10), 10, 12);
+        check(&allocator, budget(10), 10, 13);
         allocator.config_model_len = 64 * 4096;
         check(&allocator, budget(10), 10, 13);
         check(&allocator, budget(21), 21, 27);
@@ -2269,6 +2304,49 @@ mod tests {
             allocator.desktop_kv_steps(budget(3), Some(0.0)).auto_tokens,
             12288
         );
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn desktop_custom_pool_preserves_request_limit_and_checks_post_load_memory() {
+        let model: Config = serde_json::from_value(serde_json::json!({
+            "architectures": ["LlamaForCausalLM"], "num_attention_heads": 16,
+            "num_key_value_heads": 4, "max_position_embeddings": 262144,
+            "hidden_size": 2048, "num_hidden_layers": 8, "rms_norm_eps": 1e-6,
+            "hidden_act": "silu"
+        }))
+        .unwrap();
+        let mut engine = EngineConfig {
+            block_size: 32,
+            num_shards: Some(1),
+            max_num_seqs: 1,
+            kvcache_dtype: KvCacheDtype::Turbo3,
+            ..Default::default()
+        };
+        let auto = KVCacheAllocator::new(&engine, &model, DType::F16);
+        let bytes = |tokens: usize| (tokens / 32 * auto.per_block_bytes()) as u64;
+        let preview = auto.desktop_kv_steps(
+            auto.compute_workspace_budget().total_bytes + bytes(412960),
+            None,
+        );
+        assert_eq!(preview.context_tokens, 262144);
+        assert_eq!(preview.auto_tokens, 412960);
+        assert_eq!(preview.recommended_tokens, 409600);
+        assert_eq!(preview.max_tokens, 532480);
+        for tokens in [4096, preview.recommended_tokens, preview.max_tokens] {
+            engine.desktop_kv_tokens = Some(tokens);
+            let allocator = KVCacheAllocator::new(&engine, &model, DType::F16);
+            let plan = allocator.plan_allocation(bytes(600000), 1).unwrap();
+            assert_eq!(plan.max_kv_cache_tokens, tokens);
+            assert_eq!(plan.max_model_len, tokens.min(preview.context_tokens));
+            assert_eq!(plan.kvcache_memory_bytes as u64, bytes(tokens));
+            assert!(allocator.plan_allocation(bytes(tokens) - 1, 1).is_err());
+        }
+        for invalid in [0, 4097, 8192 - 32] {
+            engine.desktop_kv_tokens = Some(invalid);
+            let allocator = KVCacheAllocator::new(&engine, &model, DType::F16);
+            assert!(allocator.plan_allocation(bytes(600000), 1).is_err());
+        }
     }
 
     #[cfg(feature = "metal")]
