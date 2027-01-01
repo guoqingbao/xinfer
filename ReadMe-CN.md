@@ -25,13 +25,7 @@
 
 ### 📦 安装
 
-**macOS 桌面应用（Apple 芯片，macOS 14 或更高版本）**
-
-从 [GitHub Releases](https://github.com/guoqingbao/xinfer/releases/latest) 下载 `xinfer-desktop-*.dmg`。打开磁盘映像，将 **xInfer** 拖入「应用程序」文件夹并启动。选择缓存中的模型，或点击 **Browse** 选择 GGUF 文件或模型目录，然后点击 **Start xInfer**。应用内置 Agent、Chat 和 Metal 推理服务。可在标题栏切换英文（默认）和简体中文。开启「局域网访问」即可在可信网络中共享这三项服务。点击标题栏中的地址即可复制兼容 OpenAI 的 API 基础地址。
-
-文件名以 `-adhoc.dmg` 结尾的版本未经 Apple 公证，macOS 可能会阻止其运行。详情见[桌面应用指南](desktop/README.md)。
-
-**Linux 和 macOS 命令行工具**
+**Linux 和 macOS**
 
 **方式 1 — 安装 DEB 或 Python包**
 ```bash
@@ -43,6 +37,10 @@ curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash
 npm install -g xinfer-ai --allow-scripts=xinfer-ai
 ```
 install.sh 和 npm 会自动检测 GPU 的 CUDA 计算能力并下载对应的预编译二进制文件。
+
+**方式 3 — macOS 桌面应用（Apple 芯片，macOS 14 及以上）**
+
+从 [GitHub Releases](https://github.com/guoqingbao/xinfer/releases/latest) 下载并打开 `xinfer-desktop-*.dmg`，将 **xInfer** 拖入「应用程序」文件夹。设置和常见问题见[桌面应用指南](desktop/README.md)。
 
 **Windows x64（PowerShell）**
 
