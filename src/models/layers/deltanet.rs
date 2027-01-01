@@ -1249,7 +1249,6 @@ impl GatedDeltaNet {
             self.qwen4_verify && input_metadata.is_mtp_verify && is_prefill && slot_count == 1;
         #[cfg(feature = "metal")]
         let fast_verify = input_metadata.is_mtp_verify && is_prefill && slot_count == 1;
-        #[cfg(any(feature = "cuda", feature = "metal"))]
         let fast_conv = if fast_verify && self.conv_bias.is_none() {
             let snapshots = self
                 .conv_mtp_state
@@ -1266,8 +1265,6 @@ impl GatedDeltaNet {
         } else {
             None
         };
-        #[cfg(not(any(feature = "cuda", feature = "metal")))]
-        let fast_conv = None;
         let (kv_conv, prefill_conv_state) = if let Some(out) = fast_conv {
             (out, None)
         } else if is_prefill {
@@ -1325,14 +1322,11 @@ impl GatedDeltaNet {
         }
 
         let (g, beta) = self.gdn_gating(&a, &b)?;
-        #[cfg(any(feature = "cuda", feature = "metal"))]
         let normalized = if self.head_k_dim == 128 && self.head_v_dim == 128 {
             gdn::try_split_norm(&kv_conv, self.num_k_heads, self.num_v_heads)?
         } else {
             None
         };
-        #[cfg(not(any(feature = "cuda", feature = "metal")))]
-        let normalized = None;
         let (q, k, v) = if let Some(qkv) = normalized {
             qkv
         } else {

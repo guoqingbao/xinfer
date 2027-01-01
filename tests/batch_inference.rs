@@ -126,7 +126,7 @@ fn chunked_prefill_compacts_rows_and_leaves_decodes_in_order() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(any(feature = "cuda", feature = "metal"), not(feature = "nccl")))]
+#[cfg(not(feature = "nccl"))]
 #[test]
 #[ignore = "requires a local base model and two distinct compatible PEFT adapters"]
 fn mixed_lora_batch_matches_same_shape_controls() -> Result<()> {

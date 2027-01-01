@@ -1346,7 +1346,6 @@ impl Qwen4Ple {
         let key = key.reshape((t, hc, h))?;
         let query = hidden.reshape((t, hc, h))?;
 
-        #[cfg(any(feature = "cuda", feature = "metal"))]
         if let Some(outputs) = attention_rs::qwen4::try_ple_gate(
             &key,
             value,
@@ -1455,11 +1454,8 @@ impl Qwen4Ple {
                 let y = (conv.clone() * candle_nn::ops::sigmoid(&conv)?)?.to_dtype(self.dtype)?;
                 Ok(y)
             };
-            #[cfg(any(feature = "cuda", feature = "metal"))]
             let fused =
                 attention_rs::qwen4::try_ple_short_conv(&xfull, &self.conv_weight, len, dil)?;
-            #[cfg(not(any(feature = "cuda", feature = "metal")))]
-            let fused: Option<Tensor> = None;
             outs.push(match fused {
                 Some(y) => y,
                 None => reference()?,
@@ -1485,21 +1481,13 @@ impl Qwen4Ple {
             .state
             .lock()
             .map_err(|e| candle_core::Error::wrap(format!("PLE state lock poisoned: {e}")))?;
-        #[cfg(any(feature = "cuda", feature = "metal"))]
-        {
-            return attention_rs::qwen4::ple_conv_update_slots(
-                conv_input,
-                &self.conv_weight,
-                &mut st.conv_state,
-                slots,
-                self.dilation,
-            );
-        }
-        #[cfg(not(any(feature = "cuda", feature = "metal")))]
-        {
-            let _ = (conv_input, slots, &mut st);
-            candle_core::bail!("Qwen4 PLE decode convolution requires CUDA or Metal")
-        }
+        attention_rs::qwen4::ple_conv_update_slots(
+            conv_input,
+            &self.conv_weight,
+            &mut st.conv_state,
+            slots,
+            self.dilation,
+        )
     }
 
     fn forward_from_embedding(

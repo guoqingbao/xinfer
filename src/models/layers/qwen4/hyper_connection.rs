@@ -177,20 +177,17 @@ impl Qwen4HyperConnection {
             .injection_weights
             .as_ref()
             .ok_or_else(|| candle_core::Error::Msg("hc write requires injection weights".into()))?;
-        #[cfg(any(feature = "cuda", feature = "metal"))]
+        if block_out.device().is_cuda()
+            || (block_out.device().is_metal()
+                && matches!(block_out.dtype(), DType::F16 | DType::BF16))
         {
-            if block_out.device().is_cuda()
-                || (block_out.device().is_metal()
-                    && matches!(block_out.dtype(), DType::F16 | DType::BF16))
-            {
-                return attention_rs::qwen4::hc_write(
-                    &state.hyper_input,
-                    block_out,
-                    inject,
-                    self.hc_count,
-                    self.hidden_size,
-                );
-            }
+            return attention_rs::qwen4::hc_write(
+                &state.hyper_input,
+                block_out,
+                inject,
+                self.hc_count,
+                self.hidden_size,
+            );
         }
         let seq_len = block_out.dim(0)?;
         let hc = self.hc_count;

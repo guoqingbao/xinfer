@@ -35,7 +35,6 @@ fn schedule_has_distinct_histories() {
     );
 }
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
 mod gpu {
     use super::*;
     use attention_rs::neutrino2::{Rotation, Trellis};
@@ -495,7 +494,6 @@ fn grouped_mma_matches_fp32() -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
 #[test]
 #[ignore = "requires Metal or CUDA SM80+"]
 fn paged_split_decode() -> Result<()> {
@@ -534,7 +532,6 @@ fn paged_split_decode() -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(feature = "metal", feature = "cuda"))]
 #[test]
 #[ignore = "requires Metal or CUDA SM80+"]
 fn attention_window_relative_bias_and_sink() -> Result<()> {
@@ -582,7 +579,6 @@ fn attention_window_relative_bias_and_sink() -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(feature = "metal", feature = "cuda"))]
 #[test]
 #[ignore = "requires Metal or CUDA SM80+"]
 fn routing_bias_selects_without_rescaling() -> Result<()> {
