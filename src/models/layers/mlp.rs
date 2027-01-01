@@ -32,8 +32,7 @@ enum GateUpProjection {
 }
 
 pub struct MLP {
-    #[cfg(feature = "metal")]
-    disk: Option<super::moe_offload::disk::Dense>,
+    offload: Option<super::moe_offload::DenseOffload>,
     lora: Option<[crate::core::lora::Site; 3]>,
     #[cfg(feature = "metal-graph")]
     graph: super::metal_graph::MlpGraph,
@@ -73,8 +72,7 @@ impl MLP {
             dtype,
         )?;
         Ok(Self {
-            #[cfg(feature = "metal")]
-            disk: None,
+            offload: None,
             lora: None,
             #[cfg(feature = "metal-graph")]
             graph: Default::default(),
@@ -527,38 +525,37 @@ impl MLP {
                 )?,
             ])
         })();
-        #[cfg(feature = "metal")]
         if let either::Either::Right(v) = &vb.0 {
             if comm.world_size() == 1 && !gate_up_merged && suffix.is_empty() {
-                if let Some(disk) =
-                    super::moe_offload::disk::Dense::new(v, hidden_size, intermediate_size)?
+                if let Some(offload) =
+                    super::moe_offload::DenseOffload::new(v, hidden_size, intermediate_size)?
                 {
                     use super::linear::{LinearX, QLinear};
                     let linear = |i: usize| {
                         LinearX::QLinear(QLinear {
                             inner: Some(candle_core::quantized::QMatMul::QTensor(
-                                disk.weights[i].clone(),
+                                offload.weights[i].clone(),
                             )),
                             dtype,
                             bias: None,
                             wna16: None,
                         })
                     };
-                    let gate_up_proj = if std::sync::Arc::ptr_eq(&disk.weights[0], &disk.weights[1])
-                    {
-                        GateUpProjection::Packed(
-                            MergedParallelColumnLinear::from_packed_local_qlinear(
-                                linear(0),
-                                None,
-                                vec![intermediate_size; 2],
-                            )?,
-                        )
-                    } else {
-                        GateUpProjection::Separate {
-                            gate_proj: TensorParallelColumnLinear::new(linear(0)),
-                            up_proj: TensorParallelColumnLinear::new(linear(1)),
-                        }
-                    };
+                    let gate_up_proj =
+                        if std::sync::Arc::ptr_eq(&offload.weights[0], &offload.weights[1]) {
+                            GateUpProjection::Packed(
+                                MergedParallelColumnLinear::from_packed_local_qlinear(
+                                    linear(0),
+                                    None,
+                                    vec![intermediate_size; 2],
+                                )?,
+                            )
+                        } else {
+                            GateUpProjection::Separate {
+                                gate_proj: TensorParallelColumnLinear::new(linear(0)),
+                                up_proj: TensorParallelColumnLinear::new(linear(1)),
+                            }
+                        };
                     return Ok(Self {
                         lora,
                         #[cfg(feature = "metal-graph")]
@@ -567,7 +564,7 @@ impl MLP {
                         down_proj: TensorParallelRowLinear::new(linear(2), comm, dtype),
                         activation: *activation,
                         swiglu_limit: 0.,
-                        disk: Some(disk),
+                        offload: Some(offload),
                     });
                 }
             }
@@ -692,8 +689,7 @@ impl MLP {
         )?;
 
         Ok(Self {
-            #[cfg(feature = "metal")]
-            disk: None,
+            offload: None,
             lora,
             #[cfg(feature = "metal-graph")]
             graph: Default::default(),
@@ -745,7 +741,7 @@ impl MLP {
         &self,
         x: &Tensor,
     ) -> Option<parking_lot::MutexGuard<'_, attention_rs::metal_mlp::SwiGluGraph>> {
-        if self.disk.is_some()
+        if self.offload.is_some()
             || self.swiglu_limit > 0.
             || !matches!(self.activation, Activation::Silu)
         {
@@ -776,20 +772,19 @@ impl MLP {
     }
 
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        #[cfg(feature = "metal")]
-        if let Some(disk) = &self.disk {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(offload) = &self.offload {
+            #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
             if self.swiglu_limit <= 0.
                 && matches!(self.activation, Activation::Silu)
                 && !self
                     .lora
                     .is_some_and(|sites| sites.iter().any(|s| s.selected()))
             {
-                if let Some(out) = disk.try_decode(xs)? {
+                if let Some(out) = offload.try_decode(xs)? {
                     return Ok(out);
                 }
             }
-            disk.load(xs.device())?;
+            offload.load(xs.device())?;
         }
         // Fused SiLU-and-mul on the packed gate/up projection.  The packed
         // path previously narrowed the output into two contiguous tensors and

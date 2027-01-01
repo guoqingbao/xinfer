@@ -3,11 +3,11 @@ const MIB: u64 = 1 << 20;
 
 #[derive(Serialize, Default, Debug)]
 pub(super) struct Gpu {
-    id: usize,
+    pub(super) id: usize,
     total: u64,
     free: u64,
     reclaim: u64,
-    active: bool,
+    pub(super) active: bool,
 }
 
 #[derive(Default)]
@@ -196,8 +196,41 @@ pub(super) fn available(s: Snapshot, inv: &Inventory) -> Vec<Gpu> {
     gpus
 }
 
+impl Gpu {
+    pub(super) fn supports_offload(&self, _format: &str) -> bool {
+        #[cfg(feature = "cuda")]
+        if _format == "NVFP4" {
+            use candle_core::cuda_backend::cudarc::driver::{
+                result::device, sys::CUdevice_attribute,
+            };
+            // SM100 uses swizzled scales which the host cache cannot stream.
+            return device::get(self.id as i32)
+                .and_then(|dev| unsafe {
+                    device::get_attribute(
+                        dev,
+                        CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                    )
+                })
+                .is_ok_and(|major| major < 10);
+        }
+        true
+    }
+
+    pub(super) fn budget(&self) -> u64 {
+        self.free.saturating_add(self.reclaim).min(self.total)
+    }
+}
+
+pub(super) fn valid_ranks(m: &Model, n: usize) -> bool {
+    n == 1 || (cfg!(feature = "nccl") && n.is_power_of_two() && m.heads != 0 && m.heads % n == 0)
+}
+
 // Equal tensor-parallel shards must fit individually. Reserve at least 2 GiB
 // per rank, or 10% of its weights, for context, workspace and a small KV pool.
+pub(super) fn with_reserve(shard: u64) -> u64 {
+    shard.saturating_add((shard / 10).max(2048 * MIB))
+}
+
 pub(super) fn plan(m: &Model, gpus: &[Gpu], live: bool) -> Option<Vec<usize>> {
     plan_with_draft(m, gpus, live, 0)
 }
@@ -221,17 +254,15 @@ pub(super) fn plan_with_draft(
         return None;
     }
     for n in 1..=gpus.len() {
-        if n > 1
-            && (!cfg!(feature = "nccl") || !n.is_power_of_two() || m.heads == 0 || m.heads % n != 0)
-        {
+        if !valid_ranks(m, n) {
             continue;
         }
         let shard = m.gpu_bytes.div_ceil(n as u64).saturating_add(draft);
-        let needed = shard.saturating_add((shard / 10).max(2048 * MIB));
+        let needed = with_reserve(shard);
         let mut choices: Vec<_> = gpus
             .iter()
             .filter(|g| {
-                let budget = if live { g.free + g.reclaim } else { g.total };
+                let budget = if live { g.budget() } else { g.total };
                 budget >= needed
             })
             .collect();
@@ -273,6 +304,27 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn disk_plan_rechecks_reclaim_and_reserves_staging() {
+        let weights = offload::Weights {
+            layers: vec![GIB; 10],
+            experts: 1,
+            topk: 1,
+            ..Default::default()
+        };
+        let target = model(14);
+        let plan = |card| weights.plan(&target, &[card], None).unwrap();
+        assert!(plan(gpu(0, 5, 3)).devices.is_empty());
+        let large = plan(gpu(0, 5, 7));
+        assert_eq!(large.devices, [0]);
+        // 4 GiB fixed, 2 GiB workspace and one 1 GiB staging layer.
+        assert!(large.resolve(1024).is_err());
+        assert_eq!(large.resolve(2048).unwrap(), "2048");
+        assert!(large.resolve(5120).is_ok());
+        assert!(large.resolve(6144).is_err());
+        assert!(plan(gpu(0, 4, 7)).resolve(5120).is_err());
+    }
+
     #[test]
     fn metal_switch_is_bounded_by_working_set_and_available_ram() {
         let card = metal_budget(12 * GIB, 4 * GIB, 3 * GIB);

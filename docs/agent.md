@@ -55,6 +55,16 @@ Expand **Model details** to check the architecture, disk size, path and planned 
 * **Ready to switch** also checks free memory plus the estimated allocation released by the current instance. On Macs with unified memory, the planner caps free space by available system memory and counts only this worker’s Metal allocations as reclaimable. On CUDA, the planner tracks GPU processes that appear during loading and caps the estimate at the startup memory change. Other processes starting during that interval can affect the estimate. Actual memory needs depend on context size, KV cache, CUDA graphs and runtime buffers.
 * **Switch** is available for eligible local models on a single-node server with Metal memory reporting or NVIDIA telemetry. The server checks placement again on confirmation. A switch resets model-specific options such as the previous draft model, in-place quantization and KV dtype. If the replacement exits before becoming ready, the supervisor attempts to restore the previous launch once. Check terminal output if startup fails.
 
+### Switching with offload
+
+The **Ready to switch** filter includes models marked **Fits with offload** when their full weights exceed the available GPU budget. When a full load fits, the optional offload button is under **Model details**. Open **Disk offload** on Metal or **CPU offload** on CUDA. The slider starts at the largest estimated safe GPU allocation after unloading the current worker. Move it left to leave more room for context and temporary buffers. Moving more weights off the GPU can slow generation.
+
+* **Metal** reads eligible packed GGUF feed-forward layers or routed experts from the model files on demand. Use a local SSD. For dense models such as Muse-Glimmer, the slider moves in whole layers.
+* **CUDA** uses pinned CPU RAM. With routed experts it keeps a full host bank, including GPU-cached experts. With a supported dense GGUF it keeps only the offloaded feed-forward layers in RAM. The dialog shows available RAM and the estimated remainder after allocating those weights.
+* On both platforms, dense GGUF offload uses one GPU and keeps at least 20% of the feed-forward weights on it. For routed experts, the slider keeps at least 10% of the experts per layer and enough for one token. Both backends allow for staging buffers in addition to the normal GPU reserve. Unknown layouts, insufficient host memory or too little room for the minimum GPU allocation can prevent a switch.
+
+After upgrading xInfer, relaunch the agent from the command line once so the supervisor can apply offload settings. The server checks the selected budget again on confirmation. Restart keeps it, switching to another model replaces it, and a failed load restores the previous setting with the previous model. See [offload settings](moe_offload.md) for command-line equivalents and supported formats.
+
 ## Activity log
 
 Open **Logs** to see the most recent 150 matching events. The chart counts only the events currently displayed. Search the recorded message or select an event type. Expand a row to inspect and copy the original record. API timings measure time to response headers. Inference rows show time to first token and decode speed.

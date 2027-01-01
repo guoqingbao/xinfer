@@ -12,6 +12,7 @@ const draft = {
 }
 const model = {
   id: 'active',
+  source: 'huggingface',
   name: 'Qwen4-35B-A3B-FP8',
   current: true,
   devices: [],
@@ -156,6 +157,94 @@ const state = {
     assert.equal(await button('Restart with DFlash2').count(), 0)
     await button('Switch').click()
     await confirm('other')
+    const gib = 2 ** 30
+    const offload = {
+      backend: 'disk',
+      devices: [2],
+      available: 12 * gib,
+      bank_bytes: 6 * gib,
+      choices: [
+        { value: 2048, gpu_bytes: 7 * gib },
+        { value: 4096, gpu_bytes: 9 * gib },
+      ],
+    }
+    const large = {
+      ...model,
+      current: false,
+      id: 'large',
+      name: 'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S',
+      path: '/cache/hub/models--ISTA-DASLab--Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/snapshots/910b6e20c9764098ef08b708df2e2be98a3c8394/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf',
+      format: 'GGUF · IQ2_S',
+      gpu_bytes: 11 * gib,
+      drafts: [],
+      required: null,
+      offload,
+    }
+    library.models.push(large)
+    for (const disk of [true, false]) {
+      library.metal = disk
+      if (!disk) {
+        large.name = 'MoE'
+        offload.backend = 'cpu'
+        offload.host_available = 32 * gib
+        offload.choices[0].value = 8
+        offload.choices[1].value = 16
+      }
+      await button('Rescan models').click()
+      await p.getByText('Fits with offload', { exact: true }).waitFor()
+      await button('Ready to switch').click()
+      await button(disk ? 'Disk offload' : 'CPU offload').click()
+      const slider = p.getByRole('slider', { name: 'Weights on GPU' })
+      assert.equal(await slider.inputValue(), '1')
+      await slider.press('Home')
+      assert.match(await slider.getAttribute('aria-valuetext'), /64%/)
+      await button('Use recommended').click()
+      assert.equal(await slider.inputValue(), '1')
+      await slider.press('ArrowLeft')
+      if (!disk) assert.match(await p.locator('.weightSplit dl').innerText(), /26.0 GiB/)
+      for (const width of [390, 1440]) {
+        await p.setViewportSize({ width, height: width === 390 ? 760 : 920 })
+        assert(await p.locator('dialog').evaluate((e) => e.scrollWidth <= e.clientWidth))
+        if (process.env.SCREENSHOTS)
+          await p.screenshot({
+            path: process.env.SCREENSHOTS + '/' + offload.backend + width + '.png',
+          })
+      }
+      await p.locator('dialog .primary').click()
+      await p.locator('.modelServer [role=status]').waitFor()
+      assert.deepEqual(changes.splice(0), [
+        {
+          action: 'switch',
+          model: large.id,
+          offload: disk ? 2048 : 8,
+          devices: [2],
+          confirmed: true,
+          instance: state.instance,
+        },
+      ])
+      await p.reload()
+      await settings()
+    }
+    large.devices = [2]
+    large.required = 1
+    offload.cpu_dense = true
+    await button('Rescan models').click()
+    const entry = p.locator('.modelEntry').filter({ hasText: 'MoE' })
+    await entry.getByText('Fits on 1 GPU').waitFor()
+    await entry.locator('summary').click()
+    await button('CPU offload').click()
+    assert.match(await p.locator('.weightSplit dl').innerText(), /30.0 GiB/)
+    await p.getByRole('slider', { name: 'Weights on GPU' }).press('Home')
+    assert.match(await p.locator('.weightSplit dl').innerText(), /28.0 GiB/)
+    await button('Cancel').click()
+    large.devices = []
+    large.required = null
+    delete offload.cpu_dense
+    Object.assign(offload, { host_short: true, host_available: gib, choices: [], devices: [] })
+    await button('Rescan models').click()
+    await p.getByText(/CPU offload needs/).waitFor()
+    assert.equal(await button('CPU offload').count(), 0)
+    library.models.pop()
     delete library.active_draft
     await p.evaluate(() => localStorage.setItem('language', 'zh'))
     await p.reload()
@@ -165,7 +254,7 @@ const state = {
     await button('取消').click()
     await button('切换并启用 DFlash2').waitFor()
     assert.deepEqual(errors, [])
-    console.log('Draft discovery, search, restart, switch and active status OK')
+    console.log('Draft discovery, model switching, CPU and disk offload controls OK')
   } finally {
     await b.close()
   }

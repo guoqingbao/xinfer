@@ -268,13 +268,18 @@ class ServerTests(unittest.TestCase):
                 child.close()
                 return login, supervisor.next_args(parent.fileno())
 
-        login, argv = worker(b'ready\n{"switch":{"path":"/next.gguf","devices":[0]}}\n')
+        original_env = supervisor.offload_env()
+        budget = "2048" if original_env[0][0] == "XINFER_METAL_DISK_CACHE_MB" else "0.25"
+        action = {"switch": {"path": "/next.gguf", "devices": [0], "offload": {"cache": budget}}}
+        login, argv = worker(b"ready\n" + json.dumps(action).encode() + b"\n")
+        self.assertEqual(supervisor.offload_env()[0], (original_env[0][0], budget))
         args = server.parse_args(argv)
         self.assertEqual((args.m, args.d, args.port), ("/next.gguf", "0", 9000))
         self.assertIsNone(args.w)
         self.assertIsNone(args.isq)
         # Replacement exits before readiness. Roll back once and preserve login.
         self.assertEqual(worker(b""), (login, original))
+        self.assertEqual(supervisor.offload_env(), original_env)
         restored, argv = worker(b'ready\n"restart"\n')
         # The restore bit shares the flags byte with supervisor capabilities.
         self.assertEqual(restored, bytes([login[0] | 1]) + login[1:])

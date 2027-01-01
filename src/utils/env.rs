@@ -11,6 +11,7 @@ pub const SM90_LOWER_PRECISION_GDN_PREFILL_ENV: &str = "SM90_LOWER_PRECISION_GDN
 /// reference sequential recurrence.
 pub const GDN_PREFILL_ENV: &str = "XINFER_GDN_PREFILL";
 
+pub const CUDA_FFN_CACHE_ENV: &str = "XINFER_CUDA_FFN_CACHE_MB";
 pub const MOE_OFFLOAD_ENV: &str = "XINFER_MOE_OFFLOAD";
 
 static STREAM_AS_REASONING_CONTENT: OnceLock<bool> = OnceLock::new();

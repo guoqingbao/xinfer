@@ -3,6 +3,7 @@ import {
   Box,
   Zap,
   Cpu,
+  HardDrive,
   Folder,
   FolderPlus,
   RefreshCw,
@@ -114,13 +115,117 @@ function DraftOptions({ model, choose, busy }) {
   )
 }
 
-function Entry({ model: m, choose, busy }) {
+function WeightSplit({ model, index, update, busy }) {
   const t = useT()
-  const required = m.required
-    ? t(`Fits on ${m.required} GPU${m.required > 1 ? 's' : ''}`, `${m.required} 张 GPU 可容纳`)
-    : m.gpu_bytes
-      ? t('Does not fit', '容量不足')
-      : t('Size unknown', '大小未知')
+  const plan = model.offload
+  const disk = plan.backend === 'disk'
+  const max = plan.choices.length - 1
+  const gpu = plan.choices[index].gpu_bytes
+  const pinned = plan.cpu_dense ? model.gpu_bytes - gpu : plan.bank_bytes
+  const percent = (bytes) => Math.round((100 * bytes) / model.gpu_bytes)
+  const label = t('Weights on GPU', 'GPU 常驻权重')
+  return (
+    <section className="weightSplit">
+      <div className="modelLine">
+        <strong>{label}</strong>
+        <button className="autoSplit" disabled={busy || index === max} onClick={() => update(max)}>
+          {index === max ? t('Recommended', '推荐') : t('Use recommended', '恢复推荐值')}
+        </button>
+      </div>
+      <div className="modelLine splitValues" aria-live="polite">
+        <b>
+          GPU · {size(gpu)} ({percent(gpu)}%)
+        </b>
+        <b>
+          {disk ? t('Disk', '磁盘') : t('CPU', 'CPU')} · {size(model.gpu_bytes - gpu)} (
+          {100 - percent(gpu)}%)
+        </b>
+      </div>
+      <input
+        type="range"
+        aria-label={label}
+        aria-valuetext={size(gpu) + ' · ' + percent(gpu) + '%'}
+        min={0}
+        max={max}
+        step={1}
+        value={index}
+        disabled={busy || !max}
+        onChange={(e) => update(Number(e.target.value))}
+      />
+      <div className="modelLine splitLimits">
+        <span>
+          {size(plan.choices[0].gpu_bytes)} {t('minimum', '下限')}
+        </span>
+        <span>
+          {size(plan.choices[max].gpu_bytes)} {t('maximum', '上限')}
+        </span>
+      </div>
+      <dl>
+        <div>
+          <dt>{t('GPU budget after unload', '卸载后 GPU 预算')}</dt>
+          <dd>{size(plan.available)}</dd>
+        </div>
+        <div>
+          <dt>{t('Left for cache and workspace', '缓存与工作区余量')}</dt>
+          <dd>{memory(plan.available - gpu)}</dd>
+        </div>
+        {!disk && (
+          <>
+            <div>
+              <dt>{t('Available CPU RAM', '可用 CPU 内存')}</dt>
+              <dd>{size(plan.host_available)}</dd>
+            </div>
+            <div>
+              <dt>{t('CPU RAM after offload', '卸载后剩余内存')}</dt>
+              <dd>{memory(plan.host_available - pinned)}</dd>
+            </div>
+          </>
+        )}
+      </dl>
+      <small>
+        {disk
+          ? t(
+              'Weights stream from disk on demand. A local SSD and more GPU memory usually improve speed.',
+              '按需读取磁盘上的量化权重。建议使用本地固态硬盘。GPU 常驻权重越多，生成通常越快。',
+            )
+          : plan.cpu_dense
+            ? t(
+                'Offloaded layers stay in CPU RAM and transfer to the GPU for each pass. Keeping more layers on the GPU reduces transfers.',
+                '卸载的层保留在 CPU 内存中，每次推理时传到 GPU。常驻 GPU 的层越多，传输越少。',
+              )
+            : t(
+                `CPU RAM holds all ${size(plan.bank_bytes)} of expert weights, including cached copies. A larger GPU cache reduces transfers.`,
+                `CPU 内存保留全部 ${size(plan.bank_bytes)} 专家权重，包括已缓存的部分。增加 GPU 缓存可减少传输。`,
+              )}
+      </small>
+    </section>
+  )
+}
+
+function Entry({ model: m, choose, busy, metal }) {
+  const t = useT()
+  const plan = m.offload
+  const canOffload = !!plan?.choices.length
+  const disk = plan?.backend === 'disk'
+  const recommended = plan?.choices.at(-1)?.gpu_bytes
+  const button = canOffload && (
+    <button
+      className="secondary"
+      disabled={busy}
+      onClick={() => choose({ action: 'switch', model: m, index: plan.choices.length - 1 })}
+    >
+      {disk ? <HardDrive /> : <Cpu />}
+      {disk ? t('Disk offload', '磁盘卸载') : t('CPU offload', 'CPU 卸载')}
+    </button>
+  )
+  const required =
+    canOffload && !m.devices.length
+      ? t('Fits with offload', '可卸载部分权重后运行')
+      : m.required
+        ? t(`Fits on ${m.required} GPU${m.required > 1 ? 's' : ''}`, `${m.required} 张 GPU 可容纳`)
+        : m.gpu_bytes
+          ? t('Does not fit', '容量不足')
+          : t('Size unknown', '大小未知')
   const reason = {
     'Requires a DFlash2 checkpoint': '此版本仅支持 DFlash2 草稿模型',
     'Incomplete draft configuration': '草稿模型配置不完整',
@@ -154,14 +259,50 @@ function Entry({ model: m, choose, busy }) {
           <b>{m.format.replace('Unquantized', t('Unquantized', '未量化'))}</b>
           {!!m.gpu_bytes && (
             <span>
-              {size(m.gpu_bytes)} {t('GPU weights', 'GPU 权重')}
+              {size(m.gpu_bytes)}{' '}
+              {plan || m.resident_bytes != null
+                ? t('weights', '权重')
+                : t('GPU weights', 'GPU 权重')}
             </span>
           )}
-          {m.engram && !!m.bytes && <span>{size(m.bytes)} {t('on disk', '磁盘占用')}</span>}
-          {!m.draft_kind && <span>{required}</span>}
+          {m.engram && !!m.bytes && (
+            <span>
+              {size(m.bytes)} {t('on disk', '磁盘占用')}
+            </span>
+          )}
+          {m.resident_bytes != null ? (
+            <span>
+              GPU · {size(m.resident_bytes)} · {metal ? t('Disk', '磁盘') : 'CPU'}{' '}
+              {size(m.gpu_bytes - m.resident_bytes)}
+            </span>
+          ) : (
+            !m.draft_kind && <span>{required}</span>
+          )}
         </div>
         {m.reason ? (
           <small>{t(m.reason, reason || m.reason)}</small>
+        ) : plan && !m.devices.length ? (
+          <small>
+            {canOffload
+              ? t(
+                  `Recommended · ${size(recommended)} on GPU · ${size(m.gpu_bytes - recommended)} on ${disk ? 'disk' : 'CPU'}`,
+                  `推荐 · GPU 常驻 ${size(recommended)} · ${disk ? '磁盘' : 'CPU'} 卸载 ${size(m.gpu_bytes - recommended)}`,
+                )
+              : plan.host_short && plan.cpu_dense
+                ? t(
+                    `Insufficient CPU RAM for offloaded layers and working space. ${memory(plan.host_available)} available.`,
+                    `卸载所需 CPU 内存不足，可用 ${memory(plan.host_available)}。`,
+                  )
+                : plan.host_short
+                  ? t(
+                      `CPU offload needs ${size(plan.bank_bytes)} for experts plus working space. ${memory(plan.host_available)} available.`,
+                      `CPU 卸载需要 ${size(plan.bank_bytes)} 专家内存和额外工作空间。当前可用 ${memory(plan.host_available)}。`,
+                    )
+                  : t(
+                      `Needs at least ${size(plan.minimum_gpu)} of GPU weights plus working space after unloading.`,
+                      `卸载后至少需要 ${size(plan.minimum_gpu)} 的 GPU 常驻权重和额外工作空间。`,
+                    )}
+          </small>
         ) : !m.current && m.required && !m.devices.length ? (
           <small>
             {t(
@@ -178,9 +319,11 @@ function Entry({ model: m, choose, busy }) {
           {m.devices.length > 0 && <div>{gpuIds(m.devices)}</div>}
           <code>{m.path}</code>
           {m.engram && <code>Engram · {m.engram}</code>}
+          {!!m.devices.length && button}
         </details>
         {!m.current && <DraftOptions model={m} choose={choose} busy={busy} />}
       </div>
+      {!m.devices.length && button}
       {m.devices.length > 0 && (
         <button
           className="secondary"
@@ -231,6 +374,7 @@ export function ServerSettings({ db, notify }) {
   const action = pending?.action,
     model = pending?.model,
     draft = pending?.draft,
+    plan = pending?.index != null ? model.offload : null,
     current = data?.models.find((m) => m.current)
   const tabs = [
     ['huggingface', 'Hugging Face', [data?.hub]],
@@ -256,11 +400,15 @@ export function ServerSettings({ db, notify }) {
     [cacheAction]: pending?.enabled
       ? t('Restart with ' + cache, '重启并启用 ' + cache)
       : t('Restart without ' + cache, '重启并关闭 ' + cache),
-    switch: draft
-      ? model.current
-        ? t('Restart with DFlash2', '重启并启用 DFlash2')
-        : t('Switch with DFlash2', '切换并启用 DFlash2')
-      : t('Switch model', '切换模型'),
+    switch: plan
+      ? plan.backend === 'disk'
+        ? t('Switch with disk offload', '切换并使用磁盘卸载')
+        : t('Switch with CPU offload', '切换并使用 CPU 卸载')
+      : draft
+        ? model.current
+          ? t('Restart with DFlash2', '重启并启用 DFlash2')
+          : t('Switch with DFlash2', '切换并启用 DFlash2')
+        : t('Switch model', '切换模型'),
   }
   async function confirm() {
     setBusy(true)
@@ -272,7 +420,8 @@ export function ServerSettings({ db, notify }) {
         enabled: pending.enabled,
         model: model?.id,
         draft: draft?.id,
-        devices: draft?.devices ?? model?.devices,
+        devices: plan?.devices ?? draft?.devices ?? model?.devices,
+        offload: plan?.choices[pending.index].value,
       })
       setStatus(action)
       ask(null)
@@ -285,7 +434,10 @@ export function ServerSettings({ db, notify }) {
   const list = data?.models.filter(
     (m) =>
       m.source === active &&
-      (!eligible || m.devices.length || m.drafts?.some((d) => d.devices.length)) &&
+      (!eligible ||
+        m.devices.length ||
+        m.offload?.devices.length ||
+        m.drafts?.some((d) => d.devices.length)) &&
       [
         m.name,
         m.path,
@@ -533,8 +685,8 @@ export function ServerSettings({ db, notify }) {
             </div>
             <div className="modelInfo">
               {t(
-                'Fit uses total capacity and estimated GPU weights plus 10% or 2 GiB per GPU, whichever is larger. Switching also checks available memory after unloading. Actual cache and workspace needs vary.',
-                '容量判断按显存总量和预估 GPU 权重计算，每张卡预留 10% 或 2 GiB，取较大者。切换前还会检查卸载后的可用显存，实际缓存及工作空间占用可能不同。',
+                'Switching checks memory after unload and reserves at least 2 GiB or 10% per GPU. When a model fits, optional offload is under Model details. All sizes are estimates.',
+                '切换前检查卸载后的可用显存，每张卡预留 10% 或 2 GiB，取较大者。可完整加载的模型在详情中显示可选卸载方式。所有数值均为估算。',
               )}
             </div>
             {data.truncated && (
@@ -555,7 +707,13 @@ export function ServerSettings({ db, notify }) {
             )}
             <div className="modelResults" role="tabpanel" id="model-list" aria-labelledby={'source-' + active}>
               {list.map((m) => (
-                <Entry key={m.id} model={m} busy={busy || disabled} choose={ask} />
+                <Entry
+                  metal={data.metal}
+                  key={m.id}
+                  model={m}
+                  busy={busy || disabled}
+                  choose={ask}
+                />
               ))}
               {!list.length && (
                 <div className="note">{t('No matching models', '没有匹配的模型')}</div>
@@ -632,9 +790,18 @@ export function ServerSettings({ db, notify }) {
                   → {model.name} · {model.format}
                 </strong>
                 <br />
-                {gpuIds(draft?.devices ?? model.devices)}
-                <br />
-                <code>{model.path}</code>
+                {gpuIds(plan?.devices ?? draft?.devices ?? model.devices)}
+                {plan ? (
+                  <details className="splitPath">
+                    <summary>{t('Model path', '模型路径')}</summary>
+                    <code>{model.path}</code>
+                  </details>
+                ) : (
+                  <>
+                    <br />
+                    <code>{model.path}</code>
+                  </>
+                )}
                 {draft && (
                   <>
                     <br />
@@ -646,6 +813,14 @@ export function ServerSettings({ db, notify }) {
               </>
             )}
           </div>
+          {plan && (
+            <WeightSplit
+              model={model}
+              index={pending.index}
+              busy={busy}
+              update={(index) => ask({ ...pending, index })}
+            />
+          )}
           {db.sharing && <p>{t('Executor sharing will stop.', '执行器共享将停止。')}</p>}
           <div className="row deleteActions">
             <button className="secondary" disabled={busy} onClick={() => ask(null)}>

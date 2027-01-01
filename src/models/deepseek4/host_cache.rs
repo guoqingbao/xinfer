@@ -2,7 +2,7 @@
 use anyhow::{ensure, Result};
 use std::io::{self, IsTerminal, Write};
 
-pub(super) fn available() -> u64 {
+pub(crate) fn available() -> u64 {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     if sys.total_memory() == 0 {
