@@ -107,16 +107,51 @@ xinfer --m ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF
 
 ---
 
-### 使用 DFlash2 加速 Qwen4
+### 使用 DFlash2 加速 Qwen4-35B-A3B
 
-在 GPU 0 上使用 Qwen4-35B-A3B-FP8 和配套的 [DFlash2 草稿模型](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 启动智能体。请将以下两个路径替换为本地模型目录。
+将两个 GGUF 分片放在同一目录，启动时指定第一个分片。用 Q8_0 DFlash2 权重包[生成基准测试所用的草稿模型](bench/export_qwen4_draft.py)。
 
 ```bash
-xinfer --m /data/Qwen4-35B-A3B-FP8 --d 0 \
-  --draft-model /data/Qwen4-35B-A3B-Dflash2 --agent
+xinfer --m /data/qwen4_unsloth_gguf/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --draft-model ./qwen4-dflash2-q8_0.gguf --num-speculative-tokens 7 --d 0 --agent
 ```
 
-该草稿模型默认每步最多预测 7 个 token。启用 CUDA Graph 后，处理单个请求时，Qwen4 会根据草稿的置信度选择验证 2、4 或 7 个 token。如需将每步预测上限调低至 4 个 token，可添加 `--num-speculative-tokens 4`。详见[推测解码指南](docs/speculative_decoding.md)。
+xInfer 和 [Strata](https://github.com/Niko1221/Strata/tree/60ae5d102c20aa51bde0eeb77ab4cb21d935973b) 在单张 Hopper 80G 上使用相同的 UD-Q4_K_XL GGUF 主模型、Q8_0 DFlash2 草稿模型和 BF16 KV 缓存。单请求贪心解码，每步最多预测 7 个 token，预填充分块为 4,096 个 token，关闭前缀复用，生成 192 个 token。吞吐量单位为 token/s。
+
+| 上下文上限 | 输入长度 | xInfer 预填充 | Strata 预填充 | xInfer 解码 | Strata 解码 |
+|---:|---:|---:|---:|---:|---:|
+| 16K | 1,024 | **8,000.0 (+3.4%)** | 7,734.1 | **376.47 (+12.8%)** | 333.68 |
+| 16K | 4,096 | **11,804.0 (+16.2%)** | 10,158.7 | **354.24 (+2.2%)** | 346.57 |
+| 16K | 8,192 | **11,719.6 (+10.4%)** | 10,616.9 | 300.00 (-4.8%) | **315.12** |
+| 16K | 15,872 | **11,560.1 (+7.2%)** | 10,779.0 | 294.03 (-2.5%) | **301.65** |
+| 64K | 4,096 | **11,669.5 (+15.5%)** | 10,101.1 | **346.57 (+0.3%)** | 345.45 |
+| 64K | 15,872 | **11,585.4 (+7.6%)** | 10,770.2 | 292.68 (-2.8%) | **300.99** |
+| 64K | 32,256 | **11,337.8 (+5.3%)** | 10,764.9 | **332.76 (+11.5%)** | 298.51 |
+| 64K | 65,024 | **10,873.6 (+2.6%)** | 10,600.1 | **315.79 (+12.4%)** | 280.91 |
+
+---
+
+<a id="muse-glimmer-cuda"></a>
+
+### ⚡ Muse Glimmer 1.5 30B（CUDA）
+
+使用 [Q4_K 草稿模型](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/tree/910b6e20c9764098ef08b708df2e2be98a3c8394) 启用 DFlash2。
+
+```bash
+xinfer --m /data/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
+  --draft-model ~/.cache/xinfer/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf
+```
+
+单张 Hopper 80G，每步提议 15 个 token，单位为 token/s。
+
+| 输入 token 数 | xInfer 预填充 | Strata 预填充 | xInfer 解码 | Strata 解码 |
+|---:|---:|---:|---:|---:|
+| 1,024 | **5,094.5 (+29.1%)** | 3,946.3 | **210.08 (+1.2%)** | 207.67 |
+| 4,096 | **5,801.7 (+8.0%)** | 5,370.1 | **217.39 (+5.0%)** | 206.99 |
+| 8,192 | **5,622.5 (+4.6%)** | 5,372.7 | **173.03 (+18.9%)** | 145.49 |
+| 15,872 | **5,486.4 (+6.1%)** | 5,169.7 | **210.16 (+1.8%)** | 206.49 |
+
+[运行配置和完整对比](docs/speculative_decoding.md#muse-glimmer-on-cuda)
 
 ---
 

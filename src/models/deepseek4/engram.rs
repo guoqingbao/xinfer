@@ -6,7 +6,7 @@ use attention_rs::deepseek_v4::decoder::{Raw, Weights};
 use candle_core::quantized::gguf_file::Value;
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use std::{
@@ -102,102 +102,8 @@ pub(super) fn array(w: &Weights, key: &str) -> Result<Vec<u64>> {
 // Each layer has a separate key space. Sets grow lazily, and a cold read
 // locks only its own four-way set, coalescing concurrent misses.
 type Row = [u8; 272];
-const WAYS: usize = 4;
-struct Set {
-    keys: [u32; WAYS],
-    rows: [Row; WAYS],
-    credit: [u8; WAYS],
-    hand: usize,
-}
-impl Set {
-    fn empty() -> Self {
-        Self {
-            keys: [u32::MAX; WAYS],
-            rows: [[0; 272]; WAYS],
-            credit: [0; WAYS],
-            hand: 0,
-        }
-    }
-    fn get(&mut self, key: u32) -> Option<Row> {
-        let i = self.keys.iter().position(|&k| k == key)?;
-        // Retain recurring n-grams across scans of unrelated text, but
-        // bound the work needed to replace a previously popular entry.
-        self.credit[i] = (self.credit[i] + 1).min(3);
-        Some(self.rows[i])
-    }
-    fn put(&mut self, key: u32, row: Row) -> bool {
-        while self.credit[self.hand] > 0 {
-            self.credit[self.hand] -= 1;
-            self.hand = (self.hand + 1) % WAYS;
-        }
-        let evicted = self.keys[self.hand] != u32::MAX;
-        self.keys[self.hand] = key;
-        self.rows[self.hand] = row;
-        self.hand = (self.hand + 1) % WAYS;
-        evicted
-    }
-}
-type Bucket = Mutex<Option<Box<Set>>>;
-struct RowCache {
-    sets: Vec<Bucket>,
-    used: AtomicU64,
-    hits: AtomicU64,
-    misses: AtomicU64,
-}
-impl RowCache {
-    // Charge the directory as well as payload, keys, and allocation padding.
-    const COST: usize = std::mem::size_of::<Set>() + std::mem::size_of::<Bucket>() + 32;
-    fn new(bytes: usize) -> Result<Self> {
-        let count = bytes / Self::COST;
-        let mut sets = Vec::new();
-        sets.try_reserve_exact(count)?;
-        sets.resize_with(count, Default::default);
-        Ok(Self {
-            sets,
-            used: AtomicU64::new(0),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-        })
-    }
-    fn bucket(&self, key: u32) -> &Bucket {
-        let hash = key.wrapping_mul(0x9e3779b9);
-        &self.sets[(u64::from(hash) * self.sets.len() as u64 >> 32) as usize]
-    }
-    #[cfg(test)]
-    fn read(&self, key: u32, load: impl FnOnce() -> Row) -> Row {
-        self.read_counted(key, &Counts::default(), load)
-    }
-    fn read_counted(&self, key: u32, counts: &Counts, load: impl FnOnce() -> Row) -> Row {
-        if self.sets.is_empty() {
-            counts.misses.fetch_add(1, Relaxed);
-            return load();
-        }
-        let mut guard = self.bucket(key).lock();
-        let set = guard.get_or_insert_with(|| Box::new(Set::empty()));
-        if let Some(row) = set.get(key) {
-            self.hits.fetch_add(1, Relaxed);
-            counts.hits.fetch_add(1, Relaxed);
-            return row;
-        }
-        self.misses.fetch_add(1, Relaxed);
-        counts.misses.fetch_add(1, Relaxed);
-        let row = load();
-        if set.put(key, row) {
-            counts.evictions.fetch_add(1, Relaxed);
-        } else {
-            self.used.fetch_add(1, Relaxed);
-        }
-        row
-    }
-    fn try_read(&self, key: u32) -> Option<Row> {
-        if self.sets.is_empty() {
-            return None;
-        }
-        let row = self.bucket(key).try_lock()?.as_mut()?.get(key)?;
-        self.hits.fetch_add(1, Relaxed);
-        Some(row)
-    }
-}
+use crate::models::layers::row_cache::{Counts, WAYS};
+type RowCache = crate::models::layers::row_cache::RowCache<272>;
 
 struct Table {
     codes: Raw,
@@ -259,13 +165,6 @@ impl Table {
     }
 }
 #[derive(Default)]
-pub(super) struct Counts {
-    hits: AtomicU64,
-    gpu: AtomicU64,
-    misses: AtomicU64,
-    evictions: AtomicU64,
-}
-#[derive(Default)]
 struct Track {
     counts: Arc<Counts>,
     wait: Duration,
@@ -313,11 +212,7 @@ impl Monitor {
         let hits = t.counts.hits.load(Relaxed);
         let gpu_hits = t.counts.gpu.load(Relaxed);
         let evictions = t.counts.evictions.load(Relaxed);
-        let capacity = e
-            .tables
-            .iter()
-            .map(|t| (t.cache.sets.len() * WAYS) as u64)
-            .sum();
+        let capacity = e.tables.iter().map(|t| (t.cache.capacity()) as u64).sum();
         let used = e.tables.iter().map(|t| t.cache.used.load(Relaxed)).sum();
         let wait_ms = t.wait.as_millis() as u64;
         if log {
@@ -590,7 +485,7 @@ impl Engram {
                         Box::new(rows.map(|r| table.raw_row(r))),
                     )));
                 }
-                if !short || table.cache.sets.is_empty() {
+                if !short || table.cache.capacity() == 0 {
                     // Prompt tokens already keep the reader pool busy. Avoid
                     // spawning a separate job for every row of a long prompt.
                     let (tx, rx) = channel();

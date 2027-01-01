@@ -9,6 +9,7 @@ use crate::models::layers::linear::set_linear_is_prefill;
 use crate::models::layers::VarBuilderX;
 use crate::models::qwen3_5_mtp::Qwen3_5MtpHead;
 use crate::server::EmbeddingStrategy;
+use crate::speculative::mtp::MtpHead;
 use crate::transfer::Transfer;
 #[cfg(all(feature = "cuda", feature = "graph"))]
 use crate::utils::graph::{
@@ -200,6 +201,14 @@ pub enum Model {
 }
 
 impl Model {
+    pub(crate) fn uses_hybrid_mamba(&self) -> bool {
+        match self {
+            Model::Qwen3_5(_) | Model::Qwen3_5MoE(_) | Model::Qwen4(_) => true,
+            Model::Qwen3VL(m) => m.uses_hybrid_mamba_text_model(),
+            _ => false,
+        }
+    }
+
     /// Collect intermediate layer hiddens for DFlash2 prefill/decode context.
     pub fn forward_collecting_layers(
         &self,
@@ -210,7 +219,36 @@ impl Model {
         embeded_inputs: bool,
         target_layer_ids: &[usize],
     ) -> Result<(Tensor, Vec<Tensor>)> {
+        self.forward_collecting_layers_with_images(
+            input_ids,
+            positions,
+            kv_caches,
+            input_metadata,
+            embeded_inputs,
+            target_layer_ids,
+            None,
+        )
+    }
+
+    fn forward_collecting_layers_with_images(
+        &self,
+        input_ids: &Tensor,
+        positions: &Tensor,
+        kv_caches: Option<&Vec<(Tensor, Tensor)>>,
+        input_metadata: &InputMetadata,
+        embeded_inputs: bool,
+        target_layer_ids: &[usize],
+        images: Option<&crate::utils::image::ImageData>,
+    ) -> Result<(Tensor, Vec<Tensor>)> {
         match self {
+            Model::MuseGlimmer(m) => m.forward_collecting_layers(
+                input_ids,
+                positions,
+                kv_caches,
+                input_metadata,
+                target_layer_ids,
+                images,
+            ),
             Model::Qwen3_5(m) => m.forward_collecting_layers(
                 input_ids,
                 positions,
@@ -243,9 +281,7 @@ impl Model {
                 embeded_inputs,
                 target_layer_ids,
             ),
-            _ => candle_core::bail!(
-                "forward_collecting_layers only supported for Qwen3.5 / Qwen3.5 MoE / Qwen3-VL / Qwen4"
-            ),
+            _ => candle_core::bail!("target does not expose DFlash2 hidden states"),
         }
     }
 }
@@ -290,8 +326,8 @@ pub struct ModelRunner {
     is_first_rank: bool,
     pub(crate) warming_up: bool,
     pub(crate) model_type: ModelType,
-    /// MTP head for speculative decoding (Qwen3.5 only for now)
-    pub(crate) mtp_head: Option<Arc<Qwen3_5MtpHead>>,
+    /// Built-in Qwen MTP head for speculative decoding.
+    pub(crate) mtp_head: Option<MtpHead>,
     /// Number of speculative tokens to draft per step
     pub(crate) mtp_num_speculative: usize,
     /// Optional external DFlash2 drafter.
@@ -543,38 +579,49 @@ impl ModelRunner {
         );
 
         #[cfg(all(feature = "cuda", feature = "graph"))]
-        let mtp_wrapper = if uses_dflash || (uses_builtin_mtp && requested_num_speculative > 0) {
-            Some(crate::graph_wrapper!(
-                &model,
-                device,
-                {
-                    Qwen3 => EmbedInputs,
-                    Qwen3MoE => EmbedInputs,
-                    Qwen3_5 => EmbedInputs,
-                    Qwen3_5MoE => EmbedInputs,
-                Qwen4 => EmbedInputs,
-                    LLaMa => EmbedInputs,
-                    LLaMa4 => NoneArg,
-                    Phi4 => EmbedInputs,
-                    GLM4 => EmbedInputs,
-                    GLM4MoE => EmbedInputs,
-                    GLM4MoeLite => EmbedInputs,
-                    DeepSeek => EmbedInputs,
-                    DeepSeekV4 => EmbedInputs,
-                    GLM5 => EmbedInputs,
-                    Mistral3VL => NoneArg,
-                    Gemma3 => NoneArg,
-                    HyV4Flash => NoneArg,
-                    Neutrino2 => EmbedInputs,
-                    MuseGlimmer => NoneArg,
-                    Gemma4 => EmbedInputs,
-                    Qwen3VL => NoneArg,
-                    MiniMax => EmbedInputs,
-                }
-            ))
-        } else {
-            None
-        };
+        // Verification graphs require target-owned buffers for the requested taps.
+        let graph_taps = matches!(
+            &model,
+            Model::Qwen3_5(_)
+                | Model::Qwen3_5MoE(_)
+                | Model::Qwen4(_)
+                | Model::Qwen3VL(_)
+                | Model::MuseGlimmer(_)
+        );
+        #[cfg(all(feature = "cuda", feature = "graph"))]
+        let mtp_wrapper =
+            if (uses_dflash && graph_taps) || (uses_builtin_mtp && requested_num_speculative > 0) {
+                Some(crate::graph_wrapper!(
+                    &model,
+                    device,
+                    {
+                        Qwen3 => EmbedInputs,
+                        Qwen3MoE => EmbedInputs,
+                        Qwen3_5 => EmbedInputs,
+                        Qwen3_5MoE => EmbedInputs,
+                        Qwen4 => EmbedInputs,
+                        LLaMa => EmbedInputs,
+                        LLaMa4 => NoneArg,
+                        Phi4 => EmbedInputs,
+                        GLM4 => EmbedInputs,
+                        GLM4MoE => EmbedInputs,
+                        GLM4MoeLite => EmbedInputs,
+                        DeepSeek => EmbedInputs,
+                        DeepSeekV4 => EmbedInputs,
+                        GLM5 => EmbedInputs,
+                        Mistral3VL => NoneArg,
+                        Gemma3 => NoneArg,
+                        HyV4Flash => NoneArg,
+                        Neutrino2 => EmbedInputs,
+                        MuseGlimmer => NoneArg,
+                        Gemma4 => EmbedInputs,
+                        Qwen3VL => NoneArg,
+                        MiniMax => EmbedInputs,
+                    }
+                ))
+            } else {
+                None
+            };
 
         // Finish weight uploads and discard temporary dequantization and
         // conversion buffers before sizing KV from the remaining Metal memory.
@@ -646,11 +693,7 @@ impl ModelRunner {
             max_kv_cache_tokens: econfig.max_kv_cache_tokens,
         };
 
-        let is_hybrid_mamba_model = match &model {
-            Model::Qwen3_5(_) | Model::Qwen3_5MoE(_) | Model::Qwen4(_) => true,
-            Model::Qwen3VL(m) => m.uses_hybrid_mamba_text_model(),
-            _ => false,
-        };
+        let is_hybrid_mamba_model = model.uses_hybrid_mamba();
         let mamba_cache_capacity = if is_hybrid_mamba_model {
             econfig
                 .mamba_cache_capacity
@@ -879,20 +922,23 @@ impl ModelRunner {
                 } else if matches!(model, Model::DeepSeekV4(_)) {
                     (None, num_spec)
                 } else if builtin_mtp_enabled {
-                    match crate::models::qwen3_5_mtp::Qwen3_5MtpHead::new(
-                        vb,
-                        comm.clone(),
-                        config,
-                        dtype,
-                        is_rope_i,
-                        &device,
-                    ) {
+                    let head = match &model {
+                        Model::Qwen4(target) => {
+                            crate::models::qwen4::Qwen4MtpHead::new(target, vb, comm.clone())
+                                .map(|head| MtpHead::Qwen4(Arc::new(head)))
+                        }
+                        _ => {
+                            Qwen3_5MtpHead::new(vb, comm.clone(), config, dtype, is_rope_i, &device)
+                                .map(|head| MtpHead::Qwen35(Arc::new(head)))
+                        }
+                    };
+                    match head {
                         Ok(head) => {
                             crate::log_info!(
                                 "MTP head loaded: {} speculative tokens per step",
                                 num_spec
                             );
-                            (Some(Arc::new(head)), num_spec)
+                            (Some(head), num_spec)
                         }
                         Err(e) => {
                             crate::log_warn!("Failed to load MTP head: {}. MTP disabled.", e);
@@ -935,6 +981,9 @@ impl ModelRunner {
                     }
                     Model::Qwen3_5MoE(m) => {
                         m.preallocate_dflash_verify_buffers(layer_ids, verify_len)?
+                    }
+                    Model::MuseGlimmer(m) => {
+                        m.allocate_verify_taps(layer_ids, verify_len, config.hidden_size)?
                     }
                     Model::Qwen4(m) => m.allocate_verify_taps(layer_ids, verify_len)?,
                     Model::Qwen3VL(m) => {
@@ -1012,7 +1061,7 @@ impl ModelRunner {
         mtp_head: Arc<Qwen3_5MtpHead>,
         num_speculative: usize,
     ) -> Result<()> {
-        self.mtp_head = Some(mtp_head);
+        self.mtp_head = Some(MtpHead::Qwen35(mtp_head));
         self.mtp_num_speculative = num_speculative;
         crate::log_info!(
             "MTP initialized: {} speculative tokens per step",
@@ -1305,7 +1354,9 @@ impl ModelRunner {
             {
                 return false;
             }
-            if !self.device.is_metal() {
+            if !self.device.is_metal()
+                && !(is_prefill && matches!(self.model_type, ModelType::MuseGlimmer))
+            {
                 return true;
             }
             if is_prefill {
@@ -1328,13 +1379,14 @@ impl ModelRunner {
         });
         let logits = if let Some(drafter) = collect {
             let target_layer_ids = drafter.target_layer_ids();
-            let (logits, hidden_states) = self.model.forward_collecting_layers(
+            let (logits, hidden_states) = self.model.forward_collecting_layers_with_images(
                 &input_ids,
                 &positions,
                 kv_pairs,
                 &input_metadata,
                 false,
                 target_layer_ids,
+                images,
             )?;
             let projected = if skip > 0 {
                 let suffix = hidden_states
@@ -2278,9 +2330,15 @@ impl ModelRunner {
                 "{path}, {} MLP graphs captured",
                 if decode { CaptureScope::captured() } else { 0 }
             );
+            let allocated = self
+                .device
+                .as_metal_device()?
+                .device()
+                .current_allocated_size();
             crate::log_info!(
-                "Metal warmup complete ({path}, {:.2}s)",
-                start.elapsed().as_secs_f32()
+                "Metal warmup complete ({path}, {:.2}s), {:.2} GB allocated including weights and KV cache",
+                start.elapsed().as_secs_f32(),
+                allocated as f64 / 1e9
             );
         }
         Ok(())
@@ -2294,11 +2352,13 @@ impl ModelRunner {
         }
         let kv_cache_lock = self.gpu_kv_cache.lock().unwrap();
         let kv_pairs = kv_cache_lock.as_pairs();
-        if self.dflash_drafter.is_none() || !matches!(self.model_type, ModelType::Qwen4) {
+        if self.dflash_drafter.is_none()
+            || !matches!(self.model_type, ModelType::Qwen4 | ModelType::MuseGlimmer)
+        {
             self.decode_capturer.capture(&self.device, kv_pairs)?;
         }
 
-        self.capture_qwen4_draft()?;
+        self.capture_dflash_draft()?;
         if self.mtp_num_speculative > 0 {
             // self.decode_capturer.model.sync()?;
             if let Some(mtp_cap) = &mut self.mtp_capturer {

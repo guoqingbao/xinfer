@@ -26,6 +26,28 @@ use crate::utils::config::{Config, EngineConfig};
 use candle_core::{DType, Device, Result, Tensor};
 use std::fmt;
 
+// Metal's working-set recommendation does not account for other apps.
+// In disk mode constrain KV growth by both limits and allow room for I/O,
+// activations, and the OS even when the user raises the cache fraction.
+#[cfg(feature = "metal")]
+fn metal_available_bytes(system: u64, working_set: u64, disk_cache: bool) -> u64 {
+    if disk_cache {
+        working_set.min(system.saturating_sub(1 << 30))
+    } else {
+        working_set.max(system)
+    }
+}
+
+#[cfg(all(test, feature = "metal"))]
+#[test]
+fn disk_cache_limits_kv_to_remaining_unified_memory() {
+    let gib = 1 << 30;
+    assert_eq!(metal_available_bytes(gib / 2, 8 * gib, true), 0);
+    assert_eq!(metal_available_bytes(3 * gib, 8 * gib, true), 2 * gib);
+    assert_eq!(metal_available_bytes(8 * gib, 2 * gib, true), 2 * gib);
+    assert_eq!(metal_available_bytes(3 * gib, 8 * gib, false), 8 * gib);
+}
+
 /// Reserved memory constants - used for post-allocation warnings
 const CUDA_RESERVED_BYTES: u64 = 512 * 1024 * 1024; // 512 MB recommended minimum remaining memory
 /// Minimum activation reserve when model-aware computation yields a very small value.
@@ -197,6 +219,7 @@ pub struct KVCacheAllocator {
     /// Number of layers that need KV cache (excludes GDN/Mamba layers)
     num_kv_layers: usize,
     neutrino2: bool,
+    cuda_q8: bool,
     qsa_bytes_per_block: usize,
     qsa_fixed_bytes: u64,
     qsa_bytes_per_token: u64,
@@ -267,7 +290,8 @@ fn uses_flashinfer(config: &Config, world: usize, cache: KvCacheDtype, is_mla: b
         .and_then(|v| v.first())
         .map(String::as_str)
         .unwrap_or("");
-    if cache.is_turboquant()
+    if cache == KvCacheDtype::Q8_0
+        || cache.is_turboquant()
         || matches!(
             arch,
             "Gemma3ForConditionalGeneration"
@@ -701,6 +725,13 @@ impl KVCacheAllocator {
             num_hidden_layers: config.num_hidden_layers,
             num_kv_layers,
             neutrino2,
+            cuda_q8: if qsa_bytes_per_block > 0 {
+                dtype == DType::BF16
+                    && head_dim == 256
+                    && config.num_attention_heads == 8 * config.num_key_value_heads
+            } else {
+                econfig.weight_file.is_some() && matches!(dtype, DType::BF16 | DType::F16)
+            },
             qsa_bytes_per_block,
             qsa_fixed_bytes,
             qsa_bytes_per_token,
@@ -1369,21 +1400,7 @@ impl KVCacheAllocator {
     /// Query available GPU memory for a single device (non-CUDA platforms)
     #[cfg(not(feature = "cuda"))]
     pub fn get_rank_available_memory(&self, _device_id: usize) -> Result<u64> {
-        use sysinfo::System;
-
-        let mut sys = System::new_all();
-        sys.refresh_all();
-
-        #[cfg(feature = "metal")]
-        let avail_mem = {
-            let device = metal::Device::system_default().expect("No Metal device found");
-            let max_mem = device.recommended_max_working_set_size();
-            let alloc_mem = device.current_allocated_size();
-            std::cmp::max(max_mem.saturating_sub(alloc_mem), sys.available_memory())
-        };
-
-        #[cfg(not(feature = "metal"))]
-        let avail_mem = sys.available_memory();
+        let avail_mem = self.get_rank_free_memory(_device_id)?;
 
         // Apply kv_fraction only - reserved memory check is done post-allocation
         let usable = (avail_mem as f64 * self.kv_fraction) as u64;
@@ -1411,7 +1428,11 @@ impl KVCacheAllocator {
             let device = metal::Device::system_default().expect("No Metal device found");
             let max_mem = device.recommended_max_working_set_size();
             let alloc_mem = device.current_allocated_size();
-            std::cmp::max(max_mem.saturating_sub(alloc_mem), sys.available_memory())
+            metal_available_bytes(
+                sys.available_memory(),
+                max_mem.saturating_sub(alloc_mem),
+                crate::models::layers::moe_offload::disk::requested(),
+            )
         };
 
         #[cfg(not(feature = "metal"))]
@@ -1660,7 +1681,19 @@ impl KVCacheAllocator {
 
     /// Keep the Agent's cache controls in sync with the allocation checks.
     pub(crate) fn supports_q8_0(&self, device: &Device, pd: bool) -> bool {
-        (device.is_metal() || (self.neutrino2 && device.is_cuda()))
+        #[cfg(feature = "cuda")]
+        let cuda = device.is_cuda()
+            && (self.neutrino2
+                || (self.cuda_q8
+                    && device
+                        .as_cuda_device()
+                        .ok()
+                        .and_then(|d| attention_rs::cuda_utils::sm_version(d))
+                        .unwrap_or(0)
+                        >= 80));
+        #[cfg(not(feature = "cuda"))]
+        let cuda = false;
+        (device.is_metal() || cuda)
             && self.kv_backend.is_flash()
             && !pd
             && self.num_kv_layers > 0
@@ -1724,7 +1757,7 @@ impl KVCacheAllocator {
 
         let q8 = self.kvcache_dtype == crate::utils::config::KvCacheDtype::Q8_0;
         if q8 && !self.supports_q8_0(device, pd_config.is_some()) {
-            candle_core::bail!("Q8_0 KV requires CUDA Neutrino2 or local Metal flash attention with head dimensions divisible by 32 up to 256");
+            candle_core::bail!("Q8_0 KV requires CUDA Neutrino2, local SM80+ GGUF (BF16 8:1 GQA for Qwen4), or Metal flash attention with head dimensions divisible by 32 up to 256");
         }
         let cache_dtype = if self.kvcache_dtype.is_fp8_keys() || q8 {
             DType::U8

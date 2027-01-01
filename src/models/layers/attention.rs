@@ -587,13 +587,15 @@ impl Attention {
                 dtype,
             )?;
             if is_qvar_builder {
-                Self::try_pack_gguf_qkv(&q_proj, &k_proj, &v_proj, dtype).unwrap_or(
+                if let Some(packed) = Self::try_pack_gguf_qkv(&q_proj, &k_proj, &v_proj, dtype) {
+                    packed
+                } else {
                     QkvProjection::Separate {
-                        q_proj,
-                        k_proj,
-                        v_proj,
-                    },
-                )
+                        q_proj: q_proj.with_verify_tiles()?,
+                        k_proj: k_proj.with_verify_tiles()?,
+                        v_proj: v_proj.with_verify_tiles()?,
+                    }
+                }
             } else {
                 QkvProjection::Separate {
                     q_proj,

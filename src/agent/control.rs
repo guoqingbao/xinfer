@@ -787,6 +787,29 @@ fn release_runners(engine: &RwLock<LLMEngine>) {
     }
 }
 
+// Hold the job table through submission so a decision cannot race Stop.
+// An approved tool may still display "approval" until its task resumes, but
+// approve() takes the sender before handing the decision to the task.
+fn submit_change(
+    action: &Action,
+    jobs: &HashMap<String, Job>,
+    submit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        jobs.values().all(|job| job.approval.is_some()),
+        "An agent turn or Git operation is running. Wait for it to finish or stop the turn."
+    );
+    ensure!(
+        jobs.is_empty() || matches!(action, Action::Stop),
+        "An agent is waiting for approval. Resolve the approval or stop the turn first."
+    );
+    submit()?;
+    for job in jobs.values() {
+        job.stop.cancel();
+    }
+    Ok(())
+}
+
 pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> Reply {
     ensure!(
         req.confirmed && req.instance == app.instance,
@@ -840,31 +863,32 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
         _ => return Err(anyhow::anyhow!("Unknown action").into()),
     };
     let message = serde_json::to_string(&action)?;
-    {
-        let jobs = app.jobs.lock();
+    submit_change(&action, &app.jobs.lock(), || {
         let mut admission = app.rec.requests.lock();
         ensure!(
-            jobs.is_empty()
-                && *admission == Some(0)
-                && app.engine.try_read().is_some_and(|e| {
-                    e.agent_snapshot()["active"]
-                        .as_array()
-                        .is_some_and(Vec::is_empty)
-                }),
-            "Wait for active requests and agent sessions to finish"
+            *admission == Some(0),
+            "An API request is still in progress. Try again when it finishes."
+        );
+        ensure!(
+            app.engine
+                .try_read()
+                .context("Engine busy, try again")?
+                .is_idle(),
+            "Wait for inference to finish before changing the server."
         );
         ensure!(
             !app.control.closing.swap(true, Ordering::AcqRel),
             "Already shutting down"
         );
         *admission = None;
-    }
-    #[cfg(unix)]
-    if let Err(e) = unix::send(&message) {
-        *app.rec.requests.lock() = Some(0);
-        app.control.closing.store(false, Ordering::Release);
-        return Err(e.into());
-    }
+        #[cfg(unix)]
+        if let Err(e) = unix::send(&message) {
+            *admission = Some(0);
+            app.control.closing.store(false, Ordering::Release);
+            return Err(e);
+        }
+        Ok(())
+    })?;
     app.rec.log("system", format!("Server {}", req.action));
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(550)).await;
@@ -876,6 +900,31 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
         std::process::exit(0);
     });
     Ok(Json(json!({"accepted":true})))
+}
+
+#[test]
+fn stop_cancels_only_pending_approvals_after_successful_submission() {
+    let pending = || Job {
+        steer: tokio::sync::mpsc::channel(1).0,
+        status: "approval".into(),
+        compacting_tokens: None,
+        partial: String::new(),
+        decode: None,
+        stop: CancellationToken::new(),
+        approval: Some(("ticket".into(), oneshot::channel().0)),
+    };
+    let mut jobs = HashMap::from([("one".into(), pending()), ("two".into(), pending())]);
+    assert!(submit_change(&Action::Restart, &jobs, || panic!()).is_err());
+    assert!(submit_change(&Action::Stop, &jobs, || anyhow::bail!("busy")).is_err());
+    // A decision was delivered but the tool has not updated its status yet.
+    jobs.get_mut("two").unwrap().approval.take();
+    assert!(submit_change(&Action::Stop, &jobs, || panic!()).is_err());
+    assert!(jobs.values().all(|job| !job.stop.is_cancelled()));
+    jobs.insert("two".into(), pending());
+    submit_change(&Action::Stop, &jobs, || Ok(())).unwrap();
+    assert!(jobs.values().all(|job| job.stop.is_cancelled()));
+    jobs.clear();
+    submit_change(&Action::Restart, &jobs, || Ok(())).unwrap();
 }
 
 #[test]

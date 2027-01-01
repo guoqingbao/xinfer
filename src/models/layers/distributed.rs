@@ -57,6 +57,11 @@ pub struct TensorParallelColumnLinear {
 }
 
 impl TensorParallelColumnLinear {
+    pub(crate) fn with_verify_tiles(mut self) -> Result<Self> {
+        self.linear = self.linear.with_verify_tiles()?;
+        Ok(self)
+    }
+
     pub fn new(linear: Linear) -> Self {
         Self { linear }
     }
@@ -133,7 +138,7 @@ fn is_iq_gguf_dtype(dtype: GgmlDType) -> bool {
 }
 
 fn keep_restored_gguf_dense(dtype: GgmlDType) -> bool {
-    is_dense_gguf_dtype(dtype) || is_iq_gguf_dtype(dtype)
+    is_dense_gguf_dtype(dtype) || is_iq_gguf_dtype(dtype) || dtype.is_extended_gguf()
 }
 
 /// Materialize a small GGUF projection once in the activation dtype. This
@@ -1511,6 +1516,11 @@ impl TensorParallelRowLinear {
 }
 
 impl ReplicatedLinear {
+    pub(crate) fn with_verify_tiles(mut self) -> Result<Self> {
+        self.linear = self.linear.with_verify_tiles()?;
+        Ok(self)
+    }
+
     pub fn from(linear: Linear) -> Result<Self> {
         Ok(Self { linear })
     }
@@ -1736,6 +1746,11 @@ fn pad_vocab_size(vocab_size: usize, world_size: usize) -> usize {
 }
 
 impl VocabParallelLinear {
+    pub(crate) fn with_verify_tiles(mut self) -> Result<Self> {
+        self.linear = self.linear.with_verify_tiles()?;
+        Ok(self)
+    }
+
     /// Share tied weights directly on a single device. For tensor parallelism
     /// use the existing vocabulary sharding and padding rules.
     pub(crate) fn load_head(

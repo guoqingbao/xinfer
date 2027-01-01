@@ -415,9 +415,24 @@ pub fn default_prefill_chunk_size() -> usize {
 }
 
 pub fn normalize_prefill_chunk_size(size: usize) -> usize {
+    // Preserve explicit small Metal chunks through CLI and restart normalization.
+    #[cfg(feature = "metal")]
+    if matches!(size, 256 | 512) {
+        return size;
+    }
     let rounded = (size.saturating_add(MIN_PREFILL_CHUNK_SIZE / 2) / MIN_PREFILL_CHUNK_SIZE)
         * MIN_PREFILL_CHUNK_SIZE;
     rounded.clamp(MIN_PREFILL_CHUNK_SIZE, MAX_PREFILL_CHUNK_SIZE)
+}
+
+#[cfg(feature = "metal")]
+fn metal_prefill_chunk_size(size: usize) -> usize {
+    // Small chunks are exact. Keep the existing 1K floor for larger base sizes.
+    if matches!(size, 256 | 512) {
+        size
+    } else {
+        normalize_prefill_chunk_size((size / 2).max(MIN_PREFILL_CHUNK_SIZE))
+    }
 }
 
 /// Adapters are resident for the lifetime of the engine unless an operator
@@ -671,7 +686,7 @@ impl EngineConfig {
     pub fn effective_prefill_chunk_size(&self) -> usize {
         #[cfg(feature = "metal")]
         {
-            normalize_prefill_chunk_size(self.prefill_chunk_size / 2)
+            metal_prefill_chunk_size(self.prefill_chunk_size)
         }
         #[cfg(not(feature = "metal"))]
         {
@@ -1679,6 +1694,22 @@ impl std::fmt::Display for ReasoningEffort {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_prefill_preserves_small_chunks_and_existing_defaults() {
+        for (base, expected) in [
+            (256, 256),
+            (512, 512),
+            (1024, 1024),
+            (2048, 1024),
+            (8192, 4096),
+        ] {
+            let normalized = normalize_prefill_chunk_size(base);
+            assert_eq!(normalize_prefill_chunk_size(normalized), normalized);
+            assert_eq!(metal_prefill_chunk_size(normalized), expected);
+        }
+    }
 
     #[test]
     fn test_match_ignore_literal_exact() {

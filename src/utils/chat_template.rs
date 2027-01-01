@@ -460,6 +460,14 @@ impl ChatTemplate {
         } else {
             effort
         };
+        // Muse chooses a recipient after the assistant header. Its template
+        // ignores enable_thinking. Select the public reply only when there
+        // are no tools that the model could address instead.
+        let direct_muse_reply = !self.enable_thinking
+            && add_generation_prompt
+            && tools.is_empty()
+            && template.contains("render_valid_recipients")
+            && template.contains("<|start|>assistant to=");
         let mut template = template.replace("[::-1]", "|reverse");
         if template.find("{{ meta }}").is_some() {
             template = template.replace("{%- set meta = message.get(\"metadata\", \"\") %}", "");
@@ -500,6 +508,9 @@ impl ChatTemplate {
             .map_err(ApplyChatTemplateError::RenderTemplateError)?;
         for (key, marker) in restore {
             rendered = rendered.replace(&key, marker);
+        }
+        if direct_muse_reply && rendered.ends_with("<|start|>assistant") {
+            rendered.push_str(" to=user<|message|>");
         }
         Ok(rendered)
     }
@@ -684,6 +695,30 @@ You are MiniMax.
             true,
             enable_thinking,
         )
+    }
+
+    #[test]
+    fn muse_direct_reply_only_prefills_the_generation_header() {
+        let source = "{# render_valid_recipients <|start|>assistant to= #}prompt{% if add_generation_prompt %}<|start|>assistant{% endif %}";
+        let direct = build_template(source, false);
+        assert_eq!(
+            direct.apply_chat_template(&vec![], false).unwrap(),
+            "prompt<|start|>assistant to=user<|message|>"
+        );
+        assert_eq!(
+            direct.render_chat_template(&vec![], false, false).unwrap(),
+            "prompt"
+        );
+        let tools = vec![crate::tools::function_tool("lookup", "Look up entries").build()];
+        assert_eq!(
+            direct.apply_chat_template(&tools, false).unwrap(),
+            "prompt<|start|>assistant"
+        );
+        let thinking = build_template(source, true);
+        assert_eq!(
+            thinking.apply_chat_template(&vec![], false).unwrap(),
+            "prompt<|start|>assistant"
+        );
     }
 
     #[test]

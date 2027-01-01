@@ -796,11 +796,12 @@ pub struct Args {
     #[arg(long, value_name = "FILE")]
     pub mmproj: Option<String>,
 
-    /// DeepSeek V4.1 Engram GGUF filename, local path or checkpoint directory.
+    /// Qwen4 n-gram GGUF or DeepSeek V4.1 Engram file or checkpoint directory.
     #[arg(long, value_name = "PATH")]
     pub ngram: Option<String>,
 
-    /// Engram host MiB (default 20% of available RAM, -1 preloads all, 0 disables caching).
+    /// Packed n-gram cache in MiB (0 disables). DeepSeek defaults to 20% of available RAM
+    /// and accepts -1 to preload. Mapped Qwen4 GGUF on Metal defaults to 32 MiB.
     #[arg(long, value_name = "MIB", allow_negative_numbers = true, value_parser = clap::value_parser!(i64).range(-1..))]
     pub ngram_cache_mib: Option<i64>,
 
@@ -903,7 +904,7 @@ pub struct Args {
     #[arg(long, visible_alias = "p")]
     pub port: Option<usize>,
 
-    #[arg(long, default_value = None, help = "KV cache dtype: auto (default, uses model dtype), fp8, turbo8, turbo4, turbo3, nvfp4, q8_0 (Metal or CUDA Neutrino2)")]
+    #[arg(long, default_value = None, help = "KV cache dtype: auto (default, uses model dtype), fp8, turbo8, turbo4, turbo3, nvfp4, q8_0 (Metal, CUDA Neutrino2 or SM80+ GGUF)")]
     pub kvcache_dtype: Option<String>,
 
     // After model loading, the percentage of the remaining gpu memory for kvcache
@@ -971,7 +972,7 @@ pub struct Args {
     pub disable_cuda_graph: bool,
 
     /// Base prefill chunk size in tokens. Rounded to 1k, clamped to 1k..32k.
-    /// Metal uses half of this value after rounding.
+    /// Metal halves the base with a 1k minimum, or accepts 256 and 512 as exact sizes.
     #[arg(long, default_value_t = crate::utils::config::DEFAULT_PREFILL_CHUNK_SIZE)]
     pub prefill_chunk_size: usize,
 
@@ -1110,7 +1111,10 @@ pub(crate) fn prepare_server_model(
         *model_id = None;
     }
     *weight_file = Some(selected.primary.to_string_lossy().into_owned());
-    *weight_path = selected.engram.map(|p| p.to_string_lossy().into_owned());
+    *weight_path = selected
+        .engram
+        .filter(|_| selected.paths.deepseek_engram.is_some())
+        .map(|p| p.to_string_lossy().into_owned());
     if let Some(path) = selected.draft {
         *draft_model = Some(path.to_string_lossy().into_owned());
     }

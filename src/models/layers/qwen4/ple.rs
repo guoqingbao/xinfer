@@ -26,6 +26,8 @@
 //! a stable device input; projections, gating, and the dilated convolution
 //! then run inside the graph.
 
+#[cfg(feature = "metal")]
+use crate::models::layers::row_cache::PackedRows;
 use attention_rs::InputMetadata;
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Linear, Module};
@@ -172,6 +174,7 @@ fn make_vocab_layout(
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum PleTableDtype {
     Iq4Nl,
+    Q8_0,
     F8E4M3,
     BF16,
     F16,
@@ -192,6 +195,7 @@ impl PleTableDtype {
     fn row_bytes(self, width: usize) -> usize {
         match self {
             Self::Iq4Nl => width / 32 * 18,
+            Self::Q8_0 => width / 32 * 34,
             Self::F8E4M3 => width,
             Self::BF16 | Self::F16 => width * 2,
             Self::F32 => width * 4,
@@ -238,6 +242,8 @@ impl PleShardData {
 }
 
 struct PleTable {
+    #[cfg(feature = "metal")]
+    packed: PackedRows,
     shards: Vec<Option<PleShard>>,
     shard_rows: usize,
     head_dim: usize,
@@ -427,6 +433,8 @@ impl PleTable {
             candle_core::bail!("FP8 PLE table is missing its global ngram_embedding.weight_scale");
         }
         Ok(Self {
+            #[cfg(feature = "metal")]
+            packed: PackedRows::Uncached,
             shards,
             shard_rows,
             head_dim,
@@ -455,6 +463,17 @@ impl PleTable {
         let start = shard.data_offset + row * self.dtype.row_bytes(n);
         let bytes = shard.data.as_slice();
         match self.dtype {
+            PleTableDtype::Q8_0 => {
+                let data = bytes
+                    .get(start..start + self.dtype.row_bytes(n))
+                    .ok_or_else(|| candle_core::Error::Msg("Truncated Q8_0 PLE row".into()))?;
+                for (block, values) in data.chunks_exact(34).zip(dst.chunks_exact_mut(32)) {
+                    let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+                    for (value, &q) in values.iter_mut().zip(&block[2..]) {
+                        *value = d * q as i8 as f32;
+                    }
+                }
+            }
             PleTableDtype::Iq4Nl => {
                 // Each IQ4_NL block has an f16 scale followed by 16 bytes
                 // containing the low and high halves of a 32-element row block.
@@ -524,6 +543,44 @@ impl PleTable {
         Ok(())
     }
 
+    fn embedding(&self, ids: &[i64], device: &Device, dtype: DType) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if device.is_metal() && self.shards.len() == 1 && self.dtype != PleTableDtype::F8E4M3 {
+            use candle_core::quantized::GgmlDType;
+            let format = match self.dtype {
+                PleTableDtype::Q8_0 => GgmlDType::Q8_0,
+                PleTableDtype::Iq4Nl => GgmlDType::IQ4_NL,
+                PleTableDtype::BF16 => GgmlDType::BF16,
+                PleTableDtype::F16 => GgmlDType::F16,
+                PleTableDtype::F32 => GgmlDType::F32,
+                PleTableDtype::F8E4M3 => unreachable!(),
+            };
+            let shard = self.shards[0]
+                .as_ref()
+                .ok_or_else(|| candle_core::Error::Msg("Missing PLE table".into()))?;
+            let stride = self.dtype.row_bytes(self.head_dim);
+            let bytes = shard
+                .data
+                .as_slice()
+                .get(shard.data_offset..)
+                .and_then(|b| b.get(..shard.rows.checked_mul(stride)?))
+                .ok_or_else(|| candle_core::Error::Msg("Truncated PLE table".into()))?;
+            return attention_rs::gguf_embedding::from_host_rows(
+                (ids.len(), self.head_dim),
+                format,
+                dtype,
+                device,
+                |dst| {
+                    self.packed
+                        .gather(bytes, ids, dst, stride, self.ram_bytes == 0)
+                },
+            );
+        }
+        Tensor::from_vec(self.gather(ids)?, (ids.len(), self.head_dim), &Device::Cpu)?
+            .to_device(device)?
+            .to_dtype(dtype)
+    }
+
     /// Gather rows → flat f32 vec of `row_ids.len() * head_dim`.
     fn gather(&self, row_ids: &[i64]) -> Result<Vec<f32>> {
         let mut out = vec![0f32; row_ids.len() * self.head_dim];
@@ -532,20 +589,9 @@ impl PleTable {
             // randomly addressed rows. Parallelize once there is enough work
             // to overlap cold host-page misses (notably for mmap-backed model
             // tables on network or slower storage).
-            let err = std::sync::Mutex::new(None);
             out.par_chunks_mut(self.head_dim)
                 .zip(row_ids.par_iter())
-                .for_each(|(dst, &id)| {
-                    if err.lock().unwrap().is_some() {
-                        return;
-                    }
-                    if let Err(e) = self.read_row(id as usize, dst) {
-                        *err.lock().unwrap() = Some(e);
-                    }
-                });
-            if let Some(e) = err.into_inner().unwrap() {
-                return Err(e);
-            }
+                .try_for_each(|(dst, &id)| self.read_row(id as usize, dst))?;
         } else {
             for (dst, &id) in out.chunks_mut(self.head_dim).zip(row_ids.iter()) {
                 self.read_row(id as usize, dst)?;
@@ -675,9 +721,9 @@ pub struct Qwen4Ple {
 }
 
 impl Qwen4Ple {
-    fn ram_backed() -> Result<bool> {
+    fn ram_backed(disk: bool) -> Result<bool> {
         let ple_storage = std::env::var("XINFER_QWEN4_PLE_STORAGE")
-            .unwrap_or_else(|_| "ram".to_string())
+            .unwrap_or_else(|_| if disk { "mmap" } else { "ram" }.to_string())
             .to_ascii_lowercase();
         match ple_storage.as_str() {
             "mmap" => Ok(false),
@@ -799,7 +845,7 @@ impl Qwen4Ple {
         let weight_files = vb.weight_paths().ok_or_else(|| {
             candle_core::Error::wrap("PLE requires safetensors weight file paths".to_string())
         })?;
-        let ram_backed = Self::ram_backed()?;
+        let ram_backed = Self::ram_backed(false)?;
         if ram_backed {
             crate::log_info!(
                 "Loading Qwen4 PLE table into CPU RAM from safetensors; this checkpoint's FP8 table is about 20.5 GB"
@@ -893,6 +939,7 @@ impl Qwen4Ple {
         let (data, kind, rows, head_dim) = vb.mmap_root_matrix("per_layer_token_embd.weight")?;
         let table_dtype = match kind {
             GgmlDType::IQ4_NL => PleTableDtype::Iq4Nl,
+            GgmlDType::Q8_0 => PleTableDtype::Q8_0,
             GgmlDType::BF16 => PleTableDtype::BF16,
             GgmlDType::F16 => PleTableDtype::F16,
             GgmlDType::F32 => PleTableDtype::F32,
@@ -909,7 +956,11 @@ impl Qwen4Ple {
         {
             candle_core::bail!("Invalid Qwen4 GGUF PLE hash layout for table [{rows}, {head_dim}]");
         }
-        let (data, ram_bytes) = if Self::ram_backed()? {
+        #[cfg(feature = "metal")]
+        let disk = device.is_metal() && crate::models::layers::moe_offload::disk::requested();
+        #[cfg(not(feature = "metal"))]
+        let disk = false;
+        let (data, ram_bytes) = if Self::ram_backed(disk)? {
             let start = std::time::Instant::now();
             let len = data.len();
             crate::log_info!(
@@ -923,6 +974,10 @@ impl Qwen4Ple {
             );
             (PleShardData::Ram(Arc::new(bytes)), len)
         } else {
+            crate::log_info!(
+                "Qwen4 GGUF PLE: mapping {:.2} GiB of {kind:?} weights for on-demand row lookup",
+                data.len() as f64 / (1u64 << 30) as f64
+            );
             // Hash lookups are scattered. Avoid reading large, unrelated ranges
             // for every page fault, particularly on network filesystems.
             #[cfg(unix)]
@@ -932,6 +987,33 @@ impl Qwen4Ple {
             (PleShardData::Mmap(Arc::new(data)), 0)
         };
         let table = PleTable {
+            #[cfg(feature = "metal")]
+            packed: if ram_bytes == 0 && device.is_metal() {
+                let mib = std::env::var("XINFER_V4_NGRAM_CACHE_MIB")
+                    .ok()
+                    .map(|s| s.parse::<i64>())
+                    .transpose()
+                    .map_err(candle_core::Error::wrap)?
+                    .unwrap_or(32);
+                if mib < 0 {
+                    candle_core::bail!("For mapped Qwen4 tables use a nonnegative --ngram-cache-mib or XINFER_QWEN4_PLE_STORAGE=ram");
+                }
+                let budget = (mib as usize)
+                    .checked_mul(1 << 20)
+                    .ok_or_else(|| candle_core::Error::Msg("N-gram cache budget overflow".into()))?
+                    .min(data.as_slice().len());
+                let cache = PackedRows::new(table_dtype.row_bytes(head_dim), budget)
+                    .map_err(candle_core::Error::msg)?;
+                if !matches!(cache, PackedRows::Uncached) {
+                    crate::log_info!(
+                        "Qwen4 PLE packed row cache: up to {} MiB allocated on demand",
+                        budget >> 20
+                    );
+                }
+                cache
+            } else {
+                PackedRows::Uncached
+            },
             shards: vec![Some(PleShard {
                 data,
                 data_offset: 0,
@@ -1093,7 +1175,7 @@ impl Qwen4Ple {
         slots: &[usize],
         req_lens: &[usize],
         verify: bool,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<Tensor> {
         let num_tokens = ids.len();
         if positions.len() != num_tokens
             || req_lens.len() != slots.len()
@@ -1154,7 +1236,10 @@ impl Qwen4Ple {
             }
             offset += len;
         }
-        self.table.gather(&row_ids)
+        drop(st);
+        self.table
+            .embedding(&row_ids, &self.device, self.dtype)?
+            .reshape((num_tokens, self.embed_dim))
     }
 
     /// Prepare the host lookup before replaying the decode graph. The graph
@@ -1184,11 +1269,9 @@ impl Qwen4Ple {
         let ids = input_ids.iter().map(|&id| id as i64).collect::<Vec<_>>();
         let req_lens = vec![1; input_ids.len()];
         let embedding = self.prepare_embedding_rows(&ids, positions, slots, &req_lens, false)?;
-        let host = Tensor::from_vec(embedding, (input_ids.len(), self.embed_dim), &Device::Cpu)?;
-        let device = host.to_device(&self.device)?.to_dtype(self.dtype)?;
         self.graph_embedding
             .narrow(0, 0, input_ids.len())?
-            .copy_(&device, 0)?;
+            .copy_(&embedding, 0)?;
         Ok(())
     }
 
@@ -1201,10 +1284,7 @@ impl Qwen4Ple {
     ) -> Result<()> {
         let ids = tokens.iter().map(|&id| i64::from(id)).collect::<Vec<_>>();
         let pos = (start as i64..(start + ids.len()) as i64).collect::<Vec<_>>();
-        let rows = self.prepare_embedding_rows(&ids, &pos, &[slot], &[ids.len()], true)?;
-        let emb = Tensor::from_vec(rows, (ids.len(), self.embed_dim), &Device::Cpu)?
-            .to_device(&self.device)?
-            .to_dtype(self.dtype)?;
+        let emb = self.prepare_embedding_rows(&ids, &pos, &[slot], &[ids.len()], true)?;
         self.graph_embedding
             .narrow(0, 0, ids.len())?
             .copy_(&emb, 0)?;
@@ -1265,6 +1345,16 @@ impl Qwen4Ple {
         let h = self.hidden_size;
         let key = key.reshape((t, hc, h))?;
         let query = hidden.reshape((t, hc, h))?;
+
+        if let Some(outputs) = attention_rs::qwen4::try_ple_gate(
+            &key,
+            value,
+            &query,
+            [&self.norm_key_w, &self.norm_query_w, &self.norm_conv_w],
+            self.rms_norm_eps as f32,
+        )? {
+            return Ok(outputs);
+        }
 
         let k_n = self.grouped_norm(&key, &self.norm_key_w)?;
         let q_n = self.grouped_norm(&query, &self.norm_query_w)?;
@@ -1346,27 +1436,35 @@ impl Qwen4Ple {
             } else if let Some(history) = st.verify.get_mut(&slot) {
                 history.conv = Some(xfull.clone());
             }
-            let xfull = xfull.to_dtype(DType::F32)?;
-            let mut acc: Option<Tensor> = None;
-            for kk in 0..k {
-                let tap = xfull.narrow(0, kk * dil, len)?; // [L, C]
-                let w = self.conv_weight.narrow(1, kk, 1)?.reshape((c,))?; // [C]
-                let term = tap.broadcast_mul(&w)?;
-                acc = Some(match acc {
-                    None => term,
-                    Some(a) => (a + term)?,
-                });
-            }
-            let acc = acc.expect("PLE conv kernel size must be >= 1");
-            // Reference rounds the accumulator to model dtype before SiLU.
-            let conv = acc.to_dtype(self.dtype)?.to_dtype(DType::F32)?;
-            let y = (conv.clone() * candle_nn::ops::sigmoid(&conv)?)?.to_dtype(self.dtype)?;
-            outs.push(y);
+            let reference = || -> Result<Tensor> {
+                let xfull = xfull.to_dtype(DType::F32)?;
+                let mut acc: Option<Tensor> = None;
+                for kk in 0..k {
+                    let tap = xfull.narrow(0, kk * dil, len)?; // [L, C]
+                    let w = self.conv_weight.narrow(1, kk, 1)?.reshape((c,))?; // [C]
+                    let term = tap.broadcast_mul(&w)?;
+                    acc = Some(match acc {
+                        None => term,
+                        Some(a) => (a + term)?,
+                    });
+                }
+                let acc = acc.expect("PLE conv kernel size must be >= 1");
+                // Reference rounds the accumulator to model dtype before SiLU.
+                let conv = acc.to_dtype(self.dtype)?.to_dtype(DType::F32)?;
+                let y = (conv.clone() * candle_nn::ops::sigmoid(&conv)?)?.to_dtype(self.dtype)?;
+                Ok(y)
+            };
+            let fused =
+                attention_rs::qwen4::try_ple_short_conv(&xfull, &self.conv_weight, len, dil)?;
+            outs.push(match fused {
+                Some(y) => y,
+                None => reference()?,
+            });
             if graph_slots.is_some() {
                 continue;
             }
             // Write back the last state_len inputs as the new state.
-            let new_state = xfull.narrow(0, len, state_len)?.to_dtype(self.dtype)?;
+            let new_state = xfull.narrow(0, len, state_len)?;
             // copy_ reads the destination layout from the source. Restrict
             // the copy to one slot and materialize any offset in the input.
             st.conv_state.narrow(0, 0, 1)?.copy_(
@@ -1383,21 +1481,13 @@ impl Qwen4Ple {
             .state
             .lock()
             .map_err(|e| candle_core::Error::wrap(format!("PLE state lock poisoned: {e}")))?;
-        #[cfg(any(feature = "cuda", feature = "metal"))]
-        {
-            return attention_rs::qwen4::ple_conv_update_slots(
-                conv_input,
-                &self.conv_weight,
-                &mut st.conv_state,
-                slots,
-                self.dilation,
-            );
-        }
-        #[cfg(not(any(feature = "cuda", feature = "metal")))]
-        {
-            let _ = (conv_input, slots, &mut st);
-            candle_core::bail!("Qwen4 PLE decode convolution requires CUDA or Metal")
-        }
+        attention_rs::qwen4::ple_conv_update_slots(
+            conv_input,
+            &self.conv_weight,
+            &mut st.conv_state,
+            slots,
+            self.dilation,
+        )
     }
 
     fn forward_from_embedding(
@@ -1570,9 +1660,6 @@ impl Qwen4Ple {
             input_metadata.is_mtp_verify,
         )?;
 
-        let emb = Tensor::from_vec(emb, (num_tokens, self.embed_dim), &Device::Cpu)?
-            .to_device(&self.device)?
-            .to_dtype(self.dtype)?;
         self.forward_from_embedding(
             xs,
             &emb,
@@ -1680,12 +1767,75 @@ mod tests {
     }
 
     #[test]
+    fn q8_0_gather_reads_signed_blocks_from_second_gguf_shard() -> Result<()> {
+        use crate::utils::gguf_varbuilder::VarBuilder;
+        use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+        let path = || std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let files = [path(), path()];
+        let values = Tensor::arange(0u32, 256, &Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .affine(0.5, -42.)?
+            .reshape((2, 128))?;
+        let tensor = QTensor::quantize(&values, GgmlDType::Q8_0)?;
+        let key = "per_layer_token_embd.weight";
+        gguf_file::write(&mut std::fs::File::create(&files[0])?, &[], &[])?;
+        gguf_file::write(
+            &mut std::fs::File::create(&files[1])?,
+            &[],
+            &[(key, &tensor)],
+        )?;
+        let vb = VarBuilder::from_gguf_files(&files, &Device::Cpu)?;
+        let (data, kind, rows, head_dim) = vb.mmap_root_matrix(key)?;
+        assert_eq!(kind, GgmlDType::Q8_0);
+        let table = PleTable {
+            #[cfg(feature = "metal")]
+            packed: PackedRows::Uncached,
+            shards: vec![Some(PleShard {
+                data: PleShardData::Mmap(Arc::new(data)),
+                data_offset: 0,
+                rows,
+            })],
+            shard_rows: rows,
+            head_dim,
+            dtype: PleTableDtype::Q8_0,
+            scale: 1.,
+            fp8_lut: [0.; 256],
+            ram_bytes: 0,
+        };
+        let reference = tensor.dequantize(&Device::Cpu)?.to_vec2::<f32>()?;
+        assert_eq!(
+            table.gather(&[1, 0, 1])?,
+            [&reference[1][..], &reference[0], &reference[1]].concat()
+        );
+        assert!(table.gather(&[2]).is_err());
+        #[cfg(feature = "metal")]
+        {
+            let mut table = table;
+            table.packed = PackedRows::new(136, 4096).map_err(candle_core::Error::msg)?;
+            let dev = Device::new_metal(0)?;
+            let ids = [1, 0, 1, 1, 0, 0, 0, 1];
+            let actual = table.embedding(&ids, &dev, DType::F32)?;
+            assert_eq!(actual.flatten_all()?.to_vec1::<f32>()?, table.gather(&ids)?);
+            assert!(table.embedding(&[2], &dev, DType::F32).is_err());
+        }
+        #[cfg(not(feature = "metal"))]
+        drop(table);
+        drop(vb);
+        for file in files {
+            std::fs::remove_file(file)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn iq4_nl_gather_respects_row_stride_and_nibble_order() -> Result<()> {
         let mut bytes = vec![0; 36];
         bytes[18..20].copy_from_slice(&half::f16::from_f32(0.5).to_le_bytes());
         bytes[20] = 0xf0;
         bytes[35] = 0x78;
         let table = PleTable {
+            #[cfg(feature = "metal")]
+            packed: PackedRows::Uncached,
             shards: vec![Some(PleShard {
                 data: PleShardData::Ram(Arc::new(bytes)),
                 data_offset: 0,

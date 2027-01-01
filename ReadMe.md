@@ -106,16 +106,51 @@ The benchmarks below were run with DeepSeek V4.1 Flash 1017.
 
 ---
 
-### Qwen4 with DFlash2
+### Qwen4-35B-A3B with DFlash2
 
-Start the agent on GPU 0 with Qwen4-35B-A3B-FP8 and its matching [DFlash2 draft model](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). Replace the two paths with your local checkpoint directories.
+Keep both GGUF shards together and pass the first shard. [Prepare the benchmark draft](bench/export_qwen4_draft.py) from the Q8_0 DFlash2 pack.
 
 ```bash
-xinfer --m /data/Qwen4-35B-A3B-FP8 --d 0 \
-  --draft-model /data/Qwen4-35B-A3B-Dflash2 --agent
+xinfer --m /data/qwen4_unsloth_gguf/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --draft-model ./qwen4-dflash2-q8_0.gguf --num-speculative-tokens 7 --d 0 --agent
 ```
 
-This draft model proposes up to seven tokens per step by default. For a single request, CUDA graphs let Qwen4 verify two, four, or seven proposals based on draft confidence. To lower the maximum, add `--num-speculative-tokens 4`. See [Speculative decoding](docs/speculative_decoding.md) for details.
+xInfer and [Strata](https://github.com/Niko1221/Strata/tree/60ae5d102c20aa51bde0eeb77ab4cb21d935973b) used the same UD-Q4_K_XL GGUF target, Q8_0 DFlash2 draft and BF16 KV cache on one Hopper 80G. Both generated 192 tokens with one sequence, greedy sampling, up to seven proposals, 4,096-token prefill chunks and no prefix reuse. Rates are in tokens/s.
+
+| Context | Input | xInfer prefill | Strata prefill | xInfer decode | Strata decode |
+|---:|---:|---:|---:|---:|---:|
+| 16K | 1,024 | **8,000.0 (+3.4%)** | 7,734.1 | **376.47 (+12.8%)** | 333.68 |
+| 16K | 4,096 | **11,804.0 (+16.2%)** | 10,158.7 | **354.24 (+2.2%)** | 346.57 |
+| 16K | 8,192 | **11,719.6 (+10.4%)** | 10,616.9 | 300.00 (-4.8%) | **315.12** |
+| 16K | 15,872 | **11,560.1 (+7.2%)** | 10,779.0 | 294.03 (-2.5%) | **301.65** |
+| 64K | 4,096 | **11,669.5 (+15.5%)** | 10,101.1 | **346.57 (+0.3%)** | 345.45 |
+| 64K | 15,872 | **11,585.4 (+7.6%)** | 10,770.2 | 292.68 (-2.8%) | **300.99** |
+| 64K | 32,256 | **11,337.8 (+5.3%)** | 10,764.9 | **332.76 (+11.5%)** | 298.51 |
+| 64K | 65,024 | **10,873.6 (+2.6%)** | 10,600.1 | **315.79 (+12.4%)** | 280.91 |
+
+---
+
+<a id="muse-glimmer-cuda"></a>
+
+### ⚡ Muse Glimmer 1.5 30B on CUDA
+
+Enable DFlash2 with the [Q4_K draft model](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/tree/910b6e20c9764098ef08b708df2e2be98a3c8394).
+
+```bash
+xinfer --m /data/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
+  --draft-model ~/.cache/xinfer/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf
+```
+
+Throughput in tokens/s on one Hopper 80G with 15 draft tokens per step.
+
+| Input tokens | xInfer prefill | Strata prefill | xInfer decode | Strata decode |
+|---:|---:|---:|---:|---:|
+| 1,024 | **5,094.5 (+29.1%)** | 3,946.3 | **210.08 (+1.2%)** | 207.67 |
+| 4,096 | **5,801.7 (+8.0%)** | 5,370.1 | **217.39 (+5.0%)** | 206.99 |
+| 8,192 | **5,622.5 (+4.6%)** | 5,372.7 | **173.03 (+18.9%)** | 145.49 |
+| 15,872 | **5,486.4 (+6.1%)** | 5,169.7 | **210.16 (+1.8%)** | 206.49 |
+
+[Setup and full comparison](docs/speculative_decoding.md#muse-glimmer-on-cuda)
 
 ---
 

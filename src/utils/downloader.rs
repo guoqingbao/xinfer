@@ -500,7 +500,7 @@ impl Downloader {
         Ok((paths, gguf))
     }
 
-    /// Load draft model weights - only requires config.json + safetensors files.
+    /// GGUF drafts carry their own config. Safetensors drafts use config.json.
     /// Draft models (e.g. DFlash) don't ship tokenizer.json or other tokenizer files.
     pub fn prepare_draft_model_weights(
         &self,
@@ -508,6 +508,17 @@ impl Downloader {
         hf_token_path: Option<String>,
     ) -> Result<(ModelPaths, bool)> {
         match (&self.model_id, &self.weight_path) {
+            (_, Some(path))
+                if Path::new(path).is_file() && Self::has_gguf_extension(Path::new(path)) =>
+            {
+                Ok((
+                    ModelPaths {
+                        filenames: vec![PathBuf::from(path)],
+                        ..Default::default()
+                    },
+                    true,
+                ))
+            }
             (_, Some(path)) => {
                 if !Path::new(path).is_dir() {
                     candle_core::bail!("Draft model weight path must be a directory: {}", path);

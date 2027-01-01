@@ -64,6 +64,21 @@ pub fn moe_offload_reserve_bytes() -> usize {
 }
 static SM90_LOWER_PRECISION_GDN_PREFILL: OnceLock<bool> = OnceLock::new();
 
+#[cfg(feature = "cuda")]
+pub fn compensated_gdn_prefill() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        env::var(GDN_PREFILL_ENV)
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "exact" | "0" | "false" | "no"
+                )
+            })
+            .unwrap_or(true)
+    })
+}
+
 pub fn sm90_lower_precision_gdn_prefill() -> bool {
     *SM90_LOWER_PRECISION_GDN_PREFILL.get_or_init(|| {
         // New, explicit control wins. `auto`/`fast` enable the chunked

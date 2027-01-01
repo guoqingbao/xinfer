@@ -7,7 +7,8 @@ use crate::utils::should_skip_quant_for_module;
 
 #[cfg(feature = "cuda")]
 use attention_rs::gguf_linear::{
-    gguf_matmul, gguf_prefill, has_gguf_prefill, is_native_gguf_dtype, try_gguf_fp8_prefill,
+    gguf_matmul, gguf_prefill, has_gguf_prefill, has_small_m_gguf_kernel, is_native_gguf_dtype,
+    try_gguf_fp8_prefill,
 };
 use candle_core::quantized::GgmlDType;
 use candle_core::{
@@ -522,6 +523,21 @@ impl Module for QLinear {
         if let Some(wna16) = &self.wna16 {
             wna16.forward(x)
         } else if let Some(inner) = &self.inner {
+            #[cfg(feature = "cuda")]
+            if let QMatMul::QTensor(w) = inner {
+                if x.device().is_cuda()
+                    && x.dtype() == DType::BF16
+                    && x.is_contiguous()
+                    && has_small_m_gguf_kernel(w.dtype())
+                    && x.elem_count() <= 32 * x.dim(candle_core::D::Minus1)?
+                {
+                    let out = gguf_matmul(x, w)?;
+                    return match &self.bias {
+                        Some(bias) => out.broadcast_add(bias),
+                        None => Ok(out),
+                    };
+                }
+            }
             let xs = if x.dtype() != DType::F32 {
                 x.to_dtype(DType::F32)?
             } else {
@@ -530,6 +546,9 @@ impl Module for QLinear {
             #[cfg(feature = "cuda")]
             let rows = xs.elem_count() / xs.dim(candle_core::D::Minus1)?;
             let xs = match inner {
+                QMatMul::QTensor(w) if w.dtype().is_extended_gguf() && !xs.device().is_cpu() => {
+                    attention_rs::gguf_linear::gguf_matmul(&xs, w)?
+                }
                 #[cfg(feature = "metal")]
                 QMatMul::QTensor(w) if xs.device().is_metal() => {
                     match attention_rs::metal_mm8::try_gguf_projection(&xs, w)? {
@@ -579,7 +598,44 @@ impl Module for QLinear {
 impl QLinear {
     pub fn indexed_moe_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
         if let Some(inner) = &self.inner {
-            let xs = inner.indexed_moe_forward(&x.to_dtype(DType::F32)?, ids)?;
+            let xs = match inner {
+                QMatMul::QTensor(w) if w.dtype().is_extended_gguf() && !x.device().is_cpu() => {
+                    let (batch, topk) = ids.dims2()?;
+                    let (x_batch, x_m, k) = x.dims3()?;
+                    if x_batch != batch || (x_m != 1 && x_m != topk) {
+                        candle_core::bail!(
+                            "indexed_moe_forward shape mismatch: x={:?}, ids={:?}",
+                            x.dims(),
+                            ids.dims()
+                        );
+                    }
+                    let (_, out_features, _) = w.shape().dims3()?;
+                    let x_f32 = x.to_dtype(DType::F32)?.contiguous()?;
+                    let (x_2d, ids_2d, k_per_tok) = if x_m == 1 {
+                        (x_f32.reshape((batch, k))?, ids.to_dtype(DType::U32)?, topk)
+                    } else {
+                        (
+                            x_f32.reshape((batch * topk, k))?,
+                            ids.to_dtype(DType::U32)?.reshape((batch * topk, 1))?,
+                            1,
+                        )
+                    };
+                    let (expert_ids, sorted_token_ids) =
+                        super::moe::sort_expert_assignments(&ids_2d, true)?;
+                    attention_rs::moe::moe_gemm_gguf(
+                        &x_2d,
+                        w,
+                        &None,
+                        &sorted_token_ids,
+                        &expert_ids,
+                        k_per_tok,
+                        true,
+                        self.dtype,
+                    )?
+                    .reshape((batch, topk, out_features))?
+                }
+                _ => inner.indexed_moe_forward(&x.to_dtype(DType::F32)?, ids)?,
+            };
             if let Some(bias) = &self.bias {
                 xs.broadcast_add(bias)?.to_dtype(self.dtype)
             } else {
@@ -596,6 +652,8 @@ pub enum LinearX {
     Linear(Linear),
     QLinear(QLinear),
     #[cfg(feature = "cuda")]
+    VerifyTiles(QLinear, attention_rs::gguf_verify::VerifyTiles),
+    #[cfg(feature = "cuda")]
     Iq3Tiles(attention_rs::gguf_linear::Iq3Tiles),
     LnFp8(LnFp8),
     LnMxfp4(LnMxfp4),
@@ -608,6 +666,11 @@ impl Module for LinearX {
             Self::Linear(ln) => ln.forward(x),
             Self::QLinear(ln) => ln.forward(x),
             #[cfg(feature = "cuda")]
+            Self::VerifyTiles(base, tiles) => match tiles.try_forward(x)? {
+                Some(out) => Ok(out),
+                None => base.forward(x),
+            },
+            #[cfg(feature = "cuda")]
             Self::Iq3Tiles(tiles) => tiles.forward(x, linear_is_prefill(), gguf_fp8_prefill()),
             Self::LnMxfp4(ln) => ln.forward(x),
             Self::LnNvfp4(ln) => ln.forward(x),
@@ -617,11 +680,32 @@ impl Module for LinearX {
 }
 
 impl LinearX {
+    pub(super) fn with_verify_tiles(self) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if let Self::QLinear(linear) = self {
+            if linear.bias.is_none()
+                && matches!(
+                    std::env::var("XINFER_GGUF_VERIFY_TILES").as_deref(),
+                    Ok("1" | "true")
+                )
+            {
+                if let Some(w) = linear.qtensor() {
+                    if let Some(tiles) = attention_rs::gguf_verify::VerifyTiles::new(w)? {
+                        return Ok(Self::VerifyTiles(linear, tiles));
+                    }
+                }
+            }
+            return Ok(Self::QLinear(linear));
+        }
+        Ok(self)
+    }
+
     /// Convert finalized dense matrices only. The source stays in GGUF
     /// format until sharding and concatenation have finished.
     pub(super) fn repack_gguf(self) -> Result<Self> {
+        let linear = self.with_verify_tiles()?;
         #[cfg(feature = "cuda")]
-        if let Self::QLinear(linear) = &self {
+        if let Self::QLinear(linear) = &linear {
             if let Some(w) = linear.qtensor() {
                 if linear.bias.is_none()
                     && w.dtype() == GgmlDType::IQ3_S
@@ -635,11 +719,13 @@ impl LinearX {
                 }
             }
         }
-        Ok(self)
+        Ok(linear)
     }
 
     pub fn as_qtensor(&self) -> Option<&Arc<QTensor>> {
         match self {
+            #[cfg(feature = "cuda")]
+            Self::VerifyTiles(linear, _) => linear.qtensor(),
             Self::QLinear(linear) => linear.qtensor(),
             _ => None,
         }
@@ -689,7 +775,9 @@ impl LinearX {
             }
             Self::QLinear(ln) => ln.indexed_moe_forward(x, ids),
             #[cfg(feature = "cuda")]
-            Self::Iq3Tiles(_) => candle_core::bail!("IQ3_S tiles require a dense projection"),
+            Self::VerifyTiles(_, _) | Self::Iq3Tiles(_) => {
+                candle_core::bail!("GGUF tiles require a dense projection")
+            }
             Self::LnFp8(_) => panic!("LnFp8 does not support indexed_moe_forward yet"),
             Self::LnMxfp4(_) => panic!("LnMxfp4 does not support indexed_moe_forward yet"),
             Self::LnNvfp4(_) => panic!("LnNvfp4 does not support indexed_moe_forward yet"),
@@ -717,6 +805,8 @@ impl LinearX {
             Self::Linear(_) => {
                 panic!("Unquantized tensor unable to be dequantized!")
             }
+            #[cfg(feature = "cuda")]
+            Self::VerifyTiles(ln, _) => ln.dequantize(),
             Self::QLinear(ln) => ln.dequantize(),
             #[cfg(feature = "cuda")]
             Self::Iq3Tiles(_) => {

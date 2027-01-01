@@ -37,7 +37,6 @@ fn manifest_controls_sizes_and_digests() {
 // Compare the GPU product with the independent scalar stream decoder and
 // inverse rotation used to unpack vocabulary rows. Include wraparound,
 // nonzero stream offsets, scales, signs and a non-symmetric 9x9 rotation.
-#[cfg(any(feature = "metal", feature = "cuda"))]
 #[test]
 #[ignore = "requires Metal or CUDA SM80+"]
 fn packed_experts_match_scalar_decode() -> Result<()> {

@@ -96,7 +96,8 @@ impl DecoderLayer {
             &cfg.quantization_config,
             &cfg.quant,
             dtype,
-        )?;
+        )?
+        .with_verify_tiles()?;
         let mut attention =
             Attention::new(attn_vb, comm.clone(), cfg, None, window, dtype)?.with_output_gate(gate);
         // GGUF stores both head weights, including the query multiplier.
@@ -174,6 +175,8 @@ impl DecoderLayer {
 }
 
 pub struct MuseGlimmerForConditionalGeneration {
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    verify_taps: std::sync::OnceLock<Vec<(usize, Tensor)>>,
     vision: Option<vision::Vision>,
     embeddings: TokenEmbedding,
     embed_norm: NormX,
@@ -270,13 +273,16 @@ impl MuseGlimmerForConditionalGeneration {
             &cfg.quantization_config,
             &None,
             dtype,
-        )?;
+        )?
+        .with_verify_tiles()?;
         let cap = cfg
             .final_logit_softcapping
             .filter(|v| *v > 0.)
             .ok_or_else(|| candle_core::Error::Msg("Missing Muse Glimmer logit cap".into()))?;
         let vision = vision::Vision::load(vb, cfg, dtype)?;
         Ok(Self {
+            #[cfg(all(feature = "cuda", feature = "graph"))]
+            verify_taps: Default::default(),
             vision,
             embeddings,
             embed_norm,
@@ -291,6 +297,35 @@ impl MuseGlimmerForConditionalGeneration {
         })
     }
 
+    // CUDA graph replay must write through stable addresses. Only the
+    // verified prefix of these rows will enter the assistant context.
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    pub(crate) fn allocate_verify_taps(
+        &self,
+        ids: &[usize],
+        rows: usize,
+        hidden: usize,
+    ) -> Result<()> {
+        let device = self.embeddings.device();
+        let buffers = ids
+            .iter()
+            .map(|&i| Ok((i, Tensor::zeros((rows, hidden), DType::F32, &device)?)))
+            .collect::<Result<Vec<_>>>()?;
+        self.verify_taps
+            .set(buffers)
+            .map_err(|_| candle_core::Error::Msg("Muse verify buffers already allocated".into()))
+    }
+
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    pub(crate) fn verify_hiddens(&self, rows: usize) -> Result<Vec<Tensor>> {
+        self.verify_taps
+            .get()
+            .ok_or_else(|| candle_core::Error::Msg("Muse verify buffers missing".into()))?
+            .iter()
+            .map(|(_, buf)| buf.narrow(0, 0, rows))
+            .collect()
+    }
+
     fn run(
         &self,
         ids: &Tensor,
@@ -299,6 +334,7 @@ impl MuseGlimmerForConditionalGeneration {
         meta: &InputMetadata,
         images: Option<&ImageData>,
         hidden: bool,
+        mut taps: Option<(&[usize], &mut Vec<Tensor>)>,
     ) -> Result<Tensor> {
         let mut xs = self.embeddings.forward(ids)?;
         if let Some(images) = images {
@@ -309,6 +345,9 @@ impl MuseGlimmerForConditionalGeneration {
         }
         // Both text embeddings and projected image features use scaleless RMSNorm.
         let mut xs = self.embed_norm.forward(&xs)?;
+        if let Some((_, out)) = taps.as_mut() {
+            out.push(xs.clone())
+        }
         let lengths = meta.seqlens.clone().unwrap_or_default();
         let mask = |window| {
             get_attention_causal_mask(
@@ -338,15 +377,65 @@ impl MuseGlimmerForConditionalGeneration {
                 cache,
                 meta,
             )?;
+            #[cfg(all(feature = "cuda", feature = "graph"))]
+            if meta.is_mtp_verify && taps.is_none() {
+                if let Some((_, buf)) = self
+                    .verify_taps
+                    .get()
+                    .and_then(|buffers| buffers.iter().find(|(layer, _)| *layer == i))
+                {
+                    buf.narrow(0, 0, xs.dim(0)?)?
+                        .copy_(&xs.to_dtype(buf.dtype())?, 0)?;
+                }
+            }
+            if let Some((indices, out)) = taps.as_mut() {
+                if indices.contains(&i) {
+                    out.push(xs.clone())
+                }
+            }
         }
         if hidden {
             return self.norm.forward(&xs)?.to_dtype(DType::F32);
         }
-        if !lengths.is_empty() {
-            let last = lengths.iter().map(|l| l - 1).collect::<Vec<_>>();
-            xs = xs.index_select(&Tensor::from_vec(last, lengths.len(), xs.device())?, 0)?;
-        }
-        let xs = self.norm.forward(&xs)?;
+        let xs = crate::models::layers::logit_rows(&xs, &lengths, meta.is_mtp_verify)?;
+        self.forward_lm_head(&self.norm.forward(&xs)?)
+    }
+
+    pub(crate) fn forward_collecting_layers(
+        &self,
+        ids: &Tensor,
+        positions: &Tensor,
+        caches: Option<&Vec<(Tensor, Tensor)>>,
+        meta: &InputMetadata,
+        layers: &[usize],
+        images: Option<&ImageData>,
+    ) -> Result<(Tensor, Vec<Tensor>)> {
+        let mut taps = Vec::with_capacity(layers.len() + 1);
+        let logits = self.run(
+            ids,
+            positions,
+            caches,
+            meta,
+            images,
+            false,
+            Some((layers, &mut taps)),
+        )?;
+        Ok((logits, taps))
+    }
+
+    pub(crate) fn embed_forward(&self, tokens: &Tensor) -> Result<Tensor> {
+        // DFlash2 consumes raw anchor and mask embeddings. Only the target
+        // decoder applies the scaleless norm after inserting vision features.
+        self.embeddings.forward(&tokens.to_dtype(DType::U32)?)
+    }
+
+    pub(crate) fn draft_lm_head(&self, xs: &Tensor) -> Result<Tensor> {
+        // The assistant shares the output weights, but its selector expects
+        // unscaled logits. The target multiplier and soft cap belong to run().
+        self.head.forward(xs)?.to_dtype(DType::F32)
+    }
+
+    pub(crate) fn forward_lm_head(&self, xs: &Tensor) -> Result<Tensor> {
         let logits = self.head.forward(&xs)?.to_dtype(DType::F32)?;
         (logits * (self.multiplier / self.cap))?.tanh()? * self.cap
     }
@@ -359,7 +448,7 @@ impl MuseGlimmerForConditionalGeneration {
         meta: &InputMetadata,
         images: Option<&ImageData>,
     ) -> Result<Tensor> {
-        self.run(ids, positions, caches, meta, images, false)
+        self.run(ids, positions, caches, meta, images, false, None)
     }
     pub fn forward_embedding(
         &self,
@@ -369,7 +458,7 @@ impl MuseGlimmerForConditionalGeneration {
         meta: &InputMetadata,
         images: Option<&ImageData>,
     ) -> Result<Tensor> {
-        self.run(ids, positions, caches, meta, images, true)
+        self.run(ids, positions, caches, meta, images, true, None)
     }
     pub fn get_vocab_size(&self) -> usize {
         self.vocab

@@ -222,7 +222,19 @@ fn apply_rotary_pos_emb(
     };
 
     let q_embed = (q.broadcast_mul(&cos_q)? + rotate_half(q)?.broadcast_mul(&sin_q)?)?;
-    let k_embed = (k.broadcast_mul(&cos)? + rotate_half(k)?.broadcast_mul(&sin)?)?;
+    let k_embed = if k.device().is_cuda() && cos_len > 512 {
+        // The draft stores duplicated frequency halves. Candle's fused
+        // NeoX rotation needs one half and contiguous, head-major keys.
+        let half = k.dim(D::Minus1)? / 2;
+        let table = |t: &Tensor| {
+            t.reshape((cos_len, 2 * half))?
+                .narrow(1, 0, half)?
+                .contiguous()
+        };
+        candle_nn::rotary_emb::rope(&k.contiguous()?, &table(&cos)?, &table(&sin)?)?
+    } else {
+        (k.broadcast_mul(&cos)? + rotate_half(k)?.broadcast_mul(&sin)?)?
+    };
 
     Ok((q_embed, k_embed))
 }
@@ -288,7 +300,9 @@ impl DFlashGroupedConv {
                 hidden_size
             );
         }
-        let base_kernel = vb.get((2, taps, hidden_size), "base_kernel")?;
+        let base_kernel = vb
+            .get((2, taps, hidden_size), "base_kernel")?
+            .to_dtype(dtype)?;
         let num_groups = hidden_size / group_size;
         let kernel_projection = ReplicatedLinear::load_no_bias(
             hidden_size,
@@ -308,9 +322,12 @@ impl DFlashGroupedConv {
     }
 
     fn convolve(&self, hidden_states: &Tensor, delta: &Tensor, side: usize) -> Result<Tensor> {
+        // Packed projections accumulate in F32. Grouped convolution expects
+        // its activations and coefficients in the base kernel's F16/BF16 dtype.
+        let dtype = self.base_kernel.dtype();
         attention_rs::topk::dflash_grouped_conv(
-            hidden_states,
-            delta,
+            &hidden_states.to_dtype(dtype)?,
+            &delta.to_dtype(dtype)?,
             &self.base_kernel,
             self.block_size,
             side,
@@ -376,15 +393,17 @@ impl DFlashCandidateSelector {
         );
         // The underlying top-k kernel uses one block per row. Split large
         // vocabularies across SMs and merge the exact local winners.
+        // Muse has 202,048 entries, divisible by 64 but not 128.
+        let shards = if vocab_size % 128 == 0 { 128 } else { 64 };
         let shard_offsets = if vb.device().is_cuda()
             && vocab_size >= 65536
-            && vocab_size % 128 == 0
-            && top_k <= vocab_size / 128
+            && vocab_size % shards == 0
+            && top_k <= vocab_size / shards
         {
-            let stride = vocab_size / 128;
+            let stride = vocab_size / shards;
             Some(Tensor::from_vec(
-                (0..128).map(|i| (i * stride) as u32).collect(),
-                (1, 128, 1),
+                (0..shards).map(|i| (i * stride) as u32).collect(),
+                (1, shards, 1),
                 &vb.device(),
             )?)
         } else {
@@ -473,9 +492,9 @@ impl DFlashCandidateSelector {
 
 // Only committed target rows enter this cache. Store keys before RoPE
 // because positions restart at zero when the sliding window advances.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct DraftKvCache {
-    layers: Vec<(Tensor, Tensor)>,
+    pub(crate) layers: Vec<(Tensor, Tensor)>,
     pub(crate) pending: usize,
 }
 
@@ -543,23 +562,29 @@ impl DFlashAttention {
             &None,
             &None,
             dtype,
-        )?;
-        let k_proj = ReplicatedLinear::load_no_bias(
-            config.hidden_size,
-            num_kv_heads * head_dim,
-            vb.pp("k_proj"),
-            &None,
-            &None,
-            dtype,
-        )?;
-        let v_proj = ReplicatedLinear::load_no_bias(
-            config.hidden_size,
-            num_kv_heads * head_dim,
-            vb.pp("v_proj"),
-            &None,
-            &None,
-            dtype,
-        )?;
+        )?
+        .with_verify_tiles()?;
+        let context_projection = |name| -> Result<ReplicatedLinear> {
+            let input = config.hidden_size;
+            let output = num_kv_heads * head_dim;
+            let weights = vb.pp(name);
+            // The causal draft graph projects the full context at each step.
+            // Expand its small Q8_0 K/V matrices once for BF16 GEMM.
+            #[cfg(feature = "cuda")]
+            if config.is_causal == Some(true) && dtype == DType::BF16 && weights.device().is_cuda()
+            {
+                if let either::Either::Right(qvb) = &weights.0 {
+                    if qvb.tensor_dtype("weight") == Some(candle_core::quantized::GgmlDType::Q8_0) {
+                        let w = weights.get((output, input), "weight")?.to_dtype(dtype)?;
+                        return ReplicatedLinear::from_weight_bias(w, None);
+                    }
+                }
+            }
+            ReplicatedLinear::load_no_bias(input, output, weights, &None, &None, dtype)?
+                .with_verify_tiles()
+        };
+        let k_proj = context_projection("k_proj")?;
+        let v_proj = context_projection("v_proj")?;
         let o_proj = ReplicatedLinear::load_no_bias(
             num_heads * head_dim,
             config.hidden_size,
@@ -567,7 +592,8 @@ impl DFlashAttention {
             &None,
             &None,
             dtype,
-        )?;
+        )?
+        .with_verify_tiles()?;
 
         let q_norm = rms_norm(
             head_dim,
@@ -624,7 +650,8 @@ impl DFlashAttention {
 
         let q = self.q_proj.forward(hidden_states)?;
         let q = q.reshape((1, q_len, self.num_heads, self.head_dim))?;
-        let q = self.q_norm.forward(&q)?;
+        // RoPE and the attention mask use the draft activation dtype.
+        let q = self.q_norm.forward(&q)?.to_dtype(cos.dtype())?;
         let q = q.transpose(1, 2)?;
 
         let (k, v) = if let Some((prev_k, prev_v)) = cache {
@@ -653,9 +680,10 @@ impl DFlashAttention {
         };
         let kv_len = ctx_len + q_len;
         let k = k.reshape((1, kv_len, self.num_kv_heads, self.head_dim))?;
-        let k = self.k_norm.forward(&k)?;
+        let k = self.k_norm.forward(&k)?.to_dtype(cos.dtype())?;
         let k = k.transpose(1, 2)?;
         let v = v
+            .to_dtype(cos.dtype())?
             .reshape((1, kv_len, self.num_kv_heads, self.head_dim))?
             .transpose(1, 2)?;
 
@@ -664,17 +692,27 @@ impl DFlashAttention {
         // GQA: fold query groups into the row dimension, keeping K/V compact.
         let grouped = (1, self.num_kv_heads, num_kv_groups * q_len, self.head_dim);
         let q = q.contiguous()?.reshape(grouped)?;
-        let mut scores =
-            (q.matmul(&k.t()?)? * self.scaling)?.reshape((1, self.num_heads, q_len, kv_len))?;
-        if let Some(mask) = bias {
-            scores = scores.broadcast_add(mask)?;
+        let scores = q
+            .matmul(&k.t()?)?
+            .reshape((1, self.num_heads, q_len, kv_len))?;
+        #[cfg(feature = "cuda")]
+        let fused = match bias {
+            Some(mask) => attention_rs::topk::try_dflash_softmax(&scores, mask, self.scaling)?,
+            None => None,
+        };
+        #[cfg(not(feature = "cuda"))]
+        let fused = None;
+        let weights = match fused {
+            Some(w) => w,
+            None => {
+                let mut scores = (scores * self.scaling)?;
+                if let Some(mask) = bias {
+                    scores = scores.broadcast_add(mask)?;
+                }
+                candle_nn::ops::softmax_last_dim(&scores)?
+            }
         }
-        let weights = candle_nn::ops::softmax_last_dim(&scores)?.reshape((
-            1,
-            self.num_kv_heads,
-            num_kv_groups * q_len,
-            kv_len,
-        ))?;
+        .reshape((1, self.num_kv_heads, num_kv_groups * q_len, kv_len))?;
         let attn_output = weights
             .matmul(&v.contiguous()?)?
             .reshape((1, self.num_heads, q_len, self.head_dim))?
@@ -896,7 +934,8 @@ impl DFlashDraftModel {
             &None,
             &None,
             dtype,
-        )?;
+        )?
+        .with_verify_tiles()?;
 
         let hidden_norm = rms_norm(
             config.hidden_size,
@@ -1036,6 +1075,41 @@ impl DFlashDraftModel {
         )
     }
 
+    /// Project only newly committed rows. A captured draft graph supplies
+    /// the noise rows separately and re-applies RoPE at the current positions.
+    #[cfg(all(feature = "cuda", feature = "graph"))]
+    pub(crate) fn update_context_kv(
+        &self,
+        hidden: &Tensor,
+        cache: &mut DraftKvCache,
+    ) -> Result<()> {
+        let len = hidden.dim(0)?;
+        cache.retain_prefix(len)?;
+        let prefix = cache
+            .layers
+            .first()
+            .map(|(k, _)| k.dim(0))
+            .transpose()?
+            .unwrap_or(0);
+        if prefix == len {
+            return Ok(());
+        }
+        let tail = hidden.narrow(0, prefix, len - prefix)?;
+        let _mode = crate::models::layers::linear::set_linear_is_prefill(len - prefix > 32);
+        for (i, layer) in self.layers.iter().enumerate() {
+            let attn = &layer.self_attn;
+            let k = attn.k_proj.forward(&tail)?;
+            let v = attn.v_proj.forward(&tail)?;
+            if let Some((prev_k, prev_v)) = cache.layers.get_mut(i) {
+                *prev_k = Tensor::cat(&[&*prev_k, &k], 0)?;
+                *prev_v = Tensor::cat(&[&*prev_v, &v], 0)?;
+            } else {
+                cache.layers.push((k, v));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn forward_masked(
         &self,
         target_hidden: &Tensor,
@@ -1078,9 +1152,10 @@ impl DFlashDraftModel {
         hidden: &Tensor,
         logits: &Tensor,
         anchor: &Tensor,
+        confidence: bool,
     ) -> Result<Tensor> {
         self.candidate_selector
-            .select_device(hidden, logits, anchor, true)
+            .select_device(hidden, logits, anchor, confidence)
     }
 
     pub fn select_candidates(

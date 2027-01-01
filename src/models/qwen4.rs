@@ -1,7 +1,7 @@
 // src/models/qwen4.rs
 // Qwen4 text decoder with hyper-connections, QSA attention, and GatedDeltaNet layers
 use crate::models::layers::deltanet::GatedDeltaNet;
-use crate::models::layers::distributed::{Comm, VocabParallelLinear};
+use crate::models::layers::distributed::{Comm, ReplicatedLinear, VocabParallelLinear};
 use crate::models::layers::embedding::TokenEmbedding;
 use crate::models::layers::linear::LinearX as Linear;
 use crate::models::layers::mask::get_attention_causal_mask;
@@ -9,7 +9,7 @@ use crate::models::layers::mlp::MLP;
 use crate::models::layers::moe::{
     FusedMoe, FusedMoeFp8, FusedMoeGGUF, FusedMoeISQ, FusedMoeMxfp4, FusedMoeNvfp4, FusedMoeWNA16,
 };
-use crate::models::layers::others::token_embedding;
+use crate::models::layers::others::{rms_norm, token_embedding, NormX};
 use crate::models::layers::qwen4::ple::PlePrefixState;
 use crate::models::layers::qwen4::{Qwen4HyperConnection, Qwen4QSAAttention};
 use crate::models::layers::rotary_emb::ScalingRotaryEmbedding;
@@ -162,7 +162,11 @@ impl Qwen4DecoderLayer {
             .filter(|moe_cfg| moe_cfg.num_experts.unwrap_or(0) > 0);
         let mlp = if moe_cfg.is_none() {
             MoeOrMlp::Dense(MLP::new(
-                vb.pp("mlp").clone(),
+                if is_qvar_builder {
+                    vb.clone()
+                } else {
+                    vb.pp("mlp").clone()
+                },
                 comm.clone(),
                 config.hidden_size,
                 config.intermediate_size,
@@ -373,16 +377,18 @@ impl Qwen4DecoderLayer {
             .attn_hyper_connection
             .write(&attn_output, &attn_hc_state)?;
 
-        let (mlp_input, mlp_hc_state) = self.mlp_hyper_connection.read(&xs)?;
+        self.forward_mlp(&xs, input_metadata.moe_is_prefill())
+    }
+
+    fn forward_mlp(&self, xs: &Tensor, is_prefill: bool) -> Result<Tensor> {
+        let (mlp_input, mlp_hc_state) = self.mlp_hyper_connection.read(xs)?;
 
         let shared_output = match (&self.shared_gate, &self.shared_expert) {
             (Some(gate), Some(expert)) => Some(expert.forward_gated(&mlp_input, gate)?),
             _ => None,
         };
 
-        let mlp_output = self
-            .mlp
-            .forward(&mlp_input, input_metadata.moe_is_prefill())?;
+        let mlp_output = self.mlp.forward(&mlp_input, is_prefill)?;
         let block_out = if let Some(shared_output) = shared_output {
             (mlp_output + shared_output)?
         } else {
@@ -775,6 +781,10 @@ impl Qwen4ForCausalLM {
         }
     }
 
+    pub(crate) fn token_embedding(&self) -> &TokenEmbedding {
+        &self.embed_tokens
+    }
+
     pub fn embed_weight(&self) -> &Tensor {
         self.embed_tokens
             .dense_weight()
@@ -943,11 +953,10 @@ impl Qwen4ForCausalLM {
             return self.collapse_hc_hidden(&xs)?.to_dtype(DType::F32);
         }
 
-        if let Ok(guard) = self.mtp_hidden_buffer.lock() {
-            if let Some(buf) = guard.as_ref() {
-                if xs.elem_count() <= buf.elem_count() {
-                    let _ = buf.copy_(&xs, 0);
-                }
+        if !input_metadata.is_prefill && !input_metadata.is_mtp_verify {
+            if let Some(buf) = self.mtp_hidden_buffer.lock().unwrap().as_ref() {
+                buf.narrow(0, 0, xs.dim(0)?)?
+                    .copy_(&xs.to_dtype(buf.dtype())?, 0)?;
             }
         }
 
@@ -1019,7 +1028,7 @@ impl Qwen4ForCausalLM {
                 ple.prepare_verify_graph(tokens, start, slot)?;
             }
             if let Qwen4AttnType::QSAAttention(qsa) = &layer.attn {
-                qsa.prepare_verify_graph(start)?;
+                qsa.prepare_verify_graph()?;
             }
         }
         Ok(())
@@ -1046,6 +1055,22 @@ impl Qwen4ForCausalLM {
     ) -> Result<Tensor> {
         if input_metadata.is_mtp_verify {
             let taps = self.verify_taps.read();
+            if taps.is_empty() {
+                // Built-in MTP verifies logits only. There are no DFlash2 layer taps.
+                return self.forward_inner(
+                    input_ids,
+                    positions,
+                    kv_caches,
+                    input_metadata,
+                    embeded_inputs,
+                    &None,
+                    &None,
+                    false,
+                    None,
+                    &mut None,
+                    true,
+                );
+            }
             let ids = taps.iter().map(|(id, _)| *id).collect::<Vec<_>>();
             let mut collected = None;
             let logits = self.forward_inner(
@@ -1330,18 +1355,45 @@ impl Qwen4ForCausalLM {
         let mut mamba_cache = self.mamba_cache.write();
 
         let slot = mamba_cache.get_slots_for_sequences(&[seq_id])?[0];
-        let seq_slots = Tensor::new(&[slot as i64], &self.device)?;
+        #[cfg(feature = "cuda")]
+        let restored = if self.device.is_cuda() && keep_tokens > 0 {
+            let snapshots = self
+                .layers
+                .iter()
+                .filter_map(|layer| match &layer.attn {
+                    Qwen4AttnType::LinearAttention(gdn) => Some(gdn.verify_snapshots()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            match (snapshots, snapshot_offset.checked_add(keep_tokens - 1)) {
+                (Some(layers), Some(index)) => {
+                    attention_rs::gdn::try_restore_rows(&mut mamba_cache, &layers, slot, index)?
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        #[cfg(not(feature = "cuda"))]
+        let restored = false;
+        let seq_slots = (!restored)
+            .then(|| Tensor::new(&[slot as i64], &self.device))
+            .transpose()?;
         for layer in &self.layers {
             if let Some(ple) = &layer.ple {
                 ple.rollback_verify(slot, keep_tokens)?;
             }
             match &layer.attn {
-                Qwen4AttnType::LinearAttention(gdn) => gdn.rollback_mtp_verify_at(
-                    &mut mamba_cache,
-                    &seq_slots,
-                    keep_tokens,
-                    snapshot_offset,
-                )?,
+                Qwen4AttnType::LinearAttention(gdn) => {
+                    if let Some(slots) = &seq_slots {
+                        gdn.rollback_mtp_verify_at(
+                            &mut mamba_cache,
+                            slots,
+                            keep_tokens,
+                            snapshot_offset,
+                        )?;
+                    }
+                }
                 Qwen4AttnType::QSAAttention(qsa) => {
                     qsa.rollback_verify(slot, keep_tokens, snapshot_offset)?
                 }
@@ -1374,5 +1426,129 @@ fn dflash_verify_preserves_all_rows_for_acceptance_and_continuation() -> Result<
         assert_eq!(result.continuation_token, next);
     }
     assert_eq!(logit_rows(&logits, &[2, 2], true)?.dims(), &[4, 2]);
+    Ok(())
+}
+
+/// Qwen4 carries all residual streams between MTP steps. Only the LM head
+/// receives the mixed, single-stream representation.
+pub(crate) struct Qwen4MtpHead {
+    hidden_norm: NormX,
+    embedding_norm: NormX,
+    hidden_proj: ReplicatedLinear,
+    embedding_proj: ReplicatedLinear,
+    layer: Qwen4DecoderLayer,
+    mixer: Qwen4HyperConnection,
+    rotary_emb: Arc<ScalingRotaryEmbedding>,
+    streams: usize,
+    width: usize,
+    dtype: DType,
+}
+
+impl Qwen4MtpHead {
+    pub(crate) fn new(model: &Qwen4ForCausalLM, vb: &VarBuilderX, comm: Rc<Comm>) -> Result<Self> {
+        if vb.is_qvar_builder() {
+            candle_core::bail!("Qwen4 built-in MTP requires safetensors");
+        }
+        let vb = vb.pp("mtp");
+        let mut config = model.config.clone();
+        // The MTP experts can be unquantized even when the backbone is NVFP4.
+        config.quant = None;
+        config.quantization_config =
+            crate::models::qwen3_5_mtp::head_quant_config(&vb, config.quantization_config.as_ref());
+        let mut qwen4 = resolve_qwen4_config(&config)?;
+        qwen4.ple = None;
+        let streams = qwen4.hc_count;
+        let width = config.hidden_size;
+        let dtype = model.dtype;
+        let norm = |name, size| rms_norm(size, config.rms_norm_eps, vb.pp(name), DType::F32, true);
+        let proj =
+            |name| ReplicatedLinear::load_no_bias(width, width, vb.pp(name), &None, &None, dtype);
+        Ok(Self {
+            hidden_norm: norm("pre_fc_norm_hidden", streams * width)?,
+            embedding_norm: norm("pre_fc_norm_embedding", width)?,
+            hidden_proj: proj("fc_hidden")?,
+            embedding_proj: proj("fc_embedding")?,
+            layer: Qwen4DecoderLayer::new(
+                vb.pp("layers.0"),
+                comm.clone(),
+                &config,
+                &qwen4,
+                "qwen_sparse_attention",
+                0,
+                0,
+                dtype,
+            )?,
+            mixer: Qwen4HyperConnection::new(
+                vb.clone(),
+                comm,
+                streams,
+                width,
+                qwen4.hc_lowrank,
+                config.rms_norm_eps,
+                dtype,
+                false,
+                "hyper_connection_mixer",
+            )?,
+            rotary_emb: model.rotary_emb.clone(),
+            streams,
+            width,
+            dtype,
+        })
+    }
+
+    pub(crate) fn forward_step(
+        &self,
+        hidden: &Tensor,
+        embedding: &Tensor,
+        positions: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let h = self.hidden_norm.forward(hidden)?.to_dtype(self.dtype)?;
+        let e = self
+            .embedding_norm
+            .forward(embedding)?
+            .to_dtype(self.dtype)?;
+        let h = self
+            .hidden_proj
+            .forward(&h.reshape((self.streams, self.width))?)?;
+        let e = self.embedding_proj.forward(&e)?;
+        let xs = mtp_merge_streams(&h, &e)?;
+        let (input, state) = self.layer.attn_hyper_connection.read(&xs)?;
+        let Qwen4AttnType::QSAAttention(qsa) = &self.layer.attn else {
+            candle_core::bail!("Qwen4 MTP requires an attention layer");
+        };
+        let rope: Arc<dyn crate::models::layers::rotary_emb::ApplyRotaryEmbedding> =
+            self.rotary_emb.clone();
+        let out = qsa.forward_single_token_no_cache(&input, &rope, positions)?;
+        let xs = self.layer.attn_hyper_connection.write(&out, &state)?;
+        let next = self.layer.forward_mlp(&xs, false)?;
+        let (mixed, _) = self.mixer.read(&next)?;
+        Ok((mixed, next))
+    }
+}
+
+/// Each stream has its own projected hidden row and shares one token embedding.
+fn mtp_merge_streams(hidden: &Tensor, embedding: &Tensor) -> Result<Tensor> {
+    let (streams, width) = hidden.dims2()?;
+    if embedding.dims2()? != (1, width) {
+        candle_core::bail!("Expected one Qwen4 MTP embedding of width {width}");
+    }
+    hidden
+        .broadcast_add(embedding)?
+        .reshape((1, streams * width))
+}
+
+#[test]
+fn qwen4_mtp_preserves_all_four_residual_streams() -> Result<()> {
+    let hidden = Tensor::arange(0u32, 8192, &Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .reshape((4, 2048))?;
+    let embedding = Tensor::ones((1, 2048), DType::F32, &Device::Cpu)?;
+    let merged = mtp_merge_streams(&hidden, &embedding)?;
+    assert_eq!(merged.dims(), &[1, 8192]);
+    assert_eq!(
+        merged.get(0)?.to_vec1::<f32>()?,
+        (1..=8192).map(|n| n as f32).collect::<Vec<_>>()
+    );
+    assert!(mtp_merge_streams(&hidden, &merged).is_err());
     Ok(())
 }

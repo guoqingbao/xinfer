@@ -66,6 +66,7 @@ pub(super) async fn steer(
     let job = jobs
         .get(&id)
         .context("Turn finished. Send as a new message.")?;
+    ensure!(!job.stop.is_cancelled(), "Session stopped");
     job.steer
         .try_send(input.prompt)
         .context("Cannot steer a finished or full turn")?;

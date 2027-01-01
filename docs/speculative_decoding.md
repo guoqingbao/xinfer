@@ -6,7 +6,7 @@ At each step a drafter proposes candidate tokens and the target model verifies t
 |------|-------------|-----|
 | **DSpark-3** | [DeepSeek V4.1 Flash](deepseek41.md#dspark-3) with original draft weights or a matching DSpark GGUF | `--num-speculative-tokens 5`, optionally `--draft-model <path>` |
 | **Built-in MTP** | Target model ships MTP prediction heads (e.g. Qwen3.5 / Qwen3.6 with MTP weights) | `--num-speculative-tokens N` |
-| **DFlash2** | External DFlash2 draft model (separate safetensors checkpoint) | `--draft-model <id_or_path>` |
+| **DFlash2** | External DFlash2 draft model (safetensors or GGUF) | `--draft-model <id_or_path>` |
 
 For DeepSeek V4.1, use one GPU or [multiple CUDA GPUs with NCCL](deepseek41.md#dspark-3) (for example, `--d 0,1,2,3`) and greedy sampling (`--temperature 0`). The official model includes DSpark-3. For the [1214 GGUF repository](deepseek41.md#gguf-setup), choose DSpark in the draft model menu or [set `--ngram` and `--draft-model` manually](deepseek41.md#choose-files-manually) using repository filenames or local paths. See [DSpark-3 examples and limits](deepseek41.md#dspark-3).
 
@@ -36,7 +36,7 @@ Typical values: **3–7** draft tokens. Higher values increase acceptance varian
 ### Requirements
 
 - Target weights must include MTP layers (`mtp.*` or GGUF `nextn.*` tensors).
-- Model types with MTP support today: **Qwen3.5**, **Qwen3.5 MoE**, **Qwen3-VL** (Qwen3.5 text backbone).
+- Built-in MTP works with **Qwen3.5**, **Qwen3.5 MoE**, **Qwen3-VL** with a Qwen3.5 text backbone, and **Qwen4** safetensors with an MTP head.
 - Recommended build: `./build.sh --release --features cuda,nccl,flashinfer,cutlass`
 
 ---
@@ -58,22 +58,50 @@ xinfer --m Qwen/Qwen3.8-... --d 0,1 \
   --num-speculative-tokens 7 --ui-server
 ```
 
-`--draft-model` accepts either:
-
-- A **HuggingFace model id** (downloads `config.json` + safetensors), or
-- A **local directory** containing `config.json` and `model.safetensors` (or sharded index).
+`--draft-model` accepts a Hugging Face model ID, a local safetensors directory with `config.json`, or a local DFlash2 GGUF file. Use an assistant trained for the exact target model. Muse Glimmer and Qwen4 use different assistants.
 
 `--num-speculative-tokens` is the number of draft tokens proposed per step (excluding the anchor). If omitted, xInfer uses the draft model config (`block_size - 1`).
 
-Draft weights must be **safetensors** (GGUF draft models are not supported). The checkpoint must be **DFlash2** (`architectures` contains `DFlash2` or `dflash_config.selector_top_k` is set).
+A safetensors assistant must identify itself through `architectures` or `dflash_config.selector_top_k`. GGUF assistants use the `dflash` metadata namespace. GGUF target layer IDs count the embedding as hidden state zero. The loader converts these to zero-based decoder layer indices once.
 
-For a single request on Metal, or a single Qwen4 request on CUDA, the previous target token anchors the next block. The target samples each verification row using the request's sampling settings. Only matching drafts and the first target continuation are emitted. Requests with grammar constraints or active frequency or presence penalties fall back to ordinary decode.
+For a single request on Metal, or a single Qwen4 or Muse Glimmer request on CUDA, the previous target token anchors the next block. The target samples each verification row using the request's sampling settings. Only matching drafts and the first target continuation are emitted. Requests with grammar constraints or active frequency or presence penalties fall back to ordinary decode.
 
 On CUDA, xInfer replays a verification graph when it has captured the requested block width. Otherwise, it runs the target directly. The causal Qwen4 draft graph proposes the configured maximum and uses cumulative draft confidence to choose a shorter verification block when possible. With the default seven proposals, the target verifies two, four, or seven proposals plus the anchor.
 
+### Muse Glimmer on CUDA
+
+The Muse assistant uses noncausal attention across its trained 16-position block. A smaller proposal limit reduces how many rows the target verifies. The assistant still sees all mask positions. It takes raw token embeddings and scores candidates before the target logit multiplier and soft cap. Verification uses the target's normal output processing.
+
+The optional `XINFER_GGUF_VERIFY_TILES=1` setting packs a second copy of eligible dense IQ3_S, IQ3_XXS, IQ2_S and Q4_K weights for small batches on SM80 and later. It trades VRAM for faster multi-row verification. The original matrices remain available for prefill and single-row decode. Leave the variable unset on memory-constrained devices.
+
+#### CUDA settings and throughput
+
+Pair Muse Glimmer 1.5 30B UD-IQ3_XXS with its [Q4_K DFlash2 draft](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/tree/910b6e20c9764098ef08b708df2e2be98a3c8394). Set `--num-speculative-tokens` to `4` or `15`.
+
+```bash
+XINFER_GGUF_VERIFY_TILES=1 xinfer --m /data/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
+  --draft-model ~/.cache/xinfer/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf \
+  --num-speculative-tokens 15 --dtype f16 --max-num-seqs 1 \
+  --max-model-len 16384 --prefill-chunk-size 4096 --disable-prefix-cache \
+  --server 127.0.0.1:8000
+```
+
+xInfer and [Strata](https://github.com/Niko1221/Strata/tree/60ae5d102c20aa51bde0eeb77ab4cb21d935973b) ran the [same workload](../bench/bench_muse.py) on one Hopper 80G with FP16 KV, greedy sampling and FP8 prefill disabled. Rates are in tokens/s.
+
+| Draft tokens | Input tokens | xInfer prefill | Strata prefill | xInfer decode | Strata decode |
+|---:|---:|---:|---:|---:|---:|
+| 4 | 1,024 | **5,094.5 (+29.2%)** | 3,944.0 | **156.99 (+16.0%)** | 135.32 |
+| 4 | 4,096 | **5,859.8 (+6.7%)** | 5,489.4 | **157.86 (+16.8%)** | 135.16 |
+| 4 | 8,192 | **5,634.1 (+4.5%)** | 5,393.3 | **159.38 (+32.2%)** | 120.57 |
+| 4 | 15,872 | **5,482.6 (+5.5%)** | 5,195.1 | **163.22 (+22.5%)** | 133.21 |
+| 15 | 1,024 | **5,094.5 (+29.1%)** | 3,946.3 | **210.08 (+1.2%)** | 207.67 |
+| 15 | 4,096 | **5,801.7 (+8.0%)** | 5,370.1 | **217.39 (+5.0%)** | 206.99 |
+| 15 | 8,192 | **5,622.5 (+4.6%)** | 5,372.7 | **173.03 (+18.9%)** | 145.49 |
+| 15 | 15,872 | **5,486.4 (+6.1%)** | 5,169.7 | **210.16 (+1.8%)** | 206.49 |
+
 ### Apple Silicon
 
-Metal runs verification directly at the configured width. The drafter reuses per-layer key and value projections from committed target rows. It applies rotary positions after trimming the sliding context window. Use a matching DFlash2 safetensors directory and a target that fits in unified memory alongside the draft and both models' working buffers.
+Metal runs verification directly at the configured width. The drafter reuses per-layer key and value projections from committed target rows. It applies rotary positions after trimming the sliding context window. Use a matching DFlash2 assistant and a target that fits in unified memory alongside the draft and both models' working buffers.
 
 ```bash
 xinfer --m /path/to/target \
@@ -138,7 +166,7 @@ The optional threshold checks both speedup and minimum decode throughput for eve
 
 ### Requirements
 
-- Target: **Qwen3.5**, **Qwen3.5 MoE**, **Qwen3-VL**, **Qwen3.8** (dense), or **Qwen4**.
+- Target: **Qwen3.5**, **Qwen3.5 MoE**, **Qwen3-VL**, **Qwen3.8** (dense), **Qwen4**, or **Muse Glimmer**.
 - Draft: matching-family **DFlash2** checkpoint.
 - Build with `metal` on Apple Silicon or `cuda,nccl,flashinfer,cutlass` on NVIDIA GPUs. Use `--disable-cuda-graph` to debug direct verification on CUDA.
 

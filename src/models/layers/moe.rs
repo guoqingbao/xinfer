@@ -1143,6 +1143,10 @@ impl FusedMoeWNA16 {
 }
 
 pub struct FusedMoeGGUF {
+    #[cfg(feature = "metal")]
+    disk: Option<super::moe_offload::disk::Experts>,
+    #[cfg(feature = "cuda")]
+    decode_rows: Tensor,
     gate: Linear,
     gate_experts: Arc<QTensor>,
     up_experts: Arc<QTensor>,
@@ -1172,24 +1176,25 @@ fn can_quantize_to(dtype: GgmlDType) -> bool {
 /// Dtypes supported natively by the CUDA `moe_gemm_gguf` kernel (no requant
 /// needed). The IQ formats are decoded directly from their GGUF block layout.
 pub(crate) fn moe_gemm_gguf_supports(dtype: GgmlDType) -> bool {
-    matches!(
-        dtype,
-        GgmlDType::Q2K
-            | GgmlDType::Q3K
-            | GgmlDType::Q4K
-            | GgmlDType::Q5K
-            | GgmlDType::Q6K
-            | GgmlDType::Q8_0
-            | GgmlDType::IQ2_XXS
-            | GgmlDType::IQ2_XS
-            | GgmlDType::IQ3_XXS
-            | GgmlDType::IQ1_S
-            | GgmlDType::IQ4_NL
-            | GgmlDType::IQ3_S
-            | GgmlDType::IQ2_S
-            | GgmlDType::IQ4_XS
-            | GgmlDType::IQ1_M
-    )
+    dtype.is_extended_gguf()
+        || matches!(
+            dtype,
+            GgmlDType::Q2K
+                | GgmlDType::Q3K
+                | GgmlDType::Q4K
+                | GgmlDType::Q5K
+                | GgmlDType::Q6K
+                | GgmlDType::Q8_0
+                | GgmlDType::IQ2_XXS
+                | GgmlDType::IQ2_XS
+                | GgmlDType::IQ3_XXS
+                | GgmlDType::IQ1_S
+                | GgmlDType::IQ4_NL
+                | GgmlDType::IQ3_S
+                | GgmlDType::IQ2_S
+                | GgmlDType::IQ4_XS
+                | GgmlDType::IQ1_M
+        )
 }
 
 fn closest_quantizable_dtype(orig: GgmlDType) -> GgmlDType {
@@ -1567,6 +1572,10 @@ impl FusedMoeGGUF {
         let bias = try_load_e_score_correction_bias(&vb, num_experts);
 
         Ok(Self {
+            #[cfg(feature = "cuda")]
+            decode_rows: Tensor::arange(0u32, 128, &vb.device())?,
+            #[cfg(feature = "metal")]
+            disk: None,
             gate,
             gate_experts,
             up_experts,
@@ -1670,9 +1679,23 @@ impl FusedMoeGGUF {
         let offload =
             crate::models::layers::moe_offload::gguf::GgufExpertOffload::from_env(&vb, cfg)?;
 
+        #[cfg(feature = "metal")]
+        let disk = match &vb.0 {
+            Either::Right(v) => super::moe_offload::disk::Experts::new(
+                v,
+                cfg.hidden_size,
+                moe_cfg.moe_intermediate_size,
+                num_experts,
+                moe_cfg.num_experts_per_tok,
+            )?,
+            _ => None,
+        };
+
         let (gate_experts, up_experts, down_experts) = match &vb.0 {
             #[cfg(feature = "cuda")]
             Either::Right(_) if offload.is_some() => offload.as_ref().unwrap().placeholders()?,
+            #[cfg(feature = "metal")]
+            Either::Right(_) if disk.is_some() => disk.as_ref().unwrap().weights.clone().into(),
             Either::Right(v) => {
                 let packed_result = v.pp("ffn_gate_up_exps").get(
                     (
@@ -1784,6 +1807,10 @@ impl FusedMoeGGUF {
         let bias = try_load_e_score_correction_bias(&vb, num_experts);
 
         Ok(Self {
+            #[cfg(feature = "cuda")]
+            decode_rows: Tensor::arange(0u32, 128, &vb.device())?,
+            #[cfg(feature = "metal")]
+            disk,
             gate,
             gate_experts,
             up_experts,
@@ -1801,14 +1828,68 @@ impl FusedMoeGGUF {
     pub fn forward(&self, xs: &Tensor, is_prefill: bool) -> Result<Tensor> {
         let (num_tokens, hidden_dim) = xs.dims2()?;
         let original_dtype = xs.dtype();
-        let xs = if xs.dtype() != DType::F32 {
-            xs.to_dtype(DType::F32)?
-        } else {
-            xs.to_owned()
+        #[cfg(feature = "cuda")]
+        let routed = match &self.gate {
+            Linear::Linear(gate) if !is_prefill && gate.bias().is_none() => {
+                attention_rs::qwen4::try_gguf_router(xs, gate.weight())?
+            }
+            _ => None,
         };
-
-        let router_logits = self.gate.forward(&xs)?;
-        let (topk_weights, topk_ids) = self.routing.route(&router_logits, is_prefill)?;
+        #[cfg(not(feature = "cuda"))]
+        let routed = None;
+        let (xs, router_logits) = match routed {
+            Some(pair) => pair,
+            None => {
+                #[cfg(feature = "cuda")]
+                let prepared = if is_prefill {
+                    attention_rs::qwen4::try_prefill_row(xs, None)?
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "cuda"))]
+                let prepared: Option<Tensor> = None;
+                let fp32 = match prepared {
+                    Some(x) => x,
+                    None => xs.to_dtype(DType::F32)?,
+                };
+                let logits = self.gate.forward(&fp32)?;
+                // Keep the router in FP32. The two WMMA projections can
+                // share the original BF16 activation without a round trip.
+                #[cfg(feature = "cuda")]
+                if is_prefill
+                    && self.dtype == DType::BF16
+                    && original_dtype == DType::BF16
+                    && xs.is_contiguous()
+                    && xs.layout().start_offset() == 0
+                    && !self.gate_experts.dtype().is_extended_gguf()
+                    && !self.up_experts.dtype().is_extended_gguf()
+                {
+                    (xs.clone(), logits)
+                } else {
+                    (fp32, logits)
+                }
+                #[cfg(not(feature = "cuda"))]
+                (fp32, logits)
+            }
+        };
+        #[cfg(feature = "cuda")]
+        let normalized = if !is_prefill
+            && self.routing.norm_topk_prob
+            && self.routing.num_experts_per_tok == 8
+            && !self.routing.use_sigmoid_scoring
+            && self.routing.e_score_correction_bias.is_none()
+            && self.routing.routed_scaling_factor.is_none()
+        {
+            attention_rs::topk::try_normalized_top8(&router_logits)?
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let normalized = None;
+        let (topk_weights, topk_ids) = match normalized {
+            Some(routes) => routes,
+            None => self.routing.route(&router_logits, is_prefill)?,
+        };
         let resident = || {
             [
                 self.gate_experts.clone(),
@@ -1823,42 +1904,109 @@ impl FusedMoeGGUF {
         };
         #[cfg(not(feature = "cuda"))]
         let [gate_w, up_w, down_w] = resident();
-        let (expert_ids, sorted_token_ids) = sort_expert_assignments(&topk_ids, is_prefill)?;
+        let compute =
+            |xs: &Tensor, topk_weights: Tensor, topk_ids: Tensor, k: usize| -> Result<Tensor> {
+                #[cfg(feature = "cuda")]
+                if !is_prefill && k == 8 && matches!(self.act, Activation::Silu) {
+                    if let Some(rows) = attention_rs::qwen4::try_gguf_experts(
+                        xs,
+                        &gate_w,
+                        &up_w,
+                        &down_w,
+                        &topk_ids,
+                        &topk_weights,
+                    )? {
+                        return Ok(rows);
+                    }
+                }
+                // Indexed CUDA GEMV consumes each route independently. Keep the
+                // original route order in small verification batches.
+                #[cfg(feature = "cuda")]
+                let (expert_ids, sorted_token_ids) = if !is_prefill
+                    && (9..=self.decode_rows.elem_count()).contains(&topk_ids.elem_count())
+                    && topk_ids.layout().start_offset() == 0
+                    && [&gate_w, &up_w, &down_w].iter().all(|w| {
+                        matches!(w.dtype(), GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K)
+                    }) {
+                    (
+                        topk_ids.flatten_all()?.contiguous()?,
+                        self.decode_rows.narrow(0, 0, topk_ids.elem_count())?,
+                    )
+                } else {
+                    sort_expert_assignments(&topk_ids, is_prefill)?
+                };
+                #[cfg(not(feature = "cuda"))]
+                let (expert_ids, sorted_token_ids) =
+                    sort_expert_assignments(&topk_ids, is_prefill)?;
 
-        let ys = {
-            let gate = moe::moe_gemm_gguf(
-                &xs,
-                &gate_w,
-                &None,
-                &sorted_token_ids,
-                &expert_ids,
-                self.routing.num_experts_per_tok,
-                is_prefill,
-                self.dtype,
-            )?;
-            let up = moe::moe_gemm_gguf(
-                &xs,
-                &up_w,
-                &None,
-                &sorted_token_ids,
-                &expert_ids,
-                self.routing.num_experts_per_tok,
-                is_prefill,
-                self.dtype,
-            )?;
+                let gate = moe::moe_gemm_gguf(
+                    xs,
+                    &gate_w,
+                    &None,
+                    &sorted_token_ids,
+                    &expert_ids,
+                    k,
+                    is_prefill,
+                    self.dtype,
+                )?;
+                let up = moe::moe_gemm_gguf(
+                    xs,
+                    &up_w,
+                    &None,
+                    &sorted_token_ids,
+                    &expert_ids,
+                    k,
+                    is_prefill,
+                    self.dtype,
+                )?;
 
-            let down_inputs = (up * gate.apply(&self.act)?)?;
-            moe::moe_gemm_gguf(
-                &down_inputs,
-                &down_w,
-                &Some(topk_weights),
-                &sorted_token_ids,
-                &expert_ids,
+                #[cfg(feature = "cuda")]
+                let down_inputs = if is_prefill
+                    && self.dtype == DType::BF16
+                    && matches!(self.act, Activation::Silu)
+                    && matches!(
+                        down_w.dtype(),
+                        GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K
+                    ) {
+                    moe::gguf_prefill_swiglu(&gate, &up)?
+                } else {
+                    (up * gate.apply(&self.act)?)?
+                };
+                #[cfg(not(feature = "cuda"))]
+                let down_inputs = (up * gate.apply(&self.act)?)?;
+                moe::moe_gemm_gguf(
+                    &down_inputs,
+                    &down_w,
+                    &Some(topk_weights),
+                    &sorted_token_ids,
+                    &expert_ids,
+                    k,
+                    is_prefill,
+                    self.dtype,
+                )
+            };
+        #[cfg(feature = "metal")]
+        let ys = if let Some(disk) = &self.disk {
+            disk.run(&xs, &topk_ids, topk_weights, compute)?
+        } else {
+            compute(
+                &xs,
+                topk_weights,
+                topk_ids,
                 self.routing.num_experts_per_tok,
-                is_prefill,
-                self.dtype,
             )?
         };
+        #[cfg(not(feature = "metal"))]
+        let ys = compute(
+            &xs,
+            topk_weights,
+            topk_ids,
+            self.routing.num_experts_per_tok,
+        )?;
+        #[cfg(feature = "cuda")]
+        if self.world_size == 1 && self.dtype == DType::BF16 && original_dtype == DType::BF16 {
+            return moe::sum_experts_bf16(&ys.reshape((num_tokens, (), hidden_dim))?);
+        }
         let mut ys = moe::sum_experts(&ys.reshape((num_tokens, (), hidden_dim))?)?;
         if self.world_size > 1 {
             // AllReduce in the current dtype (F32 from moe_gemm_gguf) to preserve
@@ -2358,6 +2506,8 @@ pub struct FusedMoeFp8 {
     gate_dtype: DType,
     #[cfg(feature = "cuda")]
     offload: Option<ExpertOffload<4>>,
+    #[cfg(feature = "cuda")]
+    decode_rows: Tensor,
 }
 
 impl FusedMoeFp8 {
@@ -2632,6 +2782,8 @@ impl FusedMoeFp8 {
 
         Ok(Self {
             gate,
+            #[cfg(feature = "cuda")]
+            decode_rows: Tensor::arange(0u32, 128, &bias_vb.device())?,
             gate_up_experts,
             gate_up_experts_scale,
             down_experts,
@@ -2681,6 +2833,19 @@ impl FusedMoeFp8 {
                 &self.down_experts_scale,
             ],
         };
+        // The CUDA GEMV dispatch assigns one route to each grid row. Only
+        // grouped GEMMs need routes sorted into contiguous expert ranges.
+        #[cfg(feature = "cuda")]
+        let (expert_ids, sorted_token_ids) =
+            if !is_prefill && topk_ids.elem_count() <= self.decode_rows.elem_count() {
+                (
+                    topk_ids.flatten_all()?.force_contiguous()?,
+                    self.decode_rows.narrow(0, 0, topk_ids.elem_count())?,
+                )
+            } else {
+                sort_expert_assignments(&topk_ids, is_prefill)?
+            };
+        #[cfg(not(feature = "cuda"))]
         let (expert_ids, sorted_token_ids) = sort_expert_assignments(&topk_ids, is_prefill)?;
 
         let gate_up = moe_gemm_fp8(

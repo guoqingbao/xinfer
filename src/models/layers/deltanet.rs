@@ -21,6 +21,7 @@ use candle_nn::var_builder::Shard;
 use std::rc::Rc;
 
 enum GdnProjection {
+    GgufQkvz(gdn::GgufQkvz),
     // Qwen3Next: in_proj_qkvz + in_proj_ba
     FusedQkvzBa {
         in_proj_qkvz: TensorParallelColumnLinear,
@@ -58,7 +59,7 @@ struct ProjectedGdnInputs {
 pub struct GatedDeltaNet {
     lora: Option<[crate::core::lora::Site; 5]>,
     #[cfg(feature = "cuda")]
-    qwen4_verify: bool,
+    is_qwen4: bool,
     projection: GdnProjection,
     out_proj: TensorParallelRowLinear,
     conv_weight: Tensor,
@@ -233,53 +234,22 @@ impl GatedDeltaNet {
         let projection_size_qkvz = key_dim_global * 2 + value_dim_global * 2;
         let projection_size_ba = num_v_heads_global * 2;
 
-        if vb.is_qvar_builder() && vb.has_key("attn_qkv_gate.weight") {
-            // Qwen4 GGUF packs [Q,K,V,Z] and [beta,alpha] by projection.
-            // Restore tiled V heads before taking the rank-local slice.
-            let (rank, world) = (comm.rank(), comm.world_size());
-            let k = key_dim_global;
-            let v = value_dim_global;
-            let n = num_v_heads_global;
-            let local = |w: Tensor, head_dim: usize| {
-                let w = undo_tiled_v_heads_first_dim(&w, num_k_heads_global, n, head_dim)?;
-                tensor_parallel_chunk(&w, 0, rank, world, "Qwen4 GDN V heads")
-            };
-            let qkvz = vb
-                .get((projection_size_qkvz, hidden_size), "attn_qkv_gate.weight")?
-                .to_dtype(dtype)?;
-            let ba = vb
-                .get((projection_size_ba, hidden_size), "ssm_beta_alpha.weight")?
-                .to_dtype(dtype)?;
-            let qkvz = Tensor::cat(
-                &[
-                    qkvz.narrow(0, rank * (k / world), k / world)?,
-                    qkvz.narrow(0, k + rank * (k / world), k / world)?,
-                    local(qkvz.narrow(0, 2 * k, v)?, head_v_dim)?,
-                    local(qkvz.narrow(0, 2 * k + v, v)?, head_v_dim)?,
-                ],
-                0,
-            )?;
-            let ba = Tensor::cat(
-                &[
-                    local(ba.narrow(0, 0, n)?, 1)?,
-                    local(ba.narrow(0, n, n)?, 1)?,
-                ],
-                0,
-            )?;
-            return Ok(GdnProjection::PackedQkvzBa {
-                in_proj_qkvz: MergedParallelColumnLinear::from_packed_local(
+        if let either::Either::Right(weights) = &vb.0 {
+            if weights.contains_key("attn_qkv_gate.weight") {
+                let qkvz =
+                    weights.get((projection_size_qkvz, hidden_size), "attn_qkv_gate.weight")?;
+                let ba = vb
+                    .get((projection_size_ba, hidden_size), "ssm_beta_alpha.weight")?
+                    .to_dtype(dtype)?;
+                return Ok(GdnProjection::GgufQkvz(gdn::GgufQkvz::new(
                     qkvz,
-                    None,
-                    vec![k / world, k / world, v / world, v / world],
-                    &None,
-                )?,
-                in_proj_ba: MergedParallelColumnLinear::from_packed_local(
                     ba,
-                    None,
-                    vec![n / world, n / world],
-                    &None,
-                )?,
-            });
+                    num_k_heads_global,
+                    head_v_dim,
+                    comm.rank(),
+                    comm.world_size(),
+                )?));
+            }
         }
 
         let vb_qkvz = vb.pp("in_proj_qkvz");
@@ -751,6 +721,10 @@ impl GatedDeltaNet {
             xs.clone()
         };
         match &self.projection {
+            GdnProjection::GgufQkvz(proj) => {
+                let [qkv, z, b, a] = proj.forward(xs)?;
+                Ok(ProjectedGdnInputs { qkv, z, b, a })
+            }
             GdnProjection::FusedQkvzBa {
                 in_proj_qkvz,
                 in_proj_ba,
@@ -804,26 +778,14 @@ impl GatedDeltaNet {
                 in_proj_qkvz,
                 in_proj_ba,
             } => {
-                // Both packed constructors lay out Q, K, V, Z in that order.
-                // Keep the convolution input together instead of splitting three
-                // tensors and immediately concatenating them again.
-                let (qkvz, splits) = in_proj_qkvz
+                let (qkvz, _) = in_proj_qkvz
                     .forward_packed(xs)?
                     .ok_or_else(|| candle_core::Error::msg("Expected a packed QKVZ projection"))?;
-                let ba = in_proj_ba.forward(xs)?;
-                let [q, k, v, z] = splits.as_slice() else {
-                    candle_core::bail!("Expected four QKVZ projection widths")
-                };
-                if ba.len() != 2 {
-                    candle_core::bail!("Expected two BA projections")
-                }
-                let qkv = q + k + v;
-                Ok(ProjectedGdnInputs {
-                    qkv: qkvz.narrow(1, 0, qkv)?.contiguous()?,
-                    z: qkvz.narrow(1, qkv, *z)?.contiguous()?,
-                    b: ba[0].clone(),
-                    a: ba[1].clone(),
-                })
+                let (ba, _) = in_proj_ba
+                    .forward_packed(xs)?
+                    .ok_or_else(|| candle_core::Error::msg("Expected a packed BA projection"))?;
+                let [qkv, z, b, a] = gdn::unpack_projected(&qkvz, &ba, self.value_dim)?;
+                Ok(ProjectedGdnInputs { qkv, z, b, a })
             }
         }
     }
@@ -1108,11 +1070,10 @@ impl GatedDeltaNet {
         Ok(Self {
             lora,
             #[cfg(feature = "cuda")]
-            qwen4_verify: config.mtp_enabled
-                && config
-                    .architectures
-                    .as_ref()
-                    .is_some_and(|a| a.iter().any(|name| crate::utils::is_qwen4_arch_name(name))),
+            is_qwen4: config
+                .architectures
+                .as_ref()
+                .is_some_and(|a| a.iter().any(|name| crate::utils::is_qwen4_arch_name(name))),
             projection,
             out_proj,
             conv_weight,
@@ -1198,11 +1159,13 @@ impl GatedDeltaNet {
         let mixed_qkv = qkv;
 
         #[cfg(feature = "cuda")]
-        let fast_verify =
-            self.qwen4_verify && input_metadata.is_mtp_verify && is_prefill && slot_count == 1;
+        let fast_verify = self.is_qwen4
+            && input_metadata.is_mtp_verify
+            && is_prefill
+            && slot_count == 1
+            && self.recurrent_mtp_state.is_some();
         #[cfg(feature = "metal")]
         let fast_verify = input_metadata.is_mtp_verify && is_prefill && slot_count == 1;
-        #[cfg(any(feature = "cuda", feature = "metal"))]
         let fast_conv = if fast_verify && self.conv_bias.is_none() {
             let snapshots = self
                 .conv_mtp_state
@@ -1219,8 +1182,6 @@ impl GatedDeltaNet {
         } else {
             None
         };
-        #[cfg(not(any(feature = "cuda", feature = "metal")))]
-        let fast_conv = None;
         let (kv_conv, prefill_conv_state) = if let Some(out) = fast_conv {
             (out, None)
         } else if is_prefill {
@@ -1277,18 +1238,27 @@ impl GatedDeltaNet {
             mamba_cache.set_batch_conv_state(self.gdn_layer_idx, seq_slots, &conv_state)?;
         }
 
-        // Split convolved output back into q', k', v'
-        let q_conv = kv_conv.narrow(1, 0, self.key_dim)?;
-        let k_conv = kv_conv.narrow(1, self.key_dim, self.key_dim)?;
-        let v_conv = kv_conv.narrow(1, self.key_dim * 2, self.value_dim)?;
-
         let (g, beta) = self.gdn_gating(&a, &b)?;
+        let normalized = if self.head_k_dim == 128 && self.head_v_dim == 128 {
+            gdn::try_split_norm(&kv_conv, self.num_k_heads, self.num_v_heads)?
+        } else {
+            None
+        };
+        let (q, k, v) = if let Some(qkv) = normalized {
+            qkv
+        } else {
+            // Split convolved output back into q', k', v'
+            let q_conv = kv_conv.narrow(1, 0, self.key_dim)?;
+            let k_conv = kv_conv.narrow(1, self.key_dim, self.key_dim)?;
+            let v_conv = kv_conv.narrow(1, self.key_dim * 2, self.value_dim)?;
 
-        let q = q_conv.reshape((token_count, self.num_k_heads, self.head_k_dim))?;
-        let k = k_conv.reshape((token_count, self.num_k_heads, self.head_k_dim))?;
-        let v = v_conv.reshape((token_count, self.num_v_heads, self.head_v_dim))?;
-        let q = gdn::l2_norm_last_dim(&q, 1e-6)?;
-        let k = gdn::l2_norm_last_dim(&k, 1e-6)?;
+            let q = q_conv.reshape((token_count, self.num_k_heads, self.head_k_dim))?;
+            let k = k_conv.reshape((token_count, self.num_k_heads, self.head_k_dim))?;
+            let v = v_conv.reshape((token_count, self.num_v_heads, self.head_v_dim))?;
+            let q = gdn::l2_norm_last_dim(&q, 1e-6)?;
+            let k = gdn::l2_norm_last_dim(&k, 1e-6)?;
+            (q, k, v)
+        };
 
         let output = if is_prefill {
             let cu_seqlens = input_metadata
@@ -1369,6 +1339,29 @@ impl GatedDeltaNet {
                 };
                 #[cfg(not(feature = "cuda"))]
                 let fast_delta = None;
+                // Attaching a draft must not change the target's prefill arithmetic.
+                // Only verification needs the per-token state snapshots.
+                #[cfg(feature = "cuda")]
+                let fast_delta = if self.is_qwen4
+                    && !input_metadata.is_mtp_verify
+                    && sm90_device
+                    && slot_count == 1
+                    && flashinfer_result.is_none()
+                    && crate::utils::env::compensated_gdn_prefill()
+                {
+                    gdn::try_chunked_prefill(
+                        &q,
+                        &k,
+                        &v,
+                        &g,
+                        &beta,
+                        global_state,
+                        seq_slots,
+                        self.scale as f32,
+                    )?
+                } else {
+                    fast_delta
+                };
                 if let Some(out) = fast_delta.or(flashinfer_result) {
                     out
                 } else {
@@ -1437,6 +1430,15 @@ impl GatedDeltaNet {
         self.rollback_mtp_verify_at(mamba_cache, seq_slots, keep_tokens, 0)
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn verify_snapshots(&self) -> Option<(usize, &Tensor, &Tensor)> {
+        Some((
+            self.gdn_layer_idx,
+            self.conv_mtp_state.as_ref()?,
+            self.recurrent_mtp_state.as_ref()?,
+        ))
+    }
+
     pub fn rollback_mtp_verify_at(
         &self,
         mamba_cache: &mut MambaCache,
@@ -1500,4 +1502,54 @@ impl GatedDeltaNet {
 
         Ok(())
     }
+}
+
+#[test]
+fn packed_gguf_shards_match_split_gdn_head_order() -> Result<()> {
+    use candle_core::quantized::{GgmlDType, QTensor};
+    use candle_core::Device;
+    use std::sync::Arc;
+
+    // Four key heads, three V heads per key. Probe every column, including
+    // the second Q8_0 block whose scale differs from the first.
+    let dev = &Device::Cpu;
+    let (hidden, key, value, heads) = (64, 16, 24, 12);
+    let rows = 2 * (key + value);
+    let matrix = |n: usize| {
+        Tensor::arange(0u32, (n * hidden) as u32, dev)?
+            .to_dtype(DType::F32)?
+            .reshape((n, hidden))
+    };
+    let w = Arc::new(QTensor::quantize(&matrix(rows)?, GgmlDType::Q8_0)?);
+    let dense = w.dequantize(dev)?;
+    let ba = matrix(2 * heads)?;
+    let x = Tensor::eye(hidden, DType::F32, dev)?;
+    let qkv = restore_qwen35_qkv_weight(&dense, key, 4, heads, 2)?;
+    let v = qkv.narrow(0, key * 2, value)?;
+    let z = dense.narrow(0, key * 2 + value, value)?;
+    let z = undo_tiled_v_heads_first_dim(&z, 4, heads, 2)?;
+    let beta = undo_tiled_v_heads_first_dim(&ba.narrow(0, 0, heads)?, 4, heads, 1)?;
+    let alpha = undo_tiled_v_heads_first_dim(&ba.narrow(0, heads, heads)?, 4, heads, 1)?;
+    for world in [1, 2, 4] {
+        for rank in 0..world {
+            let proj = gdn::GgufQkvz::new(w.clone(), ba.clone(), 4, 2, rank, world)?;
+            let local = |w: &Tensor| tensor_parallel_chunk(w, 0, rank, world, "GDN test");
+            let expected = Tensor::cat(
+                &[
+                    local(&qkv.narrow(0, 0, key)?)?,
+                    local(&qkv.narrow(0, key, key)?)?,
+                    local(&v)?,
+                ],
+                0,
+            )?;
+            for (actual, reference) in
+                proj.forward(&x)?
+                    .iter()
+                    .zip([expected, local(&z)?, local(&beta)?, local(&alpha)?])
+            {
+                assert_eq!(actual.to_vec2::<f32>()?, reference.t()?.to_vec2::<f32>()?);
+            }
+        }
+    }
+    Ok(())
 }

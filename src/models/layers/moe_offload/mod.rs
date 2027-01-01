@@ -57,3 +57,6 @@ pub struct Nvfp4Weights {
     pub down_global: Tensor,
     pub down_input: Tensor,
 }
+
+#[cfg(feature = "metal")]
+pub(crate) mod disk;

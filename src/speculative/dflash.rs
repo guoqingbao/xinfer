@@ -98,6 +98,31 @@ pub struct DFlashDrafter {
     graph: Mutex<Option<DraftGraph>>,
 }
 
+// All mask positions in a noncausal draft attend to each other. Limiting
+// how many proposals we verify must not shorten its trained noise block.
+fn noise_width(config: &DFlashModelConfig, proposals: usize) -> usize {
+    if config.is_causal == Some(false) {
+        config.block_size()
+    } else {
+        proposals + 1
+    }
+}
+
+#[test]
+fn dflash_noncausal_noise_includes_the_entire_trained_block() {
+    let mut cfg: DFlashModelConfig = serde_json::from_value(serde_json::json!({
+        "hidden_size": 64, "num_hidden_layers": 1, "num_attention_heads": 2,
+        "num_key_value_heads": 1, "intermediate_size": 128, "rms_norm_eps": 1e-6,
+        "vocab_size": 128, "max_position_embeddings": 256, "block_size": 16,
+        "is_causal": false
+    }))
+    .unwrap();
+    assert_eq!(noise_width(&cfg, 4), 16);
+    assert_eq!(noise_width(&cfg, 15), 16);
+    cfg.is_causal = Some(true);
+    assert_eq!(noise_width(&cfg, 4), 5);
+}
+
 impl DFlashDrafter {
     pub fn new(
         draft_config: &DFlashModelConfig,
@@ -114,41 +139,38 @@ impl DFlashDrafter {
             );
         }
 
-        let draft_vb = unsafe {
-            candle_nn::var_builder::ShardedSafeTensors::var_builder(
-                draft_weight_files,
-                dtype,
-                device,
-            )?
+        let paths = crate::utils::downloader::ModelPaths {
+            filenames: draft_weight_files.to_vec(),
+            ..Default::default()
         };
-        let draft_vb = VarBuilderX(
-            either::Either::Left(draft_vb),
-            String::new(),
-            None,
-            None,
-            Some(draft_weight_files.to_vec()),
-        );
+        let is_gguf = paths
+            .filenames
+            .first()
+            .and_then(|p| p.extension())
+            .is_some_and(|s| s.eq_ignore_ascii_case("gguf"));
+        let draft_vb = VarBuilderX::new(&paths, is_gguf, dtype, device)?;
 
         let target_layer_ids = draft_config.target_layer_ids();
         let block_size =
             num_speculative_tokens.unwrap_or_else(|| draft_config.block_size().saturating_sub(1));
+        let width = noise_width(draft_config, block_size);
         let mask_token_id = draft_config.mask_token_id().unwrap_or(0);
         // Draft positions restart at zero for each bounded context + proposal block.
         // Avoid building full million-position RoPE tables for Qwen4.
         let window = draft_config
             .sliding_window
-            .filter(|&w| w > 0 && draft_config.is_causal == Some(true))
+            .filter(|&w| w > 0 && draft_config.is_causal.is_some())
             .unwrap_or(DEFAULT_CONTEXT_WINDOW);
         let context_window = window.min(
             draft_config
                 .max_position_embeddings
-                .checked_sub(block_size + 1)
+                .checked_sub(width)
                 .ok_or_else(|| {
                     candle_core::Error::Msg("DFlash2 block exceeds position limit".into())
                 })?,
         );
         let mut config = draft_config.clone();
-        config.max_position_embeddings = context_window + block_size + 1;
+        config.max_position_embeddings = context_window + width;
         let draft_model = DFlashDraftModel::new(&draft_vb, comm, &config, dtype, device)?;
 
         crate::log_info!(
@@ -210,12 +232,13 @@ impl DFlashDrafter {
         anchor_token: u32,
     ) -> Result<Vec<u32>> {
         let n = self.num_speculative_tokens;
-        let mut block_ids = vec![self.mask_token_id; n + 1];
+        let width = noise_width(&self.draft_model.config, n);
+        let mut block_ids = vec![self.mask_token_id; width];
         block_ids[0] = anchor_token;
 
         let block_tensor = Tensor::from_vec(
             block_ids.iter().map(|&x| x as i64).collect::<Vec<_>>(),
-            (n + 1,),
+            (width,),
             &self.device,
         )?;
 
@@ -237,7 +260,7 @@ impl DFlashDrafter {
             noise_embedding
         };
 
-        let total_len = ctx_len + n + 1;
+        let total_len = ctx_len + width;
         let positions: Vec<i64> = (0..total_len as i64).collect();
         let positions_tensor = Tensor::from_vec(positions, (total_len,), &self.device)?;
 
@@ -254,10 +277,7 @@ impl DFlashDrafter {
             self.draft_model
                 .forward(&target_hidden_typed, &noise_2d, &positions_tensor)?
         };
-        let total_out = draft_hidden.dim(0)?;
-        let draft_hidden = draft_hidden
-            .narrow(0, total_out - n, n)?
-            .force_contiguous()?;
+        let draft_hidden = draft_hidden.narrow(0, 1, n)?.force_contiguous()?;
         let draft_logits = lm_head_fn(&draft_hidden)?;
         self.draft_model
             .select_candidates(&draft_hidden, &draft_logits, anchor_token)
@@ -415,10 +435,11 @@ fn forward_collecting_target(
     )
 }
 
-// Use a few graph sizes to limit warmup time and graph memory. The
-// configured maximum is always captured, even when smaller than a bucket.
+// Capture every shorter width for the seven-proposal Qwen4 block. This
+// avoids verifying extra low-confidence rows. Larger blocks still use the
+// configured maximum above the last bucket.
 #[cfg(any(test, all(feature = "cuda", feature = "graph")))]
-pub(crate) const SHORT_WINDOWS: [usize; 2] = [2, 4];
+pub(crate) const SHORT_WINDOWS: [usize; 6] = [1, 2, 3, 4, 5, 6];
 
 #[cfg(any(test, all(feature = "cuda", feature = "graph")))]
 fn verify_window(confidence: &[u32]) -> usize {
@@ -441,22 +462,23 @@ fn verify_window(confidence: &[u32]) -> usize {
 #[test]
 fn dflash_verify_window_uses_only_captured_widths() {
     assert_eq!(verify_window(&[65535; 7]), 7);
-    assert_eq!(verify_window(&[20000; 7]), 2);
+    assert_eq!(verify_window(&[20000; 7]), 1);
     assert_eq!(
         verify_window(&[65535, 65535, 65535, 10, 65535, 65535, 65535]),
-        4
+        3
     );
     assert_eq!(verify_window(&[0]), 1);
     assert_eq!(verify_window(&[65535; 3]), 3);
 }
 
-// Qwen4 draft blocks use relative RoPE positions. Left-padding the bounded
+// Draft blocks use relative RoPE positions. Left-padding the bounded
 // window lets all context lengths share a single graph. The runtime mask
-// excludes padding in addition to the checkpoint's causal sliding window.
+// excludes padding in addition to the checkpoint's attention window.
 #[cfg(all(feature = "cuda", feature = "graph"))]
 struct DraftGraph {
     graph: crate::utils::graph::CudaGraph,
     context: Tensor,
+    kv: Option<DraftKvCache>,
     tokens: Tensor,
     padding: Tensor,
     output: Tensor,
@@ -468,7 +490,8 @@ struct DraftGraph {
 impl DraftGraph {
     fn capture(
         drafter: &DFlashDrafter,
-        target: &crate::models::qwen4::Qwen4ForCausalLM,
+        embed: impl Fn(&Tensor) -> Result<Tensor>,
+        head: impl Fn(&Tensor) -> Result<Tensor>,
     ) -> Result<Self> {
         use crate::utils::graph::CudaGraph;
         use candle_core::cuda_backend::cudarc::driver::sys::{
@@ -476,7 +499,8 @@ impl DraftGraph {
         };
         let device = &drafter.device;
         let draft = &drafter.draft_model;
-        let width = drafter.num_speculative_tokens + 1;
+        let proposals = drafter.num_speculative_tokens;
+        let width = noise_width(&draft.config, proposals);
         let capacity = drafter.context_window;
         let total = width + capacity;
         let tokens = Tensor::zeros(width, DType::U32, device)?;
@@ -487,21 +511,41 @@ impl DraftGraph {
             capacity,
             width,
             draft.config.sliding_window,
-            true,
+            draft.config.is_causal.unwrap_or(false),
             drafter.dtype,
             device,
         )?
-        .unwrap();
-        let output = Tensor::zeros(2 * (width - 1), DType::U32, device)?;
+        .map_or_else(|| Tensor::zeros((width, total), drafter.dtype, device), Ok)?;
+        // Muse verifies one complete requested block. Only Qwen4 chooses
+        // between captured widths based on the selector's confidence.
+        let adaptive_width = draft.config.is_causal == Some(true);
+        let output = Tensor::zeros(
+            if adaptive_width {
+                2 * proposals
+            } else {
+                proposals
+            },
+            DType::U32,
+            device,
+        )?;
+        let kv = if draft.config.is_causal == Some(false) {
+            let mut kv = DraftKvCache::default();
+            draft.update_context_kv(&context, &mut kv)?;
+            Some(kv)
+        } else {
+            None
+        };
         let run = || -> Result<()> {
+            let mut cache = kv.clone();
             let mask = bias.broadcast_add(&padding.to_dtype(drafter.dtype)?)?;
-            let noise = target.embed_forward(&tokens)?.to_dtype(drafter.dtype)?;
+            let noise = embed(&tokens)?.to_dtype(drafter.dtype)?;
             let hidden = draft
-                .forward_masked(&context, &noise, &positions, Some(&mask), None)?
-                .narrow(0, 1, width - 1)?
+                .forward_masked(&context, &noise, &positions, Some(&mask), cache.as_mut())?
+                .narrow(0, 1, proposals)?
                 .force_contiguous()?;
-            let logits = target.forward_lm_head(&hidden)?;
-            let selected = draft.select_device(&hidden, &logits, &tokens.narrow(0, 0, 1)?)?;
+            let logits = head(&hidden)?;
+            let selected =
+                draft.select_device(&hidden, &logits, &tokens.narrow(0, 0, 1)?, adaptive_width)?;
             output.copy_(&selected, 0)
         };
         let _guard = candle_core::cuda_backend::cuda_param_cache_scope(true);
@@ -522,6 +566,7 @@ impl DraftGraph {
         device.synchronize()?;
         Ok(Self {
             graph,
+            kv,
             context,
             tokens,
             padding,
@@ -531,13 +576,19 @@ impl DraftGraph {
         })
     }
 
-    fn replay(&self, context: &Tensor, anchor: u32, mask: u32) -> Result<Vec<u32>> {
-        let (capacity, hidden) = self.context.dims2()?;
+    fn replay(
+        &self,
+        drafter: &DFlashDrafter,
+        seq_id: usize,
+        context: &Tensor,
+        anchor: u32,
+    ) -> Result<Vec<u32>> {
+        let capacity = self.context.dim(0)?;
         let rows = context.dim(0)?;
         let start = capacity
             .checked_sub(rows)
             .ok_or_else(|| candle_core::Error::Msg("DFlash2 context overflow".into()))?;
-        let mut tokens = vec![mask; self.tokens.dim(0)?];
+        let mut tokens = vec![drafter.mask_token_id; self.tokens.dim(0)?];
         tokens[0] = anchor;
         let mut padding = vec![0f32; self.padding.dim(0)?];
         padding[..start].fill(f32::NEG_INFINITY);
@@ -547,14 +598,25 @@ impl DraftGraph {
         self.padding
             .copy_(&Tensor::new(padding.as_slice(), device)?, 0)?;
         let input = context.to_dtype(self.context.dtype())?;
-        let input = if input.layout().start_offset() == 0 {
-            input
+        if let Some(buffers) = &self.kv {
+            let input = if input.layout().start_offset() == 0 {
+                input
+            } else {
+                input.force_contiguous()?
+            };
+            let mut caches = drafter.draft_kv.lock().unwrap();
+            let kv = caches.entry(seq_id).or_default();
+            drafter.draft_model.update_context_kv(&input, kv)?;
+            for ((dst_k, dst_v), (k, v)) in buffers.layers.iter().zip(&kv.layers) {
+                for (dst, src) in [(dst_k, k), (dst_v, v)] {
+                    dst.narrow(0, 0, rows)?.copy_(src, start * src.dim(1)?)?;
+                }
+            }
         } else {
-            input.force_contiguous()?
-        };
-        self.context
-            .narrow(0, 0, rows)?
-            .copy_(&input, start * hidden)?;
+            // A full sliding window is a contiguous view with a nonzero offset.
+            // Copy from that offset directly into the captured context buffer.
+            self.context.slice_set(&input.contiguous()?, 0, start)?;
+        }
         self.graph.launch()?;
         self.output.to_vec1()
     }
@@ -562,13 +624,27 @@ impl DraftGraph {
 
 impl ModelRunner {
     #[cfg(all(feature = "cuda", feature = "graph"))]
-    pub(crate) fn capture_qwen4_draft(&self) -> Result<()> {
-        if let (Model::Qwen4(model), Some(drafter)) = (self.model(), &self.dflash_drafter) {
-            if drafter.draft_model.config.is_causal == Some(true) {
-                *drafter.graph.lock().unwrap() = Some(DraftGraph::capture(drafter, model)?);
-                crate::log_info!("Captured Qwen4 DFlash2 draft graph");
+    pub(crate) fn capture_dflash_draft(&self) -> Result<()> {
+        let Some(drafter) = &self.dflash_drafter else {
+            return Ok(());
+        };
+        let graph = match self.model() {
+            Model::Qwen4(m) if drafter.draft_model.config.is_causal == Some(true) => {
+                DraftGraph::capture(
+                    drafter,
+                    |ids| m.embed_forward(ids),
+                    |xs| m.forward_lm_head(xs),
+                )?
             }
-        }
+            Model::MuseGlimmer(m) => DraftGraph::capture(
+                drafter,
+                |ids| m.embed_forward(ids),
+                |xs| m.draft_lm_head(xs),
+            )?,
+            _ => return Ok(()),
+        };
+        *drafter.graph.lock().unwrap() = Some(graph);
+        crate::log_info!("Captured DFlash2 draft graph");
         Ok(())
     }
 
@@ -584,8 +660,9 @@ impl ModelRunner {
                 Model::Qwen3_5(model) => model.embed_forward(tokens),
                 Model::Qwen3_5MoE(model) => model.embed_forward(tokens),
                 Model::Qwen3VL(model) => model.embed_forward(tokens),
+                Model::MuseGlimmer(model) => model.embed_forward(tokens),
                 Model::Qwen4(model) => model.embed_forward(tokens),
-                _ => candle_core::bail!("DFlash2 supports Qwen3.5, Qwen3-VL and Qwen4 targets"),
+                _ => candle_core::bail!("target does not support DFlash2"),
             }
         };
         let lm_head_fn = |hidden: &Tensor| -> Result<Tensor> {
@@ -593,8 +670,9 @@ impl ModelRunner {
                 Model::Qwen3_5(model) => model.forward_lm_head(hidden),
                 Model::Qwen3_5MoE(model) => model.forward_lm_head(hidden),
                 Model::Qwen3VL(model) => model.forward_lm_head(hidden),
+                Model::MuseGlimmer(model) => model.draft_lm_head(hidden),
                 Model::Qwen4(model) => model.forward_lm_head(hidden),
-                _ => candle_core::bail!("DFlash2 supports Qwen3.5, Qwen3-VL and Qwen4 targets"),
+                _ => candle_core::bail!("target does not support DFlash2"),
             }
         };
         drafter.draft_tokens_for_seq(
@@ -666,7 +744,10 @@ impl ModelRunner {
         // Metal can verify the existing anchor in the same pass as the
         // proposals, including for hybrid Qwen3 targets. Sample every row
         // with the request strategy and emit only newly committed tokens.
-        let anchor_token = if self.device().is_metal() || matches!(self.model(), Model::Qwen4(_)) {
+        let anchor_token = if self.device().is_metal()
+            || !self.model().uses_hybrid_mamba()
+            || matches!(self.model(), Model::Qwen4(_))
+        {
             block_sampling = self.block_sampling(&seqs);
             if block_sampling.is_none() || drafter.build_draft_context(seq_info.id)?.is_none() {
                 return self
@@ -744,9 +825,11 @@ impl ModelRunner {
 
         #[cfg(all(feature = "cuda", feature = "graph"))]
         let from_graph = if let Some(graph) = drafter.graph.lock().unwrap().as_ref() {
-            let mut output = graph.replay(&target_hidden, anchor_token, drafter.mask_token_id)?;
-            let width = verify_window(&output[drafter.num_speculative_tokens..]);
-            output.truncate(width);
+            let mut output = graph.replay(drafter, seq_info.id, &target_hidden, anchor_token)?;
+            if output.len() > drafter.num_speculative_tokens {
+                let width = verify_window(&output[drafter.num_speculative_tokens..]);
+                output.truncate(width);
+            }
             Some(output)
         } else {
             None
@@ -773,6 +856,7 @@ impl ModelRunner {
         let replayed = if let Some(logits) = self.try_replay_verify_graph(&block)? {
             let layer_hiddens = match self.model() {
                 Model::Qwen4(model) => Some(model.verify_hiddens(verify_len)?),
+                Model::MuseGlimmer(model) => Some(model.verify_hiddens(verify_len)?),
                 Model::Qwen3_5(model) => model.take_dflash_verify_hiddens(verify_len),
                 Model::Qwen3_5MoE(model) => model.take_dflash_verify_hiddens(verify_len),
                 Model::Qwen3VL(model) => model.take_dflash_verify_hiddens(verify_len),
@@ -822,6 +906,7 @@ impl ModelRunner {
         let sample_time = t.elapsed();
         let commit_len = 1 + verify_result.num_accepted;
         if verify_result.num_accepted < verify_result.num_proposed
+            && self.model().uses_hybrid_mamba()
             && !self.rollback_mamba(seq_info.id, commit_len)?
         {
             candle_core::bail!(
@@ -1019,6 +1104,7 @@ impl ModelRunner {
             let verify_result = verify_draft_greedy(&per_seq_logits, drafts)?;
             let commit_len = 1 + verify_result.num_accepted;
             if verify_result.num_accepted < verify_result.num_proposed
+                && self.model().uses_hybrid_mamba()
                 && !self.rollback_mamba_at(seq_info.id, commit_len, offset)?
             {
                 candle_core::bail!(
@@ -1057,14 +1143,14 @@ pub(crate) fn prepare_dflash(
     let loader = crate::utils::downloader::Downloader::new(model_id, weight_path, None);
     let (draft_paths, is_gguf) = loader
         .prepare_draft_model_weights(econfig.hf_token.clone(), econfig.hf_token_path.clone())?;
-    if is_gguf {
-        candle_core::bail!("DFlash2 draft models must use safetensors weights");
-    }
-
-    let config_data = std::fs::read(draft_paths.get_config_filename())
-        .map_err(|e| candle_core::Error::Msg(format!("Failed to read DFlash2 config: {e}")))?;
-    let draft_config: DFlashModelConfig = serde_json::from_slice(&config_data)
-        .map_err(|e| candle_core::Error::Msg(format!("Failed to parse DFlash2 config: {e}")))?;
+    let draft_config: DFlashModelConfig = if is_gguf {
+        crate::utils::gguf_dflash::config(&draft_paths.filenames[0])?
+    } else {
+        let data = std::fs::read(draft_paths.get_config_filename())
+            .map_err(|e| candle_core::Error::Msg(format!("Failed to read DFlash2 config: {e}")))?;
+        serde_json::from_slice(&data)
+            .map_err(|e| candle_core::Error::Msg(format!("Failed to parse DFlash2 config: {e}")))?
+    };
     let proposals = draft_config.validate_target(
         target.num_hidden_layers,
         target.hidden_size,

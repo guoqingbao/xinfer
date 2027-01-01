@@ -48,11 +48,6 @@ fn ordinals() -> HashMap<String, usize> {
     map
 }
 
-#[cfg(not(any(feature = "cuda", feature = "metal")))]
-pub(in crate::agent) async fn snapshot() -> Snapshot {
-    Snapshot::default()
-}
-
 #[cfg(any(feature = "metal", test))]
 fn metal_budget(total: u64, allocated: u64, available: u64) -> Gpu {
     // Metal reports this process's allocations. The supervised worker exits
@@ -66,7 +61,7 @@ fn metal_budget(total: u64, allocated: u64, available: u64) -> Gpu {
     }
 }
 
-#[cfg(all(feature = "metal", not(feature = "cuda")))]
+#[cfg(feature = "metal")]
 pub(in crate::agent) async fn snapshot() -> Snapshot {
     let Some(device) = metal::Device::system_default() else {
         return Snapshot::default();
