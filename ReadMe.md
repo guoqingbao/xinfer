@@ -25,7 +25,13 @@
 
 ### 📦 Install
 
-**Linux and macOS**
+**macOS desktop app (Apple silicon, macOS 14 or later)**
+
+Download `xinfer-desktop-*.dmg` from [GitHub Releases](https://github.com/guoqingbao/xinfer/releases/latest). Open the disk image, drag **xInfer** to **Applications**, then launch it. Choose a cached model or browse for a GGUF file or model folder and click **Start xInfer**. The app includes Agent, Chat and the Metal inference server. Choose English (default) or Simplified Chinese in the title bar. **LAN access** shares all three services on a trusted network. Click the URL to copy the OpenAI-compatible API base URL.
+
+Builds ending in `-adhoc.dmg` are unnotarized and macOS may block them. See the [desktop guide](desktop/README.md) for details.
+
+**Linux and macOS CLI**
 
 **Option 1 — Install DEB or Python package**
 ```bash

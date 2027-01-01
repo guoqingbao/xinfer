@@ -48,6 +48,19 @@ async fn run(cli: Option<Args>) -> Result<()> {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();
+    if args.list_local_models {
+        println!("{}", xinfer::agent::local_models().await);
+        return Ok(());
+    }
+    #[cfg(feature = "metal")]
+    if args.estimate_kv_cache.is_some()
+        && !args
+            .model_id
+            .as_deref()
+            .is_some_and(|p| std::path::Path::new(p).exists())
+    {
+        candle_core::bail!("KV estimation requires a local model");
+    }
     let gguf_paths = args.prepare_model_args()?;
     if args.agent {
         args.ui_server = true;
@@ -101,6 +114,8 @@ async fn run(cli: Option<Args>) -> Result<()> {
         || args.ui_server
         || args.pd_server
         || (!interactive && args.prompts.is_none() && args.batch.is_none());
+    #[cfg(feature = "metal")]
+    let server = server && args.estimate_kv_cache.is_none();
 
     let prompts = match (&args.prompts, interactive) {
         (Some(prompts), false) => prompts.clone(),
@@ -269,6 +284,30 @@ async fn run(cli: Option<Args>) -> Result<()> {
         args.draft_model.clone(),
     );
     econfig.gguf_paths = gguf_paths;
+    #[cfg(feature = "metal")]
+    if let Some(resident) = args.estimate_kv_cache {
+        use xinfer::utils::{
+            init_config_tokenizer, kvcache_allocator::KVCacheAllocator, prepare_engine_config,
+        };
+        let (paths, gguf, config, tokenizer, _, mut generation) = init_config_tokenizer(&econfig)?;
+        let (engine, _) = prepare_engine_config(&econfig, &config, &tokenizer, &mut generation);
+        let resident = if resident == 0 {
+            paths
+                .get_weight_filenames()
+                .iter()
+                .try_fold(0u64, |sum, p| {
+                    p.metadata().map(|m| sum.saturating_add(m.len()))
+                })?
+        } else {
+            resident
+        };
+        let ranges = KVCacheAllocator::desktop_kv_ranges(&engine, &config, dtype, resident, gguf)?;
+        println!(
+            "{}",
+            serde_json::to_string(&ranges).map_err(candle_core::Error::msg)?
+        );
+        return Ok(());
+    }
     econfig.prompt_ngram_cache = true;
     for spec in &args.lora {
         let Some((name, source)) = spec.split_once('=') else {

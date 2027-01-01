@@ -450,6 +450,9 @@ export function ServerSettings({ db, notify }) {
         .toLowerCase()
         .includes(query.trim().toLowerCase()),
   )
+  const afterStop = db.desktop
+    ? t('The app will return to model selection.', '应用将返回模型选择界面。')
+    : t('Start xInfer from the terminal to reconnect.', '请在终端中重新启动 xInfer 后再连接。')
   const disabled = !db.managed || !!status
   return (
     <>
@@ -556,10 +559,7 @@ export function ServerSettings({ db, notify }) {
         {status ? (
           <div className="note" role="status">
             {status === 'stop' ? (
-              t(
-                'Shutdown requested. Start xInfer from the terminal to reconnect.',
-                '已请求停止。请在终端中启动 xInfer 后重新连接。',
-              )
+              t('Shutdown requested. ', '已请求停止。') + afterStop
             ) : (
               <strong>
                 <LoaderCircle className="spin" />
@@ -739,9 +739,9 @@ export function ServerSettings({ db, notify }) {
           <div>
             {action === 'stop'
               ? t(
-                  'Stop the server? This interrupts active inference and agent turns and cancels pending approvals. Start xInfer again from the terminal to reconnect.',
-                  '确定停止服务吗？正在进行的推理和智能体任务将中断，待审批的操作将取消。请在终端中重新启动 xInfer 后再连接。',
-                )
+                  'Stop the server? This interrupts active inference and agent turns and cancels pending approvals. ',
+                  '确定停止服务吗？正在进行的推理和智能体任务将中断，待审批的操作将取消。',
+                ) + afterStop
               : action === 'set_engram'
                 ? pending.enabled
                   ? t('Restart and preload the complete Engram tables? Startup may take several minutes and requires enough available RAM.',

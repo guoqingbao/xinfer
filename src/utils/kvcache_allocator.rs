@@ -20,9 +20,7 @@ use super::{
     gemma4_kv_cache_layout, gemma4_num_kv_caches, gemma4_per_layer_cache_config,
     qwen3_hybrid_layer_types, resolve_qwen3_hybrid_config,
 };
-#[cfg(feature = "cuda")]
-use crate::utils::config::KvCacheDtype;
-use crate::utils::config::{Config, EngineConfig};
+use crate::utils::config::{Config, EngineConfig, KvCacheDtype};
 use candle_core::{DType, Device, Result, Tensor};
 use std::fmt;
 
@@ -209,6 +207,16 @@ impl fmt::Display for KVCacheError {
 }
 
 impl std::error::Error for KVCacheError {}
+
+#[cfg(feature = "metal")]
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct DesktopKVRange {
+    dtype: String,
+    auto_tokens: usize,
+    recommended_tokens: usize,
+    max_tokens: usize,
+    step_bytes: usize,
+}
 
 /// Main allocator struct for platform-aware KVCache memory planning
 #[allow(dead_code)]
@@ -1069,6 +1077,37 @@ impl KVCacheAllocator {
         self.per_layer_cache_config = Some(configs);
     }
 
+    // Both the pre-load preview and the live planner reserve workspace and
+    // hybrid state out of the same fraction of available memory.
+    fn cache_budgets(
+        &self,
+        available: u64,
+        workspace: &GpuMemoryBudget,
+        mamba_fraction: Option<f32>,
+    ) -> (u64, Option<u64>) {
+        let fraction = mamba_fraction
+            .map(f64::from)
+            .unwrap_or(DEFAULT_HYBRID_MAMBA_FRACTION)
+            .clamp(0.0, MAX_HYBRID_MAMBA_FRACTION);
+        let mamba = self.hybrid_mamba_slot_bytes.filter(|_| fraction > 0.0).map(|slot| {
+            let target = (available as f64 * fraction) as u64;
+            if target > 0 && target < slot as u64 {
+                crate::log_warn!(
+                    "Hybrid mamba budget {:.2} MB is smaller than one slot {:.2} MB; bumping to one slot.",
+                    target as f64 / SIZE_IN_MB,
+                    slot as f64 / SIZE_IN_MB
+                );
+                slot as u64
+            } else {
+                target
+            }
+        });
+        let kv = available
+            .saturating_sub(workspace.total_bytes)
+            .saturating_sub(mamba.unwrap_or(0));
+        (kv, mamba)
+    }
+
     pub fn plan(&self, device_ids: &[usize], econfig: &mut EngineConfig) -> Result<()> {
         self.plan_with_reserve(device_ids, econfig, 0)
     }
@@ -1096,55 +1135,23 @@ impl KVCacheAllocator {
                 // attention workspaces, and CUDA graph buffers; do not spend it
                 // on KV just to make a one-request estimate fit.
                 let runtime_available = self.get_free_memory(device_ids)?.saturating_sub(reserve);
-                // The workspace reserve is part of the kv_fraction budget too:
-                // the report above explicitly promises that only the remainder
-                // is available for physical KV blocks. Keep the allocation and
-                // the reported budget consistent, otherwise the KV tensors can
-                // consume FlashInfer/CUTLASS/MoE/MLA memory before scheduling
-                // has even been considered.
-                let mut kv_budget =
-                    available_before_reserve.saturating_sub(workspace_budget.total_bytes);
-                let mut mamba_budget = 0u64;
-                let mut mamba_budget_slots = 0usize;
-                let mut mamba_budget_enabled = false;
-
-                if let Some(slot_bytes) = self.hybrid_mamba_slot_bytes {
-                    let requested_fraction = econfig
-                        .mamba_fraction
-                        .map(|f| f as f64)
-                        .unwrap_or(DEFAULT_HYBRID_MAMBA_FRACTION)
-                        .clamp(0.0, MAX_HYBRID_MAMBA_FRACTION);
-                    if requested_fraction > 0.0 {
-                        mamba_budget_enabled = true;
-
-                        let mut target_budget =
-                            ((available_before_reserve as f64) * requested_fraction) as u64;
-                        let min_one_slot = slot_bytes as u64;
-                        if target_budget > 0 && target_budget < min_one_slot {
-                            crate::log_warn!(
-                                "Hybrid mamba budget {:.2} MB is smaller than one slot {:.2} MB; bumping to one slot.",
-                                target_budget as f64 / SIZE_IN_MB,
-                                min_one_slot as f64 / SIZE_IN_MB
-                            );
-                            target_budget = min_one_slot;
-                        }
-
-                        if target_budget >= available_before_reserve {
-                            candle_core::bail!(
-                                "Hybrid mamba budget ({:.2} GB) leaves no memory for KV cache. Reduce mamba_fraction.",
-                                target_budget as f64 / SIZE_IN_GB,
-                            );
-                        }
-
-                        mamba_budget = target_budget;
-                        kv_budget = kv_budget.saturating_sub(mamba_budget);
-                        mamba_budget_slots = if slot_bytes == 0 {
-                            0
-                        } else {
-                            (mamba_budget as usize / slot_bytes).max(1)
-                        };
-                    }
+                let (kv_budget, mamba) = self.cache_budgets(
+                    available_before_reserve,
+                    &workspace_budget,
+                    econfig.mamba_fraction,
+                );
+                let mamba_budget_enabled = mamba.is_some();
+                let mamba_budget = mamba.unwrap_or(0);
+                if mamba_budget_enabled && mamba_budget >= available_before_reserve {
+                    candle_core::bail!(
+                        "Hybrid mamba budget ({:.2} GB) leaves no memory for KV cache. Reduce mamba_fraction.",
+                        mamba_budget as f64 / SIZE_IN_GB,
+                    );
                 }
+                let mamba_budget_slots = self
+                    .hybrid_mamba_slot_bytes
+                    .and_then(|slot| (mamba_budget as usize).checked_div(slot))
+                    .map_or(0, |slots| slots.max(1));
 
                 match self.plan_allocation(kv_budget, device_ids.len()) {
                     Ok(allocation) => {
@@ -1338,6 +1345,102 @@ impl KVCacheAllocator {
         let blocks_per_seq = (model_len + self.block_size - 1) / self.block_size;
         let num_blocks = num_seqs * blocks_per_seq;
         num_blocks * self.per_block_bytes()
+    }
+
+    /// All choices share one memory snapshot. The first is the desktop default.
+    /// The live planner still validates the chosen size after loading the weights.
+    #[cfg(feature = "metal")]
+    pub fn desktop_kv_ranges(
+        engine: &EngineConfig,
+        config: &Config,
+        dtype: DType,
+        resident: u64,
+        gguf: bool,
+    ) -> Result<Vec<DesktopKVRange>> {
+        // Model weights are the only input we have to estimate before loading.
+        let free = Self::new(engine, config, dtype)
+            .get_rank_free_memory(0)?
+            .saturating_sub(resident);
+        Ok(Self::desktop_kv_options(engine, config, dtype, free, gguf))
+    }
+
+    #[cfg(feature = "metal")]
+    fn desktop_kv_options(
+        engine: &EngineConfig,
+        config: &Config,
+        dtype: DType,
+        free: u64,
+        gguf: bool,
+    ) -> Vec<DesktopKVRange> {
+        use crate::utils::config::ModelType;
+        use KvCacheDtype::*;
+        let mut engine = engine.clone();
+        engine.kvcache_dtype = Auto;
+        let native = Self::new(&engine, config, dtype);
+        if native.kv_backend.is_deepseek_v4() {
+            return vec![];
+        }
+        let budget = (free as f64 * native.kv_fraction) as u64;
+        let mut ranges = vec![native.desktop_kv_steps(budget, engine.mamba_fraction)];
+        if !native.kv_backend.is_flash()
+            || native.num_kv_layers == 0
+            || matches!(
+                config
+                    .architectures
+                    .as_deref()
+                    .and_then(ModelType::from_architectures),
+                Some(ModelType::HyV4Flash)
+            )
+        {
+            return ranges;
+        }
+        // QSA and Neutrino2 can use native or Q8_0 pages. Metal FP8 and
+        // TurboQuant kernels require 32-token pages and 128/256-wide heads.
+        if native.supports_q8_0_layout() {
+            engine.kvcache_dtype = Q8_0;
+            let q8 =
+                Self::new(&engine, config, dtype).desktop_kv_steps(budget, engine.mamba_fraction);
+            ranges.insert(if gguf { 0 } else { 1 }, q8);
+        }
+        if !native.neutrino2
+            && native.qsa_bytes_per_block == 0
+            && native.block_size == 32
+            && (0..native.num_kv_layers).all(|i| matches!(native.layer_kv_config(i).1, 128 | 256))
+        {
+            for cache in [Fp8, Turbo8, Turbo4, Turbo3] {
+                engine.kvcache_dtype = cache;
+                ranges.push(
+                    Self::new(&engine, config, dtype)
+                        .desktop_kv_steps(budget, engine.mamba_fraction),
+                );
+            }
+        }
+        ranges
+    }
+
+    #[cfg(feature = "metal")]
+    fn desktop_kv_steps(&self, budget: u64, mamba_fraction: Option<f32>) -> DesktopKVRange {
+        const STEP: usize = 4096;
+        let (bytes, _) =
+            self.cache_budgets(budget, &self.compute_workspace_budget(), mamba_fraction);
+        // Auto can keep more physical blocks than fit in one request's
+        // context. The Custom slider controls a single context in 4K steps.
+        let (auto_tokens, steps) = self.plan_allocation(bytes, 1).map_or((0, 0), |plan| {
+            (
+                plan.max_kv_cache_tokens,
+                plan.max_model_len.min(self.config_model_len) / STEP,
+            )
+        });
+        // Round the 30% extension down to whole steps and never exceed the
+        // model's context, even when memory would allow a larger cache.
+        let max_steps = (steps + steps * 3 / 10).min(self.config_model_len / STEP);
+        DesktopKVRange {
+            dtype: self.kvcache_dtype.to_string(),
+            auto_tokens,
+            recommended_tokens: steps * STEP,
+            max_tokens: max_steps * STEP,
+            step_bytes: self.calculate_required_memory(1, STEP),
+        }
     }
 
     /// Query available GPU memory for a single device (platform-aware)
@@ -1693,9 +1796,11 @@ impl KVCacheAllocator {
                         >= 80));
         #[cfg(not(feature = "cuda"))]
         let cuda = false;
-        (device.is_metal() || cuda)
-            && self.kv_backend.is_flash()
-            && !pd
+        (device.is_metal() || cuda) && !pd && self.supports_q8_0_layout()
+    }
+
+    fn supports_q8_0_layout(&self) -> bool {
+        self.kv_backend.is_flash()
             && self.num_kv_layers > 0
             && (0..self.num_kv_layers).all(|idx| {
                 let (_, _, d) = self.layer_flash_key_value_block_shape(idx);
@@ -2121,6 +2226,103 @@ mod tests {
 
     #[cfg(feature = "metal")]
     #[test]
+    fn desktop_cache_range_rounds_down_after_workspace_and_model_limits() {
+        let model: Config = serde_json::from_value(serde_json::json!({
+            "architectures": ["LlamaForCausalLM"], "num_attention_heads": 16,
+            "num_key_value_heads": 4, "max_position_embeddings": 10000,
+            "hidden_size": 2048, "num_hidden_layers": 8, "rms_norm_eps": 1e-6,
+            "hidden_act": "silu"
+        }))
+        .unwrap();
+        let engine = EngineConfig {
+            block_size: 32,
+            num_shards: Some(1),
+            ..Default::default()
+        };
+        let mut allocator = KVCacheAllocator::new(&engine, &model, DType::F16);
+        let workspace = allocator.compute_workspace_budget().total_bytes;
+        let step = 4096 * 8 * 4 * 128 * 2 * 2;
+        let check = |allocator: &KVCacheAllocator, budget, recommended: usize, max: usize| {
+            let preview = allocator.desktop_kv_steps(budget, None);
+            assert_eq!(preview.step_bytes, step);
+            assert_eq!(preview.recommended_tokens, recommended * 4096);
+            assert_eq!(preview.max_tokens, max * 4096);
+            preview.auto_tokens
+        };
+        let budget = |n: u64| workspace + n * step as u64;
+        assert_eq!(check(&allocator, 0, 0, 0), 0);
+        assert_eq!(check(&allocator, budget(2) - 1, 1, 1), 8192 - 32);
+        assert_eq!(check(&allocator, budget(2), 2, 2), 8192);
+        assert_eq!(check(&allocator, budget(3), 2, 2), 12288);
+        allocator.config_model_len = 12 * 4096 + 4095;
+        check(&allocator, budget(3), 3, 3);
+        check(&allocator, budget(4), 4, 5);
+        check(&allocator, budget(9), 9, 11);
+        check(&allocator, budget(10), 10, 12);
+        allocator.config_model_len = 64 * 4096;
+        check(&allocator, budget(10), 10, 13);
+        check(&allocator, budget(21), 21, 27);
+        allocator.hybrid_mamba_slot_bytes = Some(2 * step);
+        assert_eq!(check(&allocator, budget(2), 0, 0), 0);
+        assert_eq!(check(&allocator, budget(3), 1, 1), 4096);
+        assert_eq!(
+            allocator.desktop_kv_steps(budget(3), Some(0.0)).auto_tokens,
+            12288
+        );
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn desktop_cache_types_follow_metal_layout_and_model_format() {
+        let mut model: Config = serde_json::from_value(serde_json::json!({
+            "architectures": ["LlamaForCausalLM"], "num_attention_heads": 16,
+            "num_key_value_heads": 4, "max_position_embeddings": 131072,
+            "hidden_size": 2048, "num_hidden_layers": 8, "rms_norm_eps": 1e-6,
+            "hidden_act": "silu"
+        }))
+        .unwrap();
+        let engine = EngineConfig {
+            block_size: 32,
+            num_shards: Some(1),
+            ..Default::default()
+        };
+        let step = 4096 * 8 * 4 * 128 * 2 * 2;
+        let options =
+            KVCacheAllocator::desktop_kv_options(&engine, &model, DType::F16, 1 << 30, true);
+        let sizes: Vec<_> = options
+            .iter()
+            .map(|r| (r.dtype.as_str(), r.step_bytes))
+            .collect();
+        let rows = 4096 * 8 * 4;
+        assert_eq!(
+            sizes,
+            [
+                ("q8_0", rows * 4 * 34 * 2),
+                ("auto", step),
+                ("fp8", rows * 256),
+                ("turbo8", rows * (256 + 64 + 4)),
+                ("turbo4", rows * (128 + 8)),
+                ("turbo3", rows * (48 + 64 + 8))
+            ]
+        );
+        let other =
+            KVCacheAllocator::desktop_kv_options(&engine, &model, DType::F16, 1 << 30, false);
+        assert_eq!(other[0].dtype, "auto");
+        assert!(options[0].recommended_tokens > other[0].recommended_tokens);
+        model.head_dim = Some(64);
+        let options =
+            KVCacheAllocator::desktop_kv_options(&engine, &model, DType::F16, 1 << 30, true);
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0].dtype, "q8_0");
+        model.head_dim = Some(80);
+        let options =
+            KVCacheAllocator::desktop_kv_options(&engine, &model, DType::F16, 1 << 30, true);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].dtype, "auto");
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
     fn metal_qsa_workspace_tracks_packed_rows_and_topk() {
         let mut model: Config = serde_json::from_value(serde_json::json!({
             "architectures": ["Qwen4ForCausalLM"], "num_attention_heads": 16,
@@ -2136,6 +2338,12 @@ mod tests {
             ..Default::default()
         };
         let allocator = KVCacheAllocator::new(&engine, &model, DType::F16);
+        let options =
+            KVCacheAllocator::desktop_kv_options(&engine, &model, DType::F16, 1 << 30, true);
+        assert_eq!(
+            options.iter().map(|r| r.dtype.as_str()).collect::<Vec<_>>(),
+            ["q8_0", "auto"]
+        );
         let budget = allocator.compute_workspace_budget();
         assert_eq!(budget.qsa_workspace_bytes, 48 << 20);
         assert_eq!(

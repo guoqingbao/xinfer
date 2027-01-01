@@ -17,6 +17,7 @@ use crate::utils::image::{
     compute_tokens_per_image, get_tensor_raw_data, load_image_from_base64, load_image_from_url,
     ImageData, ImageProcessConfig, ImageProcessTrait, IMAGE_PLACEHOLDER,
 };
+use axum::extract::ConnectInfo;
 use axum::http::{self, StatusCode};
 use axum::response::{sse::KeepAliveStream, IntoResponse, Sse};
 use axum::routing::{get, post};
@@ -783,6 +784,15 @@ pub struct Args {
     /// Size of a block
     #[arg(long)]
     pub max_model_len: Option<usize>,
+
+    /// Print local model metadata and placement estimates as JSON without loading weights.
+    #[arg(long)]
+    pub list_local_models: bool,
+
+    /// Estimate the desktop KV range before loading weights. Zero uses file sizes.
+    #[cfg(feature = "metal")]
+    #[arg(long, hide = true, value_name = "RESIDENT_BYTES")]
+    pub estimate_kv_cache: Option<u64>,
 
     /// Model source: Hugging Face model id, local HF-style directory, or local GGUF file.
     #[arg(long = "m")]
@@ -1663,6 +1673,48 @@ pub fn ensure_server_addr_available(addr: &ServerAddr) -> candle_core::Result<()
     Ok(())
 }
 
+// The CLI keeps its adjacent-port convention. The desktop launcher can
+// move either WebUI independently when a neighboring port is occupied.
+pub(crate) struct WebPorts {
+    pub chat: u16,
+    pub agent: Option<u16>,
+}
+
+impl WebPorts {
+    pub(crate) fn for_api(api: u16) -> Result<Self> {
+        let explicit =
+            desktop_chat_dir().and_then(|_| std::env::var("XINFER_DESKTOP_WEB_PORTS").ok());
+        Self::resolve(api, explicit.as_deref())
+    }
+
+    fn resolve(api: u16, explicit: Option<&str>) -> Result<Self> {
+        if let Some(ports) = explicit {
+            let pair = ports
+                .split_once(',')
+                .and_then(|(a, b)| Some((a.parse::<u16>().ok()?, b.parse::<u16>().ok()?)));
+            if let Some((chat, agent)) = pair {
+                if chat != 0 && agent != 0 && chat != agent && chat != api && agent != api {
+                    return Ok(Self {
+                        chat,
+                        agent: Some(agent),
+                    });
+                }
+            }
+            candle_core::bail!("Invalid desktop WebUI ports");
+        }
+        let chat = api.checked_add(1).ok_or_else(|| {
+            candle_core::Error::Msg(
+                "Cannot start UI server because API port 65535 has no following UI port."
+                    .to_owned(),
+            )
+        })?;
+        Ok(Self {
+            chat,
+            agent: api.checked_add(2),
+        })
+    }
+}
+
 /// Check API and optional UI bind targets before loading a model.
 pub fn ensure_server_bindings_available(
     addr: &ServerAddr,
@@ -1673,12 +1725,7 @@ pub fn ensure_server_bindings_available(
             candle_core::bail!("--ui-server is not supported with Unix sockets.");
         };
         ensure_server_addr_available(addr)?;
-        let ui_port = sock_addr.port().checked_add(1).ok_or_else(|| {
-            candle_core::Error::Msg(
-                "Cannot start UI server because API port 65535 has no following UI port."
-                    .to_string(),
-            )
-        })?;
+        let ui_port = WebPorts::for_api(sock_addr.port())?.chat;
         let ui_addr = ServerAddr::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), ui_port));
         ensure_server_addr_available(&ui_addr)?;
     } else {
@@ -1708,12 +1755,7 @@ pub fn ensure_server_bindings_or_exit(
         let ServerAddr::Tcp(sock_addr) = addr else {
             candle_core::bail!("--ui-server is not supported with Unix sockets.");
         };
-        let ui_port = sock_addr.port().checked_add(1).ok_or_else(|| {
-            candle_core::Error::Msg(
-                "Cannot start UI server because API port 65535 has no following UI port."
-                    .to_string(),
-            )
-        })?;
+        let ui_port = WebPorts::for_api(sock_addr.port())?.chat;
         crate::utils::ensure_port_free(&format!("0.0.0.0:{ui_port}"));
     }
 
@@ -1726,6 +1768,33 @@ fn ui_api_config_for_addr(sock_addr: SocketAddr) -> (Option<u16>, Option<String>
     } else {
         (None, Some(format!("http://{sock_addr}/v1/")))
     }
+}
+
+pub(crate) fn desktop_chat_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("XINFER_DESKTOP_CHAT_DIR").map(std::path::PathBuf::from)
+}
+
+pub(crate) static DESKTOP_API_KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+// The bundled Agent and Chat use loopback. Check the TCP peer, never
+// forwarded headers, before granting that exception on a LAN launch.
+async fn desktop_auth(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if peer.ip().is_loopback()
+        || DESKTOP_API_KEY
+            .get()
+            .is_some_and(|key| crate::agent::authorized(req.headers(), key))
+    {
+        return next.run(req).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(http::header::WWW_AUTHENTICATE, "Bearer")],
+    )
+        .into_response()
 }
 
 /// Start the API server.
@@ -1796,10 +1865,33 @@ pub async fn run_server(
         mcp_manager,
     };
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let desktop_chat = desktop_chat_dir().filter(|_| with_ui_server);
+    let mut desktop_lan = None;
+    let cors = CorsLayer::new().allow_methods(Any).allow_headers(Any);
+    let cors = match (&addr, &desktop_chat) {
+        (ServerAddr::Tcp(api), Some(_)) => {
+            let port = WebPorts::for_api(api.port())?.chat;
+            let mut origins =
+                vec![http::HeaderValue::from_str(&format!("http://127.0.0.1:{port}")).unwrap()];
+            if !api.ip().is_loopback() {
+                let ip = std::env::var("XINFER_DESKTOP_LAN")
+                    .ok()
+                    .and_then(|host| host.parse::<Ipv4Addr>().ok());
+                let Some(ip) = ip.filter(|ip| !ip.is_loopback() && !ip.is_unspecified()) else {
+                    candle_core::bail!("Missing desktop LAN address");
+                };
+                if DESKTOP_API_KEY.get().is_none() {
+                    candle_core::bail!("Missing desktop LAN key");
+                }
+                desktop_lan = Some(ip);
+                origins.push(http::HeaderValue::from_str(&format!("http://{ip}:{port}")).unwrap());
+            }
+            // A wildcard does not authorize the browser's Authorization header.
+            cors.allow_origin(origins)
+                .allow_headers([http::header::AUTHORIZATION, http::header::CONTENT_TYPE])
+        }
+        _ => cors.allow_origin(Any),
+    };
 
     let app = Router::new()
         .route(
@@ -1880,8 +1972,15 @@ pub async fn run_server(
         .route("/tokenize", post(server::tokenize))
         .route("/detokenize", post(server::detokenize))
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024)) // 100MB body size limit
-        .layer(cors)
         .with_state(Arc::new(server_data));
+
+    let app = if desktop_lan.is_some() {
+        app.layer(axum::middleware::from_fn(desktop_auth))
+    } else {
+        app
+    };
+    // Keep browser preflight outside authentication.
+    let app = app.layer(cors);
 
     let app = if let Some(telemetry) = telemetry {
         app.layer(axum::middleware::from_fn_with_state(
@@ -1933,26 +2032,62 @@ pub async fn run_server(
             }
 
             tasks.push(tokio::spawn(async move {
-                if let Err(e) = axum::serve(listener, app).await {
+                if let Err(e) = axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                {
                     eprintln!("API server error: {e:?}");
                 }
             }));
 
             if with_ui_server {
-                let ui_port = sock_addr.port().checked_add(1).ok_or_else(|| {
-                    candle_core::Error::Msg(
-                        "Cannot start UI server because API port 65535 has no following UI port."
-                            .to_string(),
-                    )
-                })?;
+                let ui_port = WebPorts::for_api(sock_addr.port())?.chat;
                 let (api_port, api_url) = ui_api_config_for_addr(sock_addr);
-                tasks.push(tokio::spawn(async move {
-                    match api_url {
-                        Some(api_url) => start_ui_server(ui_port, None, Some(api_url), None).await,
-                        None => start_ui_server(ui_port, api_port, None, None).await,
-                    }
-                    .unwrap();
-                }));
+                // Serve the bundled dist on the same interface as the API.
+                // A remote browser supplies its own key in Chat settings.
+                if let Some(dir) = desktop_chat {
+                    let listener = tokio::net::TcpListener::bind((sock_addr.ip(), ui_port))
+                        .await
+                        .map_err(candle_core::Error::wrap)?;
+                    let chat = Router::new()
+                        .route(
+                            "/app-config.json",
+                            get(
+                                move |ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
+                                    let host = if peer.ip().is_loopback() {
+                                        Ipv4Addr::LOCALHOST
+                                    } else {
+                                        desktop_lan.unwrap_or(Ipv4Addr::LOCALHOST)
+                                    };
+                                    let url = format!("http://{host}:{}/v1/", sock_addr.port());
+                                    Json(json!({"serverUrl": url, "apiKey": ""}))
+                                },
+                            ),
+                        )
+                        .fallback_service(tower_http::services::ServeDir::new(dir));
+                    tasks.push(tokio::spawn(async move {
+                        if let Err(e) = axum::serve(
+                            listener,
+                            chat.into_make_service_with_connect_info::<SocketAddr>(),
+                        )
+                        .await
+                        {
+                            eprintln!("Desktop chat server error: {e}");
+                        }
+                    }));
+                } else {
+                    tasks.push(tokio::spawn(async move {
+                        match api_url {
+                            Some(api_url) => {
+                                start_ui_server(ui_port, None, Some(api_url), None).await
+                            }
+                            None => start_ui_server(ui_port, api_port, None, None).await,
+                        }
+                        .unwrap();
+                    }));
+                }
             }
         }
         #[cfg(not(unix))]
@@ -2657,6 +2792,20 @@ mod tests {
 
         drop(listener);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn desktop_web_ports_are_distinct_and_do_not_move_the_api() {
+        let ports = WebPorts::resolve(65535, Some("18550,18563")).unwrap();
+        assert_eq!((ports.chat, ports.agent), (18550, Some(18563)));
+        for invalid in [
+            "", "1", "0,1", "1,0", "2,2", "80,2", "2,80", "1,65536", "1,2,3",
+        ] {
+            assert!(WebPorts::resolve(80, Some(invalid)).is_err());
+        }
+        let cli = WebPorts::resolve(8000, None).unwrap();
+        assert_eq!((cli.chat, cli.agent), (8001, Some(8002)));
+        assert!(WebPorts::resolve(65534, None).unwrap().agent.is_none());
     }
 
     #[test]

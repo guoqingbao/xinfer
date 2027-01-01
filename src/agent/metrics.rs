@@ -267,6 +267,14 @@ pub(crate) async fn observe_api(
     );
     res
 }
+// Frequent title-bar polls only need the scheduler counters, not history,
+// hardware monitoring or the session list.
+pub(super) async fn runtime(State(app): State<App>) -> Json<Value> {
+    let live = poll_snapshot(&app.engine, &app.last_live, LLMEngine::agent_snapshot);
+    let last_rate = app.rec.recent.lock().back().map(|(_, rate)| *rate);
+    Json(json!({"model":app.model, "live":live, "last_rate":last_rate}))
+}
+
 #[derive(Deserialize)]
 pub(super) struct StatsQuery {
     range: String,

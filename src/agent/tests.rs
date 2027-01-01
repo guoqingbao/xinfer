@@ -1082,6 +1082,11 @@ async fn loading_workspace_is_responsive_until_ready() -> Result<()> {
             && html.contains("<progress")
     );
     assert!(!html.contains("#token="));
+    let progress = client.get(format!("{url}/api/runtime")).send().await?;
+    assert_eq!(progress.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let counts: Value = progress.json().await?;
+    assert_eq!(counts.as_object().unwrap().len(), 2);
+    assert!(counts["loaded"].is_u64() && counts["total"].is_u64());
     let closing = CancellationToken::new();
     let shutdown = closing.clone();
     let app = Router::new().route("/", get(|| async { "ready" })).route(

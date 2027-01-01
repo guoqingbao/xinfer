@@ -219,6 +219,12 @@ mod unix {
     fn attach(socket: UnixStream) -> Result<()> {
         socket.peer_addr()?;
         let (secret, restored, actions) = read_login(&socket)?;
+        if let Some(key) = desktop_key(&socket)? {
+            ensure!(
+                crate::server::DESKTOP_API_KEY.set(key).is_ok(),
+                "Duplicate API key"
+            );
+        }
         ensure!(
             CHILD
                 .set((Mutex::new(socket), secret, restored, actions))
@@ -226,6 +232,23 @@ mod unix {
             "Duplicate controller"
         );
         Ok(())
+    }
+
+    // Only a desktop LAN launch appends a separate key to the private
+    // handoff. Keep it out of argv, inherited environments and Agent tools.
+    fn desktop_key(mut input: impl Read) -> Result<Option<String>> {
+        if crate::server::desktop_chat_dir().is_none()
+            || std::env::var_os("XINFER_DESKTOP_LAN").is_none()
+        {
+            return Ok(None);
+        }
+        let mut key = [0; 64];
+        input.read_exact(&mut key)?;
+        ensure!(
+            key.iter().all(u8::is_ascii_hexdigit),
+            "Invalid desktop LAN key"
+        );
+        Ok(Some(String::from_utf8(key.to_vec())?))
     }
 
     #[cfg_attr(feature = "python", pyo3::pyclass(name = "_AgentSupervisor"))]
@@ -291,6 +314,11 @@ mod unix {
                 } => {
                     offload = budget;
                     let mut next = switched_args(&self.args, &path, &devices)?;
+                    // The desktop slider was sized for the old model. A
+                    // same-model restart keeps it, a different model uses Auto.
+                    if crate::server::desktop_chat_dir().is_some() {
+                        next = replace_option(&next, "--max-model-len", None);
+                    }
                     if let Some(draft) = draft {
                         next = with_draft(&next, &draft)?;
                     }
@@ -557,6 +585,22 @@ mod unix {
         if !args.iter().any(|a| a == "--agent") || args.first().is_some_and(|a| a == "runner") {
             return Ok(());
         }
+        // macOS lacks Linux's PR_SET_PDEATHSIG. In a desktop bundle each
+        // process watches its direct owner (app -> supervisor -> worker).
+        // A crash must not leave an executor or GPU allocation behind.
+        #[cfg(target_os = "macos")]
+        if crate::server::desktop_chat_dir().is_some() {
+            use std::os::unix::process::parent_id;
+            let owner = parent_id();
+            std::thread::spawn(move || {
+                while owner != 1 && parent_id() == owner {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                // SAFETY: only exit this orphan. Avoid driver teardown
+                // handlers racing with a forward pass on another thread.
+                unsafe { libc::_exit(0) }
+            });
+        }
         if let Ok(fd) = std::env::var(CHANNEL) {
             std::env::remove_var(CHANNEL);
             let fd: i32 = fd.parse()?;
@@ -570,6 +614,7 @@ mod unix {
             return attach(socket);
         }
         let exe = std::env::current_exe()?;
+        let api_key = desktop_key(std::io::stdin())?;
         let mut supervisor = Supervisor::new(args);
         loop {
             let (parent, child) = UnixStream::pair()?;
@@ -601,6 +646,9 @@ mod unix {
             let mut server = cmd.spawn()?;
             drop(child);
             send_login(&parent, &supervisor.secret, supervisor.restored)?;
+            if let Some(key) = &api_key {
+                (&parent).write_all(key.as_bytes())?;
+            }
             let status = server.wait()?;
             if !supervisor.advance(parent)? {
                 std::process::exit(status.code().unwrap_or(1))

@@ -117,6 +117,19 @@ jobs:
     steps:
       - *checkout
       - uses: dtolnay/rust-toolchain@stable
+      - name: Check macOS desktop and Metal toolchains
+        run: |
+          xcodebuild -version
+          xcrun swiftc --version
+          xcrun --sdk macosx --show-sdk-path
+          for tool in hdiutil iconutil codesign rsync python3; do command -v "$tool"; done
+          # Newer Xcode versions can provide a metal shim without the compiler.
+          cd "$RUNNER_TEMP"
+          echo 'kernel void probe() {}' > probe.metal
+          if ! xcrun --sdk macosx metal -c probe.metal -o probe.air; then
+            xcodebuild -downloadComponent metalToolchain
+            xcrun --sdk macosx metal -c probe.metal -o probe.air
+          fi
       - name: Build and package binary
         run: |
           # Use the same native target directory as maturin.
@@ -125,6 +138,19 @@ jobs:
           mkdir -p dist
           tar -czf "dist/xinfer-${{ needs.validate.outputs.version }}-darwin-arm64-metal.tar.gz" \
             -C target/release xinfer
+      - name: Bundle the release CLI in the desktop app
+        env:
+          XINFER_PREBUILT_BIN: target/release/xinfer
+        run: desktop/macos/build.sh
+      - name: Package and verify the macOS disk image
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: desktop/macos/dmg.sh
       - name: Build and collect Python wheel
         run: |
           python3 -m venv "$RUNNER_TEMP/wheel-env"
@@ -168,7 +194,7 @@ jobs:
         run: |
           cd dist
           bash "$GITHUB_WORKSPACE/.github/scripts/verify-release.sh"
-          find . -type f \( -name "*.tar.gz" -o -name "*.deb" -o -name "*.zip" -o -name "*.whl" \) \
+          find . -type f \( -name "*.tar.gz" -o -name "*.deb" -o -name "*.dmg" -o -name "*.zip" -o -name "*.whl" \) \
             -exec sha256sum {} + > SHA256SUMS
           cat SHA256SUMS
 
@@ -190,6 +216,7 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.deb
+            dist/*.dmg
             dist/*.zip
             dist/wheels/*.whl
             dist/SHA256SUMS
