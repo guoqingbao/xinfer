@@ -1346,7 +1346,7 @@ impl Qwen4Ple {
         let key = key.reshape((t, hc, h))?;
         let query = hidden.reshape((t, hc, h))?;
 
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         if let Some(outputs) = attention_rs::qwen4::try_ple_gate(
             &key,
             value,
@@ -1455,10 +1455,10 @@ impl Qwen4Ple {
                 let y = (conv.clone() * candle_nn::ops::sigmoid(&conv)?)?.to_dtype(self.dtype)?;
                 Ok(y)
             };
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "metal"))]
             let fused =
                 attention_rs::qwen4::try_ple_short_conv(&xfull, &self.conv_weight, len, dil)?;
-            #[cfg(not(feature = "cuda"))]
+            #[cfg(not(any(feature = "cuda", feature = "metal")))]
             let fused: Option<Tensor> = None;
             outs.push(match fused {
                 Some(y) => y,
