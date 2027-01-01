@@ -85,7 +85,7 @@ pub struct Qwen4QSAAttention {
     compressed_cache: Mutex<Option<Tensor>>,
     pending_accum: Mutex<Option<Tensor>>,
     verify: Mutex<Vec<QsaVerifyHistory>>,
-    graph_verify: Mutex<Option<Tensor>>,
+    verify_buffer: Mutex<Option<Tensor>>,
 }
 
 impl Qwen4QSAAttention {
@@ -172,7 +172,7 @@ impl Qwen4QSAAttention {
             compressed_cache: Mutex::new(None),
             pending_accum: Mutex::new(None),
             verify: Mutex::new(Vec::new()),
-            graph_verify: Mutex::new(None),
+            verify_buffer: Mutex::new(None),
         })
     }
 
@@ -238,7 +238,7 @@ impl Qwen4QSAAttention {
     #[cfg(all(feature = "cuda", feature = "graph"))]
     pub(crate) fn prepare_verify_graph(&self) -> Result<()> {
         let prefixes = self
-            .graph_verify
+            .verify_buffer
             .lock()
             .unwrap()
             .clone()
@@ -299,7 +299,7 @@ impl Qwen4QSAAttention {
                     candle_core::bail!("QSA graph verification requires one sequence");
                 }
                 let mut graph = self
-                    .graph_verify
+                    .verify_buffer
                     .lock()
                     .map_err(|_| candle_core::Error::msg("QSA graph history lock poisoned"))?;
                 let buffer = match graph.as_mut() {
@@ -312,7 +312,21 @@ impl Qwen4QSAAttention {
                 if lengths.len() != seqs {
                     candle_core::bail!("Missing QSA verification lengths");
                 }
-                let buffer = allocate()?;
+                let buffer = if packed.device().is_metal() {
+                    // Metal overwrites every active prefix. Reuse the allocation
+                    // to avoid a zero-fill blit on each verification step.
+                    let mut workspace = self
+                        .verify_buffer
+                        .lock()
+                        .map_err(|_| candle_core::Error::msg("QSA verify buffer lock poisoned"))?;
+                    let buffer = match workspace.as_ref() {
+                        Some(buffer) if buffer.dim(0)? >= rows => buffer,
+                        _ => workspace.insert(allocate()?),
+                    };
+                    buffer.narrow(0, 0, rows)?
+                } else {
+                    allocate()?
+                };
                 let snapshots = QsaVerifyHistory::split(&buffer, lengths)?;
                 *self
                     .verify
