@@ -84,7 +84,11 @@ function Context({ context, promptUsage, limit, threshold = 80, compacting }) {
     [t('Tool responses', '工具返回'), parts.tool, '#d79253'],
     [t('Tool calls', '工具调用'), parts.calls, '#6198dd'],
     [t('Model text', '模型文本'), parts.assistant, '#d477ac'],
-    [t('Latest generation', '最近输出'), u.completion_tokens, '#508577'],
+    [
+      context?.live ? t('Current generation', '当前输出') : t('Latest generation', '最近输出'),
+      u.completion_tokens,
+      '#508577',
+    ],
   ]
   // Model templates render function arguments differently from serialized JSON.
   const sum = data.reduce((a, b) => a + (b[1] || 0), 0)
@@ -150,7 +154,9 @@ function Context({ context, promptUsage, limit, threshold = 80, compacting }) {
             ))}
           </div>
           <div className="tiny muted">
-            {t('Last inference · tokenizer estimates by category', '上次推理 · 各分类由分词器估算')}
+            {context?.live
+              ? t('Current inference · tokenizer estimates by category', '当前推理 · 各分类由分词器估算')
+              : t('Last inference · tokenizer estimates by category', '上次推理 · 各分类由分词器估算')}
             {context?.trimmed ? ' · ' + t('Older turns trimmed', '已裁剪早期对话') : ''}
           </div>
         </>

@@ -506,7 +506,7 @@ function Agent({ db, session: s, workspace, refresh, stats, open, confirmDelete,
   const [lastContext, setContext] = useState(null)
   const ctx = job.compacting_tokens
     ? { usage: { total_tokens: job.compacting_tokens } }
-    : lastContext
+    : job.live_context ?? lastContext
   const usage = (100 * (ctx?.usage?.total_tokens || 0)) / db.limit
   const compactHint = t(`Auto-compact at ${compactPercent}%`, `达到 ${compactPercent}% 时自动压缩`)
   const ready = !id || savedThrough !== null

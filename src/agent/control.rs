@@ -726,7 +726,7 @@ fn switched_args(args: &[String], path: &Path, devices: &[usize]) -> Result<Vec<
 
 #[derive(Default)]
 pub(super) struct Control {
-    pub closing: AtomicBool,
+    pub closing: CancellationToken,
     pub ready: AtomicBool,
 }
 pub(super) fn credentials() -> (String, bool) {
@@ -779,7 +779,7 @@ impl Control {
         false
     }
     pub fn available(&self) -> bool {
-        self.ready.load(Ordering::Acquire) && !self.closing.load(Ordering::Acquire)
+        self.ready.load(Ordering::Acquire) && !self.closing.is_cancelled()
     }
 }
 
@@ -882,23 +882,38 @@ fn release_runners(engine: &RwLock<LLMEngine>) {
     }
 }
 
-// Hold the job table through submission so a decision cannot race Stop.
-// An approved tool may still display "approval" until its task resumes, but
-// approve() takes the sender before handing the decision to the task.
+// Hold both admission locks until the supervisor has the command. On a failed
+// handoff, existing requests must retain their count and jobs must keep running.
 fn submit_change(
     action: &Action,
     jobs: &HashMap<String, Job>,
+    admission: &mut Option<usize>,
+    idle: impl FnOnce() -> Result<bool>,
     submit: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    ensure!(
-        jobs.values().all(|job| job.approval.is_some()),
-        "An agent turn or Git operation is running. Wait for it to finish or stop the turn."
-    );
-    ensure!(
-        jobs.is_empty() || matches!(action, Action::Stop),
-        "An agent is waiting for approval. Resolve the approval or stop the turn first."
-    );
+    ensure!(admission.is_some(), "Already shutting down");
+    if matches!(action, Action::Stop | Action::Restart) {
+        // Explicit Git mutations have no cancellation handler.
+        ensure!(
+            !jobs.values().any(|job| job.status == "git"),
+            "Wait for the Git operation to finish."
+        );
+    } else {
+        ensure!(
+            jobs.is_empty(),
+            "An agent turn or Git operation is running. Finish it or stop the turn first."
+        );
+        ensure!(
+            *admission == Some(0),
+            "An API request is still in progress. Try again when it finishes."
+        );
+        ensure!(
+            idle()?,
+            "Wait for inference to finish before changing the server."
+        );
+    }
     submit()?;
+    *admission = None;
     for job in jobs.values() {
         job.stop.cancel();
     }
@@ -963,32 +978,35 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
         _ => return Err(anyhow::anyhow!("Unknown action").into()),
     };
     let message = serde_json::to_string(&action)?;
-    submit_change(&action, &app.jobs.lock(), || {
-        let mut admission = app.rec.requests.lock();
-        ensure!(
-            *admission == Some(0),
-            "An API request is still in progress. Try again when it finishes."
-        );
-        ensure!(
-            app.engine
+    submit_change(
+        &action,
+        &app.jobs.lock(),
+        &mut app.rec.requests.lock(),
+        || {
+            Ok(app
+                .engine
                 .try_read()
                 .context("Engine busy, try again")?
-                .is_idle(),
-            "Wait for inference to finish before changing the server."
-        );
-        ensure!(
-            !app.control.closing.swap(true, Ordering::AcqRel),
-            "Already shutting down"
-        );
-        *admission = None;
-        #[cfg(unix)]
-        if let Err(e) = unix::send(&message) {
-            *admission = Some(0);
-            app.control.closing.store(false, Ordering::Release);
-            return Err(e);
-        }
-        Ok(())
-    })?;
+                .is_idle())
+        },
+        || {
+            #[cfg(unix)]
+            unix::send(&message)?;
+            app.control.closing.cancel();
+            Ok(())
+        },
+    )?;
+    #[cfg(unix)]
+    if matches!(action, Action::Stop | Action::Restart) {
+        // A synchronous GPU forward can outlive cancellation and block shutdown.
+        // Give the response and normal cleanup time, independently of Tokio.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            // SAFETY: only the disposable worker reaches here, after handoff.
+            // Skip driver exit handlers while a kernel may still be running.
+            unsafe { libc::_exit(0) }
+        });
+    }
     app.rec.log("system", format!("Server {}", req.action));
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(550)).await;
@@ -1003,28 +1021,52 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
 }
 
 #[test]
-fn stop_cancels_only_pending_approvals_after_successful_submission() {
-    let pending = || Job {
-        steer: tokio::sync::mpsc::channel(1).0,
-        status: "approval".into(),
-        compacting_tokens: None,
-        partial: String::new(),
-        decode: None,
-        stop: CancellationToken::new(),
-        approval: Some(("ticket".into(), oneshot::channel().0)),
-    };
-    let mut jobs = HashMap::from([("one".into(), pending()), ("two".into(), pending())]);
-    assert!(submit_change(&Action::Restart, &jobs, || panic!()).is_err());
-    assert!(submit_change(&Action::Stop, &jobs, || anyhow::bail!("busy")).is_err());
-    // A decision was delivered but the tool has not updated its status yet.
-    jobs.get_mut("two").unwrap().approval.take();
-    assert!(submit_change(&Action::Stop, &jobs, || panic!()).is_err());
-    assert!(jobs.values().all(|job| !job.stop.is_cancelled()));
-    jobs.insert("two".into(), pending());
-    submit_change(&Action::Stop, &jobs, || Ok(())).unwrap();
-    assert!(jobs.values().all(|job| job.stop.is_cancelled()));
-    jobs.clear();
-    submit_change(&Action::Restart, &jobs, || Ok(())).unwrap();
+fn stop_and_restart_interrupt_busy_inference_only_after_handoff() {
+    for action in [Action::Stop, Action::Restart] {
+        let job = |status: &str| Job {
+            steer: tokio::sync::mpsc::channel(1).0,
+            status: status.into(),
+            compacting_tokens: None,
+            live_context: None,
+            partial: String::new(),
+            decode: None,
+            stop: CancellationToken::new(),
+            approval: (status == "approval").then(|| ("ticket".into(), oneshot::channel().0)),
+        };
+        let mut jobs = HashMap::from([
+            ("one".into(), job("working")),
+            ("two".into(), job("approval")),
+        ]);
+        let mut requests = Some(2);
+        let idle = || panic!("interrupts must not acquire the engine lock");
+        jobs.insert("git".into(), job("git"));
+        assert!(submit_change(&action, &jobs, &mut requests, idle, || panic!()).is_err());
+        jobs.remove("git");
+        assert!(
+            submit_change(&action, &jobs, &mut requests, idle, || anyhow::bail!(
+                "disconnected"
+            ))
+            .is_err()
+        );
+        assert_eq!(requests, Some(2));
+        assert!(jobs.values().all(|job| !job.stop.is_cancelled()));
+        submit_change(&action, &jobs, &mut requests, idle, || Ok(())).unwrap();
+        assert_eq!(requests, None);
+        assert!(jobs.values().all(|job| job.stop.is_cancelled()));
+        assert!(submit_change(&action, &jobs, &mut requests, idle, || panic!()).is_err());
+    }
+}
+
+#[test]
+fn reconfiguration_still_requires_idle_inference() {
+    let action = Action::SetQ8_0 { enabled: true };
+    let jobs = HashMap::new();
+    let mut requests = Some(1);
+    assert!(submit_change(&action, &jobs, &mut requests, || panic!(), || panic!()).is_err());
+    requests = Some(0);
+    assert!(submit_change(&action, &jobs, &mut requests, || Ok(false), || panic!()).is_err());
+    submit_change(&action, &jobs, &mut requests, || Ok(true), || Ok(())).unwrap();
+    assert_eq!(requests, None);
 }
 
 #[test]

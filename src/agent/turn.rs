@@ -86,12 +86,7 @@ pub(super) async fn run(
     let lease = workspaces::reserve(&app.data, &id)?;
     let (mut session, model) = {
         let mut jobs = app.jobs.lock();
-        ensure!(
-            !app.control
-                .closing
-                .load(std::sync::atomic::Ordering::Acquire),
-            "Server shutting down"
-        );
+        ensure!(!app.control.closing.is_cancelled(), "Server shutting down");
         ensure!(!jobs.contains_key(&id), "Session already running");
         ensure!(jobs.len() < 16, "Too many active sessions");
         let mut s = app.db.get(&id)?;
@@ -124,6 +119,7 @@ pub(super) async fn run(
                 steer,
                 status: "thinking".into(),
                 compacting_tokens: None,
+                live_context: None,
                 partial: String::new(),
                 decode: None,
                 stop: stop.clone(),
@@ -643,6 +639,7 @@ async fn turn(
         }
         if let Some(job) = app.jobs.lock().get_mut(&s.id) {
             job.status = "thinking".into();
+            job.live_context = None;
             job.partial.clear();
             job.decode = None;
         }
@@ -668,7 +665,7 @@ async fn turn(
                     }),
                     other => other,
                 });
-        let (body, compacted) =
+        let (body, prompt_tokens, compacted) =
             compact::prepare(app, model, s, &mut messages, &tools, next, retrying).await?;
         if compacted {
             counts.clear();
@@ -692,6 +689,11 @@ async fn turn(
             },
             &mut counts,
         )?;
+        // Reuse the final templated prompt count (including tools and any
+        // compaction) before prefill. Only completed usage goes into history.
+        if let Some(job) = app.jobs.lock().get_mut(&s.id) {
+            job.live_context = Some(metrics::LiveContext::new(prompt_tokens, parts.clone()));
+        }
         let result = tokio::select! {
             biased;
             Some(text)=pending.recv()=>{instruction=Some(text); continue}
@@ -731,6 +733,9 @@ async fn turn(
         step += 1;
         let context = json!({"usage":usage,"parts":parts,"limit":app.limit,"step":step,"decode_tps":decode_tps,"ngram":ngram});
         app.db.event(&s.id, "context", context)?;
+        if let Some(job) = app.jobs.lock().get_mut(&s.id) {
+            job.live_context = None;
+        }
         if calls.is_empty() {
             ensure!(
                 finish != "tool_calls",

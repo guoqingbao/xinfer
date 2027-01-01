@@ -11,6 +11,33 @@ use std::sync::{
 };
 use sysinfo::{ProcessesToUpdate, System};
 
+/// Transient session usage for a single inference, independent of KV blocks.
+pub(super) struct LiveContext {
+    prompt: usize,
+    generated: usize,
+    parts: Value,
+}
+
+impl LiveContext {
+    pub fn new(prompt: usize, parts: Value) -> Self {
+        Self {
+            prompt,
+            generated: 0,
+            parts,
+        }
+    }
+
+    pub fn snapshot(&mut self, tokens: Option<usize>) -> Value {
+        // The engine can be busy or a slower concurrent poll can arrive late.
+        self.generated = self.generated.max(tokens.unwrap_or_default());
+        json!({
+            "live":true, "parts":self.parts,
+            "usage":{"prompt_tokens":self.prompt, "completion_tokens":self.generated,
+                     "total_tokens":self.prompt + self.generated}
+        })
+    }
+}
+
 // The stream can coalesce token deltas or buffer a whole tool call. Sample
 // the engine's sequence counter on session polls, never the number of chunks.
 pub(super) struct Decode {
@@ -387,6 +414,21 @@ pub(super) async fn monitor(slot: Arc<RwLock<Value>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_context_counts_the_full_prompt_and_only_this_steps_output() {
+        let mut step = LiveContext::new(15_694, json!({"tool":12_449}));
+        let prefill = step.snapshot(None);
+        assert_eq!(prefill["usage"]["total_tokens"], 15_694);
+        assert_eq!(prefill["parts"]["tool"], 12_449);
+        let decoding = step.snapshot(Some(17));
+        assert_eq!(decoding["usage"]["total_tokens"], 15_711);
+        assert_eq!(decoding["usage"]["completion_tokens"], 17);
+        assert_eq!(step.snapshot(None), decoding);
+        assert_eq!(step.snapshot(Some(12)), decoding);
+        let mut next = LiveContext::new(4_000, json!({}));
+        assert_eq!(next.snapshot(None)["usage"]["total_tokens"], 4_000);
+    }
+
     #[test]
     fn decode_rates_follow_each_sequence_and_exclude_prefill() {
         let mut first = Decode::new(1);
