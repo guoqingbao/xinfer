@@ -46,6 +46,8 @@ enum Action {
         path: PathBuf,
         devices: Vec<usize>,
         draft: Option<PathBuf>,
+        engram: Option<PathBuf>,
+        ngram: Option<PathBuf>,
         #[serde(default)]
         offload: Offload,
     },
@@ -310,10 +312,22 @@ mod unix {
                     path,
                     devices,
                     draft,
+                    engram,
+                    ngram,
                     offload: budget,
                 } => {
                     offload = budget;
                     let mut next = switched_args(&self.args, &path, &devices)?;
+                    if let Some(table) = ngram {
+                        next.insert(0, format!("--ngram={}", table.display()));
+                    } else if let Some(engram) = engram {
+                        next = with_engram(
+                            &next,
+                            crate::models::deepseek4::host_cache::suggested_mib() as i64,
+                        );
+                        next.insert(0, format!("--ngram={}", engram.display()));
+                        next.insert(0, "--mmproj=none".into());
+                    }
                     if let Some(draft) = draft {
                         next = with_draft(&next, &draft)?;
                     }
@@ -437,12 +451,43 @@ mod unix {
     }
 
     #[test]
+    fn deepseek_switch_uses_both_companions_and_native_cache() -> Result<()> {
+        use clap::Parser;
+        let mut model = catalog::Model::default();
+        model.path = "/library/target.gguf".into();
+        model.devices = vec![0];
+        model.engram = Some("/library/Engram.gguf".into());
+        model.dspark = Some("/library/dspark-3.gguf".into());
+        let action = switch_action(model, None, Some(&[0]), None)?;
+        let mut supervisor = Supervisor::new("--agent --m old --draft-model=old --num-speculative-tokens 7 --kvcache-dtype=fp8 --ngram=old"
+            .split_whitespace().map(String::from).collect());
+        let (parent, mut child) = UnixStream::pair()?;
+        writeln!(child, "ready\n{}", serde_json::to_string(&action)?)?;
+        drop(child);
+        assert!(supervisor.advance(parent)?);
+        let parsed = crate::server::Args::try_parse_from(
+            std::iter::once("xinfer".to_string()).chain(supervisor.args),
+        )?;
+        assert_eq!(parsed.ngram.as_deref(), Some("/library/Engram.gguf"));
+        assert_eq!(
+            parsed.draft_model.as_deref(),
+            Some("/library/dspark-3.gguf")
+        );
+        assert!(parsed.num_speculative_tokens.is_none());
+        assert!(parsed.ngram_cache_mib.is_some());
+        assert!(supervisor.offload.cache.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn offload_follows_the_model_through_restart_and_rollback() -> Result<()> {
         let mut supervisor = Supervisor::new(vec!["--agent".into(), "--m=a".into()]);
         let switch = |budget| Action::Switch {
             path: "b.gguf".into(),
             devices: vec![0],
             draft: None,
+            engram: None,
+            ngram: None,
             offload: Offload {
                 cache: budget,
                 dense: None,
@@ -855,11 +900,12 @@ fn switch_action(
         let plan = model
             .offload
             .context("Offload unavailable. Refresh the library.")?;
-        let value = Some(plan.resolve(value)?);
-        if plan.cpu_dense {
-            budget.dense = value;
+        if plan.automatic {
+            ensure!(value == 0, "Automatic offload has no manual budget");
+        } else if plan.cpu_dense {
+            budget.dense = Some(plan.resolve(value)?);
         } else {
-            budget.cache = value;
+            budget.cache = Some(plan.resolve(value)?);
         }
         (None, plan.devices)
     } else if let Some(id) = draft {
@@ -884,7 +930,9 @@ fn switch_action(
         Ok(Action::Switch {
             path: model.path,
             devices: planned,
-            draft: path,
+            draft: path.or(model.dspark),
+            engram: model.engram,
+            ngram: model.ngram,
             offload: budget,
         })
     }

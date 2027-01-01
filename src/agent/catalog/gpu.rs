@@ -250,7 +250,7 @@ pub(super) fn plan_with_draft(
     live: bool,
     draft: u64,
 ) -> Option<Vec<usize>> {
-    if m.gpu_bytes == 0 {
+    if m.gpu_bytes == 0 || m.weights.as_ref().is_some_and(|w| w.automatic) {
         return None;
     }
     for n in 1..=gpus.len() {

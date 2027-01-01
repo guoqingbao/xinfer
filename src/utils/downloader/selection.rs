@@ -12,8 +12,13 @@ use std::{
     sync::LazyLock,
 };
 
-static SHARD: LazyLock<regex::Regex> =
+pub(crate) static SHARD: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$").unwrap());
+
+// Early V4.1 packs counted the separate Engram table as the sixth shard.
+pub(crate) fn legacy_engram(prefix: &str, total: usize) -> bool {
+    total == 6 && prefix.to_ascii_lowercase().contains("deepseek-v4.1")
+}
 
 pub(crate) fn family_name(path: &str) -> &str {
     SHARD
@@ -164,7 +169,7 @@ fn basename(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
 
-fn matching_table(backbone: &str, table: &str) -> bool {
+pub(crate) fn matching_table(backbone: &str, table: &str) -> bool {
     let name = basename(table).to_ascii_lowercase();
     let Some((stem, _)) = name.split_once("-ngram-") else {
         return false;
@@ -347,11 +352,9 @@ impl Catalog {
             }
         }
         for ((prefix, total), parts) in families {
-            // Earlier V4.1 packs numbered the separate Engram as shard 6.
-            let legacy = total == 6
+            let legacy = legacy_engram(prefix, total)
                 && parts.len() == 5
-                && (external_engram.is_some() || !cat.engram.is_empty())
-                && prefix.to_lowercase().contains("deepseek-v4.1");
+                && (external_engram.is_some() || !cat.engram.is_empty());
             let ordered = parts
                 .iter()
                 .enumerate()

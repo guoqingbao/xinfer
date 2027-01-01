@@ -204,6 +204,12 @@ mod engram;
 pub(crate) mod host_cache;
 mod weights;
 pub(crate) use weights::gguf_files;
+pub(crate) const ENGRAM_ROWS: [usize; 2] = engram::ROWS;
+
+// DSpark GGUF loading only maps the file and validates the tensor directory.
+pub(crate) fn check_dspark(path: &std::path::Path, layers: usize) -> anyhow::Result<()> {
+    dspark::load(path, layers).map(drop)
+}
 
 pub struct DeepSeekV4ForCausalLM {
     state: parking_lot::Mutex<batch::Backend>,

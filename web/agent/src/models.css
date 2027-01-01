@@ -450,3 +450,9 @@
     margin-top: 12px;
   }
 }
+.modelEntry details code,
+.note code {
+  display: block;
+  overflow-wrap: anywhere;
+  margin-top: 4px;
+}
