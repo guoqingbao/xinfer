@@ -33,6 +33,7 @@ macro_rules! ensure {
     }
 }
 mod catalog;
+pub use catalog::local_models;
 pub mod control;
 mod executor;
 pub(crate) mod metrics;
@@ -56,7 +57,7 @@ fn login_token() -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     URL_SAFE_NO_PAD.encode(rand::random::<[u8; 12]>())
 }
-fn authorized(headers: &HeaderMap, token: &str) -> bool {
+pub(crate) fn authorized(headers: &HeaderMap, token: &str) -> bool {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -124,6 +125,7 @@ pub struct Prepared {
     address: SocketAddr,
     ready: oneshot::Sender<(Router, CancellationToken)>,
     api: SocketAddr,
+    chat_port: u16,
     root: PathBuf,
     data: PathBuf,
     db: Arc<Store>,
@@ -138,10 +140,11 @@ pub async fn prepare(
     let ServerAddr::Tcp(mut api) = addr.clone() else {
         anyhow::bail!("--agent requires TCP")
     };
-    ensure!(
-        api.port() > 0 && api.port() <= 65533,
-        "--agent requires an API port between 1 and 65533"
-    );
+    ensure!(api.port() > 0, "--agent requires a nonzero API port");
+    let ports = crate::server::WebPorts::for_api(api.port())?;
+    let agent_port = ports
+        .agent
+        .context("--agent requires an API port between 1 and 65533")?;
     if api.ip().is_unspecified() {
         api.set_ip(if api.is_ipv4() {
             std::net::Ipv4Addr::LOCALHOST.into()
@@ -149,9 +152,9 @@ pub async fn prepare(
             std::net::Ipv6Addr::LOCALHOST.into()
         });
     }
-    let listener = tokio::net::TcpListener::bind((bind, api.port() + 2))
+    let listener = tokio::net::TcpListener::bind((bind, agent_port))
         .await
-        .with_context(|| format!("Cannot bind agent workspace on {bind}:{}", api.port() + 2))?;
+        .with_context(|| format!("Cannot bind agent workspace on {bind}:{agent_port}"))?;
     let root = root.unwrap_or(std::env::current_dir()?).canonicalize()?;
     ensure!(
         root.is_dir() && root.parent().is_some(),
@@ -163,12 +166,18 @@ pub async fn prepare(
     let ready = serve_workspace(listener)?;
     if address.ip().is_loopback() {
         println!("Agent startup progress at http://{address}/");
+    } else if crate::server::desktop_chat_dir().is_some() {
+        println!(
+            "Agent startup progress at http://127.0.0.1:{}/",
+            address.port()
+        );
     }
     Ok(Prepared {
         before: catalog::snapshot().await,
         ready,
         address,
         api,
+        chat_port: ports.chat,
         root,
         data,
         db,
@@ -243,7 +252,7 @@ impl Prepared {
             hardware,
             secret,
             api: format!("http://{}/v1/chat/completions", self.api),
-            chat_port: self.api.port() + 1,
+            chat_port: self.chat_port,
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -305,7 +314,20 @@ fn serve_workspace(
     let (tx, rx) = oneshot::channel::<(Router, CancellationToken)>();
     tokio::spawn(async move {
         let started = std::time::Instant::now();
-        let splash = Router::new().fallback(move || async move {
+        // Same public counts as the loading page. The model name and live
+        // request statistics are only served by the authenticated router.
+        let progress = get(|| async {
+            let (loaded, total) = *crate::utils::progress::LOAD_PROGRESS.lock();
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::CONNECTION, "close"),
+                ],
+                Json(json!({"loaded": loaded, "total": total})),
+            )
+        });
+        let splash = Router::new().route("/api/runtime", progress).fallback(move || async move {
             let (done,total) = *crate::utils::progress::LOAD_PROGRESS.lock();
             let elapsed = started.elapsed().as_secs();
             let stage = if total == 0 {
@@ -369,6 +391,7 @@ fn routes(app: App) -> Router {
         .route("/executors/{id}", delete(remote::remove))
         .route("/share", post(remote::expose))
         .route("/stats", get(metrics::stats))
+        .route("/runtime", get(metrics::runtime))
         .route("/logs", get(metrics::logs))
         .layer(axum::middleware::from_fn_with_state(app.clone(), auth));
     Router::new().nest("/api",private)
@@ -443,7 +466,7 @@ async fn state(State(app): State<App>) -> Reply {
     Ok(Json(
         json!({"sessions":sessions,"workspaces":workspaces,"executors":executors,"sharing":share,"jobs":jobs,
         "home":dirs::home_dir().unwrap_or_else(|| app.root.clone()).join(""),
-        "lora":lora,
+        "lora":lora,"desktop":crate::server::desktop_chat_dir().is_some(),
         "q8_0":app.q8_0.filter(|_| app.control.cache_actions()),
         "fp8":app.fp8.as_ref().filter(|_| app.control.fp8_actions()),
         "instance":app.instance,"restored":app.restored,"managed":app.control.available(),"presets":turn::presets(),"limit":app.limit,"chat_port":app.chat_port,"model":app.model,"root":app.root}),

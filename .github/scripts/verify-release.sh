@@ -36,6 +36,12 @@ for sm in 70 75 80 89 90 100 120 121; do
   unzip -Z1 "${wheel[0]}" xinfer/xinfer >/dev/null
 done
 require_package "Metal tar" "xinfer-$VERSION-darwin-arm64-metal.tar.gz"
+dmg=(*.dmg)
+require_package "Metal disk image" "${dmg[@]}"
+case "${dmg[0]}" in
+  "xinfer-desktop-$VERSION-darwin-arm64-metal.dmg"|"xinfer-desktop-$VERSION-darwin-arm64-metal-adhoc.dmg") ;;
+  *) echo "Unexpected Metal disk image: ${dmg[0]}" >&2; exit 1 ;;
+esac
 require_package "Metal wheel" wheels/"xinfer-$VERSION"-cp*macosx*_arm64.whl
 
 for wheel in wheels/*.whl; do
@@ -65,8 +71,8 @@ for sm in 75 86 89 120; do
   unzip -p "$zip" build.txt | grep -Fq "SM $sm,"
 done
 
-packages=(*.tar.gz *.deb *.zip wheels/*.whl)
-if (( ${#packages[@]} != 31 )); then
+packages=(*.tar.gz *.deb *.dmg *.zip wheels/*.whl)
+if (( ${#packages[@]} != 32 )); then
   echo "Unexpected release files: ${packages[*]}" >&2
   exit 1
 fi

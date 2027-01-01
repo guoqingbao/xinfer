@@ -165,6 +165,39 @@ fn modelscope() -> PathBuf {
     }
 }
 
+fn placement(model: &mut Model, gpus: &[Gpu], allow_offload: bool, host: Option<u64>) {
+    model.devices = gpu::plan(model, gpus, true).unwrap_or_default();
+    if allow_offload {
+        model.offload = model
+            .weights
+            .as_ref()
+            .and_then(|w| w.plan(model, gpus, host))
+            .filter(|p| model.devices.is_empty() || !p.devices.is_empty());
+    }
+}
+
+fn host_memory() -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    let host = Some(crate::models::deepseek4::host_cache::available());
+    #[cfg(feature = "metal")]
+    let host = None;
+    host
+}
+
+/// The desktop picker runs before there is an engine or an agent profile.
+pub async fn local_models() -> Value {
+    let (mut models, truncated) = discover::library((hub(), modelscope(), vec![]), None, None);
+    let gpus = snapshot().await.gpus;
+    models.retain(|m| m.draft_kind.is_none());
+    let host = host_memory();
+    for model in &mut models {
+        if model.supported {
+            placement(model, &gpus, true, host);
+        }
+    }
+    json!({"models": models, "gpus": gpus, "truncated": truncated})
+}
+
 pub(super) async fn catalog(app: &App) -> Result<Catalog> {
     let inv = &app.inventory;
     let _guard = inv.scan.try_lock().context("Scan in progress")?;
@@ -195,10 +228,7 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
                 .as_ref()
                 .and_then(|repo| models.iter().position(|m| m.name == *repo))
         });
-    #[cfg(feature = "cuda")]
-    let host = Some(crate::models::deepseek4::host_cache::available());
-    #[cfg(feature = "metal")]
-    let host = None;
+    let host = host_memory();
     for (i, model) in models.iter_mut().enumerate() {
         model.current = Some(i) == current;
         model.required = if model.current {
@@ -211,14 +241,7 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
             gpu::plan(model, &gpus, false).map(|v| v.len())
         };
         if inv.single_node && model.supported && !model.current && app.control.available() {
-            model.devices = gpu::plan(model, &gpus, true).unwrap_or_default();
-            if app.control.offload_actions() {
-                model.offload = model
-                    .weights
-                    .as_ref()
-                    .and_then(|w| w.plan(model, &gpus, host))
-                    .filter(|p| model.devices.is_empty() || !p.devices.is_empty());
-            }
+            placement(model, &gpus, app.control.offload_actions(), host);
         }
     }
     draft::pair(

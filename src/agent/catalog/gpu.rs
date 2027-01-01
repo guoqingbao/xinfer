@@ -12,7 +12,7 @@ pub(super) struct Gpu {
 
 #[derive(Default)]
 pub(in crate::agent) struct Snapshot {
-    gpus: Vec<Gpu>,
+    pub(super) gpus: Vec<Gpu>,
     processes: HashMap<usize, HashMap<String, u64>>,
 }
 

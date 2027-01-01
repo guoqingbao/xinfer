@@ -38,6 +38,10 @@ npm install -g xinfer-ai --allow-scripts=xinfer-ai
 ```
 install.sh 和 npm 会自动检测 GPU 的 CUDA 计算能力并下载对应的预编译二进制文件。
 
+**方式 3 — macOS 桌面应用（Apple 芯片，macOS 14 及以上）**
+
+从 [GitHub Releases](https://github.com/guoqingbao/xinfer/releases/latest) 下载并打开 `xinfer-desktop-*.dmg`，将 **xInfer** 拖入「应用程序」文件夹。设置和常见问题见[桌面应用指南](desktop/README.md)。
+
 **Windows x64（PowerShell）**
 
 ```powershell

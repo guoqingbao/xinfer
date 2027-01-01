@@ -37,6 +37,10 @@ curl -sSL https://guoqingbao.github.io/xinfer/install.sh | bash
 npm install -g xinfer-ai --allow-scripts=xinfer-ai
 ```
 
+**Option 3 — macOS desktop app (Apple silicon, macOS 14+)**
+
+Download `xinfer-desktop-*.dmg` from [GitHub Releases](https://github.com/guoqingbao/xinfer/releases/latest). Open it and drag **xInfer** to **Applications**. See the [desktop guide](desktop/README.md) for setup and troubleshooting.
+
 **Windows x64 (PowerShell)**
 
 ```powershell
