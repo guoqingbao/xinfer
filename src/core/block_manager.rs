@@ -52,7 +52,6 @@ pub struct BlockManager {
     mamba_snapshot_block_stride_blocks: usize,
     mamba_prefix_hashes_by_block: HashMap<usize, HashSet<u64>>,
     mamba_prefix_block_by_hash: HashMap<u64, usize>,
-    valid_mamba_prefix_hashes: HashSet<u64>,
 }
 
 impl BlockManager {
@@ -117,7 +116,6 @@ impl BlockManager {
             mamba_snapshot_block_stride_blocks,
             mamba_prefix_hashes_by_block: HashMap::new(),
             mamba_prefix_block_by_hash: HashMap::new(),
-            valid_mamba_prefix_hashes: HashSet::new(),
         }
     }
 
@@ -136,6 +134,7 @@ impl BlockManager {
         seq.num_cached_tokens = 0;
         seq.prefix_hit_tokens = 0;
         seq.mamba_prefix_hash = None;
+        seq.clear_mamba_prefix_warmup();
         for _ in 0..seq.num_blocks() {
             let block_id = self
                 .free_block_ids
@@ -381,7 +380,11 @@ impl BlockManager {
                 if !self.mamba_prefix_enabled {
                     break;
                 }
-                if self.valid_mamba_prefix_hashes.contains(&hash) {
+                if self
+                    .mamba_prefix_block_by_hash
+                    .get(&hash)
+                    .is_some_and(|&block| cache.block_id(hash) == Some(block))
+                {
                     match self.try_has_mamba_prefix_state(hash) {
                         Ok(true) => break,
                         Ok(false) => self.invalidate_mamba_prefix_hash(hash),
@@ -445,33 +448,12 @@ impl BlockManager {
             candle_core::bail!("Insufficient free KV blocks for uncached prompt suffix");
         }
         let cached_tokens = matched_blocks * self.block_size;
-        seq.mamba_prefix_warmup_tokens = None;
-        if self.mamba_prefix_enabled && raw_matched_blocks > matched_blocks {
-            let raw_cached_tokens = raw_matched_blocks * self.block_size;
-            if raw_cached_tokens > cached_tokens && raw_cached_tokens < tokens.len() {
-                seq.mamba_prefix_warmup_tokens = Some(raw_cached_tokens);
-                crate::log_info!(
-                    "Seq {}: scheduling mamba prefix warmup snapshot at {} cached tokens (raw {} blocks, mamba {} blocks)",
-                    seq.id,
-                    raw_cached_tokens,
-                    raw_matched_blocks,
-                    matched_blocks
-                );
-            }
-        }
-        // An unaligned first tool prompt shorter than a prefill chunk
-        // otherwise creates no snapshot for the first tool result. Use the
-        // existing warmup split to capture the last complete KV page.
-        if self.mamba_prefix_enabled
-            && seq.sampling_params.lora_adapters.is_empty()
-            && raw_matched_blocks == 0
-            && seq.sampling_params.mcp_mode == Some(true)
-            && seq.images.is_none()
-            && tokens.len() > self.block_size
-            && tokens.len() % self.block_size != 0
-        {
-            seq.mamba_prefix_warmup_tokens = Some(tokens.len() / self.block_size * self.block_size);
-        }
+        seq.mamba_prefix_warmup_tokens = self.prefill_checkpoint(
+            seq,
+            raw_matched_blocks,
+            matched_blocks,
+            prefix_cache.capacity(),
+        );
         if matched_blocks > 0 {
             let cached_percent = cached_tokens as f64 * 100.0 / tokens.len().max(1) as f64;
             crate::log_info!(
@@ -524,11 +506,46 @@ impl BlockManager {
         Ok(())
     }
 
-    pub fn capture_mamba_prefix_state(
-        &mut self,
+    // Spend at most one extra prefill split. On a continuing tool loop the
+    // previous prompt's end is already behind us by the next request. Move
+    // the split forward while the state still corresponds to this prompt.
+    fn prefill_checkpoint(
+        &self,
+        seq: &Sequence,
+        raw: usize,
+        restored: usize,
+        capacity: usize,
+    ) -> Option<usize> {
+        if !self.mamba_prefix_enabled || !seq.sampling_params.lora_adapters.is_empty() {
+            return None;
+        }
+        const MIN_ADVANCE_TOKENS: usize = 256;
+        let tail = seq.tool_prefix_limit.unwrap_or(seq.len()) / self.block_size;
+        let advanced = tail.saturating_sub(raw) * self.block_size;
+        // Avoid paying for an extra forward on small incremental requests.
+        // A short shared preamble can match unrelated branches. If most
+        // matched pages have no state, repair the known junction first
+        // instead of spending the only slot on a speculative continuation.
+        let continuing = restored > 0 && restored >= raw.saturating_sub(restored);
+        if seq.sampling_params.mcp_mode == Some(true)
+            && seq.images.is_none()
+            && seq.output_ids.is_empty()
+            && tail > 0
+            && tail <= capacity
+            && tail * self.block_size < seq.len()
+            && (raw == 0 || (continuing && advanced >= MIN_ADVANCE_TOKENS))
+        {
+            return Some(tail * self.block_size);
+        }
+        let boundary = raw * self.block_size;
+        (raw > restored && boundary < seq.len()).then_some(boundary)
+    }
+
+    fn snapshot_target(
+        &self,
         seq: &Sequence,
         processed_tokens: usize,
-    ) -> Option<u64> {
+    ) -> Option<(u64, usize, bool)> {
         if !self.mamba_prefix_enabled || !seq.sampling_params.lora_adapters.is_empty() {
             return None;
         }
@@ -538,11 +555,23 @@ impl BlockManager {
         if !prefix_cache.enabled() {
             return None;
         }
-        let processed_tokens = processed_tokens.min(seq.token_ids.len());
+        // Do not displace the stable checkpoint with the temporary suffix
+        // when a later forward happens to end exactly on a page boundary.
+        if processed_tokens > seq.token_ids.len()
+            || seq
+                .tool_prefix_limit
+                .is_some_and(|limit| processed_tokens > limit)
+        {
+            return None;
+        }
         // Recurrent state includes every processed token. A partial page
         // cannot be restored under the hash of the preceding full page.
         let full_blocks = processed_tokens / self.block_size;
         if full_blocks == 0 || processed_tokens % self.block_size != 0 {
+            return None;
+        }
+        let page = *seq.block_table.get(full_blocks - 1)? as usize;
+        if page >= self.blocks.len() || full_blocks > prefix_cache.capacity() {
             return None;
         }
         // Keep prompt/prefill captures dense. During decode, capture only at
@@ -570,31 +599,22 @@ impl BlockManager {
         else {
             return None;
         };
+        // Recomputing an already-cached prefix can use a temporary KV page.
+        // Insertion keeps the original page, so track its lifetime instead.
+        let block_id = prefix_cache.block_id(hash).unwrap_or(page);
         let preserve_snapshot = seq.output_ids.is_empty() || final_decode_snapshot;
+        Some((hash, block_id, preserve_snapshot))
+    }
+
+    pub fn capture_mamba_prefix_state(
+        &mut self,
+        seq: &Sequence,
+        processed_tokens: usize,
+    ) -> Option<u64> {
+        let (hash, block_id, preserve_snapshot) = self.snapshot_target(seq, processed_tokens)?;
         match self.try_capture_mamba_prefix_state(seq.id, hash, preserve_snapshot) {
             Ok(true) => {
-                if let Some(&block_id_u32) = seq.block_table.get(full_blocks.saturating_sub(1)) {
-                    let block_id = block_id_u32 as usize;
-                    if let Some(old_block_id) =
-                        self.mamba_prefix_block_by_hash.insert(hash, block_id)
-                    {
-                        if old_block_id != block_id {
-                            if let Some(hashes) =
-                                self.mamba_prefix_hashes_by_block.get_mut(&old_block_id)
-                            {
-                                hashes.remove(&hash);
-                                if hashes.is_empty() {
-                                    self.mamba_prefix_hashes_by_block.remove(&old_block_id);
-                                }
-                            }
-                        }
-                    }
-                    self.valid_mamba_prefix_hashes.insert(hash);
-                    self.mamba_prefix_hashes_by_block
-                        .entry(block_id)
-                        .or_default()
-                        .insert(hash);
-                }
+                self.bind_mamba_prefix(hash, block_id);
                 Some(hash)
             }
             Ok(false) => {
@@ -620,8 +640,25 @@ impl BlockManager {
         }
     }
 
+    fn bind_mamba_prefix(&mut self, hash: u64, block_id: usize) {
+        if let Some(old) = self.mamba_prefix_block_by_hash.insert(hash, block_id) {
+            if old == block_id {
+                return;
+            }
+            if let Some(hashes) = self.mamba_prefix_hashes_by_block.get_mut(&old) {
+                hashes.remove(&hash);
+                if hashes.is_empty() {
+                    self.mamba_prefix_hashes_by_block.remove(&old);
+                }
+            }
+        }
+        self.mamba_prefix_hashes_by_block
+            .entry(block_id)
+            .or_default()
+            .insert(hash);
+    }
+
     fn invalidate_mamba_prefix_hash(&mut self, hash: u64) {
-        self.valid_mamba_prefix_hashes.remove(&hash);
         if let Some(block_id) = self.mamba_prefix_block_by_hash.remove(&hash) {
             if let Some(hashes) = self.mamba_prefix_hashes_by_block.get_mut(&block_id) {
                 hashes.remove(&hash);
@@ -649,7 +686,6 @@ impl BlockManager {
             if let Some(hashes) = self.mamba_prefix_hashes_by_block.remove(&block_id) {
                 for hash in hashes {
                     removed_hashes += 1;
-                    self.valid_mamba_prefix_hashes.remove(&hash);
                     self.mamba_prefix_block_by_hash.remove(&hash);
                     if let Err(e) = self.try_remove_mamba_prefix_state(hash) {
                         crate::log_warn!(
@@ -965,7 +1001,8 @@ impl BlockManager {
         MessageType::CaptureMambaPrefixState,
         ((seq_id, hash, preserve)),
         MessageType::CaptureMambaPrefixStateResponse,
-        bool
+        bool,
+        |a, b| a && b
     );
     def_broadcast_message_to_runners!(
         pub,
@@ -975,7 +1012,8 @@ impl BlockManager {
         MessageType::HasMambaPrefixState,
         (hash),
         MessageType::HasMambaPrefixStateResponse,
-        bool
+        bool,
+        |a, b| a && b
     );
     def_broadcast_message_to_runners!(
         pub,
@@ -1443,6 +1481,79 @@ mod tests {
         assert_eq!(seq.prefix_hit_tokens, 0);
         seq.num_cached_tokens = 12;
         assert_eq!(seq.prefill_chunk_tokens(4096), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn continuing_tool_loop_moves_only_one_split_and_respects_capacity() {
+        let mut pool = pool(8);
+        pool.mamba_prefix_enabled = true;
+        let mut seq = Sequence::new(vec![1; 517], 4, Default::default(), &None, -1);
+        seq.sampling_params.mcp_mode = Some(true);
+        // All arguments except the returned target count KV pages.
+        assert_eq!(pool.prefill_checkpoint(&seq, 64, 60, 129), Some(516));
+        assert_eq!(pool.prefill_checkpoint(&seq, 64, 64, 129), Some(516));
+        assert_eq!(pool.prefill_checkpoint(&seq, 64, 0, 129), Some(256));
+        assert_eq!(pool.prefill_checkpoint(&seq, 64, 16, 129), Some(256));
+        assert_eq!(pool.prefill_checkpoint(&seq, 64, 60, 128), Some(256));
+        assert_eq!(pool.prefill_checkpoint(&seq, 100, 100, 129), None);
+        seq.num_cached_tokens = 240;
+        seq.mamba_prefix_warmup_tokens = pool.prefill_checkpoint(&seq, 64, 60, 129);
+        for n in [128, 128, 20, 1] {
+            assert_eq!(seq.prefill_chunk_tokens(128), n);
+            seq.num_cached_tokens += n;
+        }
+        seq.sampling_params.mcp_mode = Some(false);
+        assert_eq!(pool.prefill_checkpoint(&seq, 64, 64, 129), None);
+        seq.sampling_params.mcp_mode = Some(true);
+        seq.sampling_params.lora_adapters.push("a".into());
+        assert_eq!(pool.prefill_checkpoint(&seq, 64, 60, 129), None);
+        seq.sampling_params.lora_adapters.clear();
+        pool.mamba_prefix_enabled = false;
+        assert_eq!(pool.prefill_checkpoint(&seq, 64, 60, 129), None);
+    }
+
+    #[test]
+    fn transient_tool_suffix_does_not_displace_a_stable_snapshot() -> Result<()> {
+        let mut pool = pool(6);
+        pool.mamba_prefix_enabled = true;
+        let mut seq = Sequence::new(vec![1; 16], 4, Default::default(), &None, -1);
+        seq.sampling_params.mcp_mode = Some(true);
+        assert_eq!(pool.prefill_checkpoint(&seq, 0, 0, 4), None);
+        seq.tool_prefix_limit = Some(11);
+        pool.allocate(&mut seq)?;
+        assert_eq!(seq.prefill_chunk_tokens(128), 8);
+        assert!(pool.snapshot_target(&seq, 8).is_some());
+        assert!(pool.snapshot_target(&seq, 16).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_follows_the_retained_page_across_recompute_and_eviction() -> Result<()> {
+        let mut pool = pool(8);
+        pool.mamba_prefix_enabled = true;
+        let mut seq = Sequence::new(vec![1; 9], 4, Default::default(), &None, -1);
+        assert_eq!(pool.snapshot_target(&seq, 8), None);
+        pool.allocate(&mut seq)?;
+        assert_eq!(pool.snapshot_target(&seq, 0), None);
+        assert_eq!(pool.snapshot_target(&seq, 7), None);
+        assert_eq!(pool.snapshot_target(&seq, 12), None);
+        let (hash, page, _) = pool.snapshot_target(&seq, 8).unwrap();
+        pool.cache_computed_prefix(&seq, 8);
+        pool.deallocate(&seq);
+        seq.clear_block_table();
+        seq.mamba_prefix_warmup_tokens = Some(4);
+        pool.allocate_without_prefix(&mut seq)?;
+        assert_eq!(seq.mamba_prefix_warmup_tokens, None);
+        assert_ne!(seq.block_table[1] as usize, page);
+        assert_eq!(pool.snapshot_target(&seq, 8), Some((hash, page, true)));
+        pool.bind_mamba_prefix(hash, page);
+        pool.cache_computed_prefix(&seq, 8);
+        seq.token_ids[0] = 2; // same final page contents, different parent
+        assert_ne!(pool.snapshot_target(&seq, 8).unwrap().0, hash);
+        assert_eq!(pool.evict_prefix_cache_blocks(1), 1);
+        assert!(!pool.mamba_prefix_block_by_hash.contains_key(&hash));
+        assert!(!pool.mamba_prefix_hashes_by_block.contains_key(&page));
         Ok(())
     }
 

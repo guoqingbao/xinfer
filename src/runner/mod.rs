@@ -418,6 +418,8 @@ macro_rules! def_broadcast_message_to_runners {
         $resp_variant:path,
         // The inner return type (e.g., `u32`)
         $return_ty:ty
+        // Sharded snapshots must be present on every rank.
+        $(, $combine:expr)?
     ) => {
         $vis fn $fn_name(&self, $($arg_name: $arg_type),*) -> Result<$return_ty>
         where
@@ -460,14 +462,13 @@ macro_rules! def_broadcast_message_to_runners {
                         })
                         .collect(); // Collects into a Result<Vec<T>>
 
-                    // Check that all ranks returned the same value
                     match all_results {
                         Ok(mut values) => {
                             if values.is_empty() {
                                 candle_core::bail!("No values received from runners for {}", stringify!($fn_name));
                             }
-                            // Pop first element to return, then check rest for consistency
                             let first_val = values.pop().unwrap();
+                            $(let first_val = values.into_iter().fold(first_val, $combine);)?
                             Ok(first_val)
                         }
                         Err(e) => Err(e),
@@ -524,7 +525,9 @@ macro_rules! def_broadcast_message_to_runners {
                     if values.is_empty() {
                         candle_core::bail!("No values received from runners for {}", stringify!($fn_name));
                     }
-                    Ok(values.remove(0))
+                    let first_val = values.remove(0);
+                    $(let first_val = values.into_iter().fold(first_val, $combine);)?
+                    Ok(first_val)
                 }
             }
         }

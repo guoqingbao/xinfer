@@ -841,13 +841,28 @@ impl LLMEngine {
                 params.stop_sequences = Some(resolved_stop_sequences);
             }
         }
-        let seq = Sequence::new(
+        let mut seq = Sequence::new(
             token_ids,
             self.econfig.block_size,
             params,
             images,
             image_idx,
         );
+
+        // The Agent appends a one-step reminder to some tool results. A
+        // checkpoint after it cannot match once the reminder disappears.
+        // Only tokenize this short suffix. The actual prompt and KV hashes
+        // always use the original token IDs, even if BPE merges at the join.
+        if seq.sampling_params.mcp_mode == Some(true) && images.is_none() {
+            if let Some(start) = prompt.rfind("\n<system-reminder>") {
+                let suffix = &prompt[start..];
+                if suffix.len() <= 1024 && suffix.contains("</system-reminder>") {
+                    if let Ok(tokens) = self.tokenizer.encode_fast(suffix, false) {
+                        seq.tool_prefix_limit = length.checked_sub(tokens.len() + 1);
+                    }
+                }
+            }
+        }
 
         // The output ceiling is not a prediction of actual decode length.
         // Make room only for the existing admission minimum. The scheduler

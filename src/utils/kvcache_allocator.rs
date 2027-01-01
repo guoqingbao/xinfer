@@ -640,9 +640,10 @@ impl KVCacheAllocator {
                     .saturating_mul(hybrid.key_head_dim)
                     .saturating_mul(2)
                     .saturating_add(num_v_heads.saturating_mul(hybrid.value_head_dim));
+                // Qwen GDN keeps both state tensors in F32, including GGUF models.
                 let per_layer_conv_bytes = d_conv
                     .saturating_mul(conv_window)
-                    .saturating_mul(model_dtype_size);
+                    .saturating_mul(DType::F32.size_in_bytes());
                 let per_layer_recurrent_bytes = num_v_heads
                     .saturating_mul(hybrid.key_head_dim)
                     .saturating_mul(hybrid.value_head_dim)
@@ -2258,6 +2259,34 @@ impl KVCacheAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hybrid_slot_includes_fp32_convolution_and_recurrent_state() {
+        let mut model: Config = serde_json::from_value(serde_json::json!({
+            "architectures": ["Qwen3_5ForCausalLM"], "num_attention_heads": 16,
+            "num_key_value_heads": 4, "max_position_embeddings": 32768,
+            "hidden_size": 2048, "num_hidden_layers": 32, "rms_norm_eps": 1e-6,
+            "hidden_act": "silu"
+        }))
+        .unwrap();
+        model.extra_config_json = Some(
+            serde_json::json!({
+                "full_attention_interval": 4, "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32
+            })
+            .to_string(),
+        );
+        let engine = EngineConfig {
+            block_size: 32,
+            num_shards: Some(1),
+            ..Default::default()
+        };
+        let allocator = KVCacheAllocator::new(&engine, &model, DType::F16);
+        assert_eq!(
+            allocator.hybrid_mamba_slot_bytes,
+            Some(24 * (8192 * 3 + 32 * 128 * 128) * 4)
+        );
+    }
 
     #[cfg(feature = "metal")]
     #[test]
