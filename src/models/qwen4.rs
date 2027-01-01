@@ -1028,7 +1028,7 @@ impl Qwen4ForCausalLM {
                 ple.prepare_verify_graph(tokens, start, slot)?;
             }
             if let Qwen4AttnType::QSAAttention(qsa) = &layer.attn {
-                qsa.prepare_verify_graph(start)?;
+                qsa.prepare_verify_graph()?;
             }
         }
         Ok(())
