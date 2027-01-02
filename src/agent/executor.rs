@@ -76,25 +76,46 @@ impl Call {
         )
     }
 
-    // Resolve explicit local paths before asking for permission. Paired executors
-    // and read-only sessions retain the confined executor's path policy.
+    // Normalize before duplicate detection, parallel reads and Smart grants so
+    // all three see the same path the confined executor will actually use.
+    pub fn normalize_local(mut self, session: &Session) -> Self {
+        if let Ok(Some((key, path))) = self.local_path(session) {
+            if let Ok(relative) = path.strip_prefix(session.workspace.join(&session.cwd)) {
+                self.args[key] = if relative.as_os_str().is_empty() {
+                    json!(".")
+                } else {
+                    json!(relative)
+                };
+            }
+        }
+        self
+    }
+
     pub fn plan(&self, session: &Session) -> Result<Option<LocalTarget<'_>>> {
+        if let Some((key, path)) = self.local_path(session)? {
+            if key == "workdir" {
+                self.preflight()?;
+            }
+            return Ok(Some(LocalTarget { path, call: self }));
+        }
+        self.preflight()?;
+        Ok(None)
+    }
+
+    // Paired executors and read-only sessions retain the confined path policy.
+    fn local_path(&self, session: &Session) -> Result<Option<(&'static str, PathBuf)>> {
+        if session.executor != "local" || session.mode == Mode::Read {
+            return Ok(None);
+        }
         let key = match self.name.as_str() {
             "run" => "workdir",
             "write_file" | "edit_file" => "path",
             _ if self.file_read() => "path",
-            _ => return self.preflight().map(|_| None),
+            _ => return Ok(None),
         };
-        let external = self.args[key].as_str().filter(|p| relative(p).is_err());
-        let Some(raw) =
-            external.filter(|_| session.executor == "local" && session.mode != Mode::Read)
-        else {
-            self.preflight()?;
+        let Some(raw) = self.args[key].as_str().filter(|p| relative(p).is_err()) else {
             return Ok(None);
         };
-        if key == "workdir" {
-            self.preflight()?;
-        }
         let absolute = session.workspace.join(&session.cwd).join(raw);
         let mut path = PathBuf::new();
         for part in absolute.components() {
@@ -110,7 +131,7 @@ impl Call {
             }
         }
         ensure!(path.is_absolute(), "Expected an absolute local path");
-        Ok(Some(LocalTarget { path, call: self }))
+        Ok(Some((key, path)))
     }
 
     pub fn arg(&self, key: &str) -> Result<&str> {

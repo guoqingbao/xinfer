@@ -779,7 +779,7 @@ async fn turn(
         let mut made_progress = false;
         let validated: Vec<_> = validated
             .into_iter()
-            .map(|c| toolbox::native(c, &s.cwd))
+            .map(|c| toolbox::native(c, &s.cwd).normalize_local(s))
             .collect();
         let mut reads = tokio::select! {
             biased;
@@ -1262,13 +1262,14 @@ mod tests {
             "mode":"smart","executor":"local","thinking":false,"updated":now()
         }))?;
         let tools = toolbox::definitions(true, true, false);
-        let batch = ["src/main.rs", "../sibling/src/lib.rs"].map(
+        let batch = ["sub/../local.txt", "../sibling/src/lib.rs"].map(
             |path| json!({"id":path,"function":{"name":"read","arguments":{"filePath":path}}}),
         );
         let calls: Vec<_> = validate_calls(&batch, &tools)?
             .into_iter()
-            .map(|call| toolbox::native(call, &s.cwd))
+            .map(|call| toolbox::native(call, &s.cwd).normalize_local(&s))
             .collect();
+        assert_eq!(calls[0].arg("path")?, "local.txt");
         assert!(calls[0].plan(&s)?.is_none());
         assert!(calls[1].plan(&s)?.unwrap().needs_approval(&s.mode));
         assert!(harness::reads(&s, &calls, &Progress::default())

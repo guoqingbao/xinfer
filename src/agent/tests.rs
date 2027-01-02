@@ -57,6 +57,45 @@ fn grants_are_scoped_to_file_and_mode() {
     assert!(call("git", json!({"action":"commit"})).writes());
 }
 
+#[test]
+fn local_parent_paths_use_session_scoped_grants() -> Result<()> {
+    let p = Project::new();
+    let mut s: Session = serde_json::from_value(json!({
+        "id":uuid(), "title":"test", "workspace":p.0, "cwd":"project",
+        "mode":"smart", "executor":"local", "thinking":false, "updated":now()
+    }))?;
+    let write = |path: &str| call("write_file", json!({"path":path,"content":"text"}));
+    let local = write("sub/../local.txt").normalize_local(&s);
+    assert_eq!(local.arg("path")?, "local.txt");
+    assert!(local.plan(&s)?.is_none());
+    let grants = HashSet::from(["local.txt".to_string()]);
+    assert!(!local.needs_approval(&Mode::Smart, &grants));
+    assert!(local.needs_approval(&Mode::Ask, &grants));
+
+    let run = call("run", json!({"workdir":"sub/..","command":"pwd"})).normalize_local(&s);
+    assert_eq!(run.arg("workdir")?, ".");
+    assert!(run.plan(&s)?.is_none());
+    let sibling = write("../project-other/local.txt").normalize_local(&s);
+    assert!(sibling.plan(&s)?.unwrap().needs_approval(&s.mode));
+    assert!(write(".git/../local.txt")
+        .normalize_local(&s)
+        .plan(&s)
+        .is_err());
+
+    s.mode = Mode::Read;
+    assert!(write("sub/../local.txt")
+        .normalize_local(&s)
+        .plan(&s)
+        .is_err());
+    s.mode = Mode::Smart;
+    s.executor = "paired".into();
+    assert!(write("sub/../local.txt")
+        .normalize_local(&s)
+        .plan(&s)
+        .is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn sibling_project_tools_follow_local_session_permissions() -> Result<()> {
     let p = Project::new();
