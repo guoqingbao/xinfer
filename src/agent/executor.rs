@@ -69,6 +69,50 @@ impl Outcome {
     }
 }
 impl Call {
+    pub fn file_read(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "read_file" | "list_files" | "search" | "glob"
+        )
+    }
+
+    // Resolve explicit local paths before asking for permission. Paired executors
+    // and read-only sessions retain the confined executor's path policy.
+    pub fn plan(&self, session: &Session) -> Result<Option<LocalTarget<'_>>> {
+        let key = match self.name.as_str() {
+            "run" => "workdir",
+            "write_file" | "edit_file" => "path",
+            _ if self.file_read() => "path",
+            _ => return self.preflight().map(|_| None),
+        };
+        let external = self.args[key].as_str().filter(|p| relative(p).is_err());
+        let Some(raw) =
+            external.filter(|_| session.executor == "local" && session.mode != Mode::Read)
+        else {
+            self.preflight()?;
+            return Ok(None);
+        };
+        if key == "workdir" {
+            self.preflight()?;
+        }
+        let absolute = session.workspace.join(&session.cwd).join(raw);
+        let mut path = PathBuf::new();
+        for part in absolute.components() {
+            match part {
+                Component::CurDir => (),
+                Component::ParentDir => {
+                    path.pop();
+                }
+                Component::Normal(name) if name.eq_ignore_ascii_case(".git") => {
+                    anyhow::bail!("Git metadata paths are not supported")
+                }
+                _ => path.push(part),
+            }
+        }
+        ensure!(path.is_absolute(), "Expected an absolute local path");
+        Ok(Some(LocalTarget { path, call: self }))
+    }
+
     pub fn arg(&self, key: &str) -> Result<&str> {
         self.args
             .get(key)
@@ -150,6 +194,70 @@ impl Call {
             return !self.arg("path").is_ok_and(|p| grants.contains(p));
         }
         true
+    }
+}
+
+// Keep the displayed target bound to this specific tool invocation. A model
+// cannot request the expanded scope through a field in its tool arguments.
+pub(super) struct LocalTarget<'a> {
+    pub path: PathBuf,
+    call: &'a Call,
+}
+
+impl LocalTarget<'_> {
+    pub fn needs_approval(&self, mode: &Mode) -> bool {
+        // An external "Allow once" must never populate or reuse Smart grants.
+        *mode != Mode::Full
+    }
+
+    pub async fn execute(
+        self,
+        gate: &AsyncMutex<()>,
+        session: &Session,
+        approved: bool,
+    ) -> Result<Outcome> {
+        ensure!(
+            session.executor == "local"
+                && session.mode != Mode::Read
+                && (approved || !self.needs_approval(&session.mode)),
+            "Local path requires approval"
+        );
+        let mut call = self.call.clone();
+        let target = self.path;
+        if call.name == "run" {
+            call.args
+                .as_object_mut()
+                .context("Expected shell arguments")?
+                .remove("workdir");
+            return execute_local(gate, &target, ".", call, true).await;
+        }
+        let _guard = call.workspace_guard(gate).await;
+        tokio::task::spawn_blocking(move || {
+            // Walk from the volume root with directory handles. Never follow a
+            // swapped parent link to a different project after approval.
+            let volume = target.ancestors().last().context("Missing path root")?;
+            let mut dir = Dir::open_ambient_dir(volume, ambient_authority())?;
+            let mut path = target.strip_prefix(volume)?;
+            while let Some(first) = path.iter().next() {
+                let rest = path.strip_prefix(first)?;
+                if rest.as_os_str().is_empty() || !dir.try_exists(first)? {
+                    break;
+                }
+                ensure!(
+                    !dir.symlink_metadata(first)?.is_symlink(),
+                    "Symlinks are not supported"
+                );
+                dir = dir.open_dir(first)?;
+                path = rest;
+            }
+            let path = if path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                path
+            };
+            files_at(dir, path, &target, &call)
+        })
+        .await?
     }
 }
 
@@ -702,7 +810,7 @@ fn glob_pattern(pattern: &str) -> Result<regex::Regex> {
     Ok(regex::Regex::new(&expr)?)
 }
 
-fn glob_files(dir: &Dir, path: &Path, call: &Call) -> Result<Outcome> {
+fn glob_files(dir: &Dir, path: &Path, display: &Path, call: &Call) -> Result<Outcome> {
     let limit = call.number("limit", 50, 1, 100)?;
     let matcher = glob_pattern(call.arg("pattern")?)?;
     let mut paths = Vec::new();
@@ -713,7 +821,14 @@ fn glob_files(dir: &Dir, path: &Path, call: &Call) -> Result<Outcome> {
                     .to_string_lossy()
                     .replace(std::path::MAIN_SEPARATOR, "/"),
             ) {
-                paths.push(file.strip_prefix(".").unwrap_or(file).display().to_string());
+                let found = display.join(name);
+                paths.push(
+                    found
+                        .strip_prefix(".")
+                        .unwrap_or(&found)
+                        .display()
+                        .to_string(),
+                );
             }
         }
         true
@@ -730,7 +845,6 @@ fn glob_files(dir: &Dir, path: &Path, call: &Call) -> Result<Outcome> {
 }
 
 fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
-    let dir = Dir::open_ambient_dir(cwd, ambient_authority())?;
     let path = relative(
         if matches!(call.name.as_str(), "list_files" | "search" | "glob") {
             call.arg("path").unwrap_or(".")
@@ -738,6 +852,15 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
             call.arg("path")?
         },
     )?;
+    files_at(
+        Dir::open_ambient_dir(cwd, ambient_authority())?,
+        path,
+        path,
+        call,
+    )
+}
+
+fn files_at(dir: Dir, path: &Path, display: &Path, call: &Call) -> Result<Outcome> {
     checked(&dir, path)?;
     match call.name.as_str() {
         "list_files" | "read_file"
@@ -762,7 +885,7 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
             }
             Ok(Outcome::text(clip(lines.join("\n"), 24000)))
         }
-        "glob" => glob_files(&dir, path, call),
+        "glob" => glob_files(&dir, path, display, call),
         "search" => {
             let mut search = Search::new(call)?;
             let include = call.args["include"]
@@ -778,7 +901,7 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
                 })
             };
             if dir.symlink_metadata(path)?.is_file() {
-                let complete = !matches(path) || search.scan(path, &read(&dir, path)?);
+                let complete = !matches(path) || search.scan(display, &read(&dir, path)?);
                 return Ok(search.finish(complete));
             }
             let mut bytes = 0;
@@ -788,7 +911,8 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
                 }
                 if let Ok(text) = read(&dir, file) {
                     bytes += text.len();
-                    return bytes <= 32 * 1024 * 1024 && search.scan(file, &text);
+                    let found = display.join(file.strip_prefix(path).unwrap_or(file));
+                    return bytes <= 32 * 1024 * 1024 && search.scan(&found, &text);
                 }
                 true
             })?;
@@ -809,7 +933,7 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
             };
             ensure!(after.len() <= 1024 * 1024, "File too large");
             if exists && before == after {
-                return Ok(Outcome::text(format!("Unchanged: {}", path.display())));
+                return Ok(Outcome::text(format!("Unchanged: {}", display.display())));
             }
             let parent = path.parent().context("File path required")?;
             if !parent.as_os_str().is_empty() {
@@ -848,9 +972,9 @@ fn files(cwd: &Path, call: &Call) -> Result<Outcome> {
                 .header(if exists { "before" } else { "/dev/null" }, "after")
                 .to_string();
             if !exists && diff.is_empty() {
-                diff = format!("--- /dev/null\n+++ {}\n", path.display());
+                diff = format!("--- /dev/null\n+++ {}\n", display.display());
             }
-            let mut output = format!("Wrote {} bytes to {}", after.len(), path.display());
+            let mut output = format!("Wrote {} bytes to {}", after.len(), display.display());
             if call.name == "edit_file" && !diff.is_empty() {
                 output.push('\n');
                 output.push_str(&clip(diff.clone(), 2000));

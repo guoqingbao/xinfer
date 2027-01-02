@@ -56,6 +56,111 @@ fn grants_are_scoped_to_file_and_mode() {
     assert!(!call("git", json!({"action":"diff"})).writes());
     assert!(call("git", json!({"action":"commit"})).writes());
 }
+
+#[tokio::test]
+async fn sibling_project_tools_follow_local_session_permissions() -> Result<()> {
+    let p = Project::new();
+    let gate = AsyncMutex::new(());
+    let root = p.0.join("xinfer");
+    std::fs::create_dir(&root)?;
+    let mut s: Session = serde_json::from_value(json!({
+        "id":uuid(), "title":"test", "workspace":root, "cwd":root,
+        "mode":"full", "executor":"local", "thinking":false, "updated":now()
+    }))?;
+    let path = p.0.join("candle-vllm/src/openai/models/qwen4.rs");
+    let write = call("write_file", json!({"path": path, "content":"before\n"}));
+    let target = write.plan(&s)?.unwrap();
+    assert!(!target.needs_approval(&s.mode));
+    target.execute(&gate, &s, false).await?;
+    let edit = call(
+        "edit_file",
+        json!({
+            "path":"../candle-vllm/src/openai/models/qwen4.rs","old":"before","new":"after"
+        }),
+    );
+    let target = edit.plan(&s)?.unwrap();
+    assert_eq!(target.path, path);
+    let out = target.execute(&gate, &s, false).await?;
+    assert!(out.diff.contains("+after"));
+    assert_eq!(std::fs::read_to_string(&path)?, "after\n");
+    for (name, args) in [
+        ("glob", json!({"path":"../candle-vllm","pattern":"**/*.rs"})),
+        ("search", json!({"path":"../candle-vllm","query":"after"})),
+    ] {
+        let tool = call(name, args);
+        let result = tool.plan(&s)?.unwrap().execute(&gate, &s, false).await?;
+        assert!(
+            result.output.contains(path.to_str().unwrap()),
+            "{}",
+            result.output
+        );
+    }
+    #[cfg(unix)]
+    {
+        let shell = call(
+            "run",
+            json!({"workdir":"../candle-vllm","command":"cat src/openai/models/qwen4.rs"}),
+        );
+        let out = shell.plan(&s)?.unwrap().execute(&gate, &s, false).await?;
+        assert_eq!(out.output.trim(), "after");
+    }
+    let read = call("read_file", json!({"path":path}));
+    for mode in [Mode::Smart, Mode::Ask] {
+        s.mode = mode;
+        for tool in [&read, &write] {
+            let target = tool.plan(&s)?.unwrap();
+            assert!(target.needs_approval(&s.mode));
+            assert!(target.execute(&gate, &s, false).await.is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&path)?, "after\n");
+        write.plan(&s)?.unwrap().execute(&gate, &s, true).await?;
+        assert_eq!(std::fs::read_to_string(&path)?, "before\n");
+        assert!(write.plan(&s)?.unwrap().needs_approval(&s.mode));
+        edit.plan(&s)?.unwrap().execute(&gate, &s, true).await?;
+    }
+    s.mode = Mode::Read;
+    assert!(edit.plan(&s).is_err());
+    assert!(read.plan(&s)?.is_none());
+    assert!(executor::execute(&root, ".", read.clone(), false, false)
+        .await
+        .is_err());
+    s.mode = Mode::Full;
+    s.executor = "paired".into();
+    assert!(edit.plan(&s).is_err());
+    assert!(executor::execute(&root, ".", write, true, false)
+        .await
+        .is_err());
+    assert_eq!(std::fs::read_to_string(&path)?, "after\n");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approved_external_write_rejects_redirected_parent() -> Result<()> {
+    let p = Project::new();
+    let s: Session = serde_json::from_value(json!({
+        "id":uuid(),"title":"test","workspace":p.0,"cwd":p.0.join("work"),
+        "mode":"ask","executor":"local","thinking":false,"updated":now()
+    }))?;
+    std::fs::create_dir(&s.cwd)?;
+    let write = call(
+        "write_file",
+        json!({"path":"../sibling/file","content":"hello"}),
+    );
+    let target = write.plan(&s)?.unwrap();
+    std::os::unix::fs::symlink(&s.cwd, p.0.join("sibling"))?;
+    assert!(target
+        .execute(&AsyncMutex::new(()), &s, true)
+        .await
+        .is_err());
+    assert!(!p.0.join("work/file").exists());
+    assert!(
+        call("write_file", json!({"path":"../.git/config","content":"x"}))
+            .plan(&s)
+            .is_err()
+    );
+    Ok(())
+}
 #[test]
 fn working_directory_is_relative_to_selected_workspace() -> Result<()> {
     let project = Project::new();
@@ -519,10 +624,11 @@ fn replay_compacts_identical_pages_without_changing_transcript() -> Result<()> {
 #[test]
 fn session_permission_applies_to_pending_and_later_calls_only_in_that_session() -> Result<()> {
     let db = Store::open(Path::new(":memory:"))?;
+    let project = Project::new();
     let mut s = Session {
         id: uuid(),
         title: "".into(),
-        workspace: "/test".into(),
+        workspace: project.0.clone(),
         cwd: ".".into(),
         executor: "local".into(),
         system: "".into(),
@@ -542,6 +648,12 @@ fn session_permission_applies_to_pending_and_later_calls_only_in_that_session() 
     db.save(&other)?;
     let mut d: Decision = serde_json::from_value(json!({"approval":"ticket","allow":true}))?;
     let cmd = call("run", json!({"command":"cargo test"}));
+    let sibling = call(
+        "edit_file",
+        json!({"path":"../sibling/lib.rs","old":"A","new":"B"}),
+    );
+    let pending = sibling.plan(&s)?.unwrap();
+    assert!(pending.needs_approval(&s.mode));
     db.record_decision(&mut s, &d)?;
     assert!(cmd.needs_approval(&s.mode, &HashSet::new()));
     assert_eq!(db.get(&s.id)?.mode, Mode::Smart);
@@ -552,6 +664,7 @@ fn session_permission_applies_to_pending_and_later_calls_only_in_that_session() 
     d.allow = true;
     db.record_decision(&mut s, &d)?;
     assert!(!cmd.needs_approval(&s.mode, &HashSet::new()));
+    assert!(!pending.needs_approval(&s.mode));
     assert_eq!(db.get(&s.id)?.mode, Mode::Full);
     assert_eq!(db.get(&other.id)?.mode, Mode::Smart);
     let events = db.events(&s.id, 0)?;

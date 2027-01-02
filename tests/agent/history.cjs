@@ -647,6 +647,31 @@ const serve = async (r) => {
     await p.getByText('Context compacted · 27,000 → 4,000 tokens · Used excerpts').waitFor()
     assert.equal(await p.locator('.sessionMetrics .compactHint').count(), 0)
     console.log('Compaction setting, threshold hint and timeline OK')
+    const target = '/workspace/sibling/src/openai/models/layers/qwen4/qsa_attention.rs'
+    streaming = {
+      status: 'approval',
+      approval: 'outside-edit',
+      events: [{
+        id: 5, kind: 'call', ts: Date.now(),
+        data: {
+          ticket: 'outside-edit', pending: true, id: 'edit', local_target: target,
+          call: { name: 'edit_file', args: { path: '../workspace/sibling/src/openai/models/layers/qwen4/qsa_attention.rs', old: 'A', new: 'B' } },
+        },
+      }],
+    }
+    const prompt = p.locator('.permission')
+    await prompt.getByText('Allow access outside the session folder?').waitFor()
+    assert.equal(await prompt.locator('code').textContent(), target)
+    assert(await prompt.evaluate((el) => el.scrollWidth <= el.clientWidth))
+    await prompt.getByRole('button', { name: 'Deny' }).waitFor()
+    await prompt.getByRole('button', { name: 'Approval options' }).click()
+    await prompt.getByText('Allow for this session').waitFor()
+    await prompt.getByRole('button', { name: 'Approval options' }).click()
+    const approval = p.waitForRequest((r) => r.url().endsWith('/session3/approve'))
+    await prompt.getByRole('button', { name: 'Allow once' }).click()
+    assert.deepEqual((await approval).postDataJSON(), { approval: 'outside-edit', allow: true, scope: 'once' })
+    streaming = { status: 'working' }
+    console.log('External edit approval and absolute target on mobile OK')
     await p.getByRole('button', { name: 'Navigation' }).click()
     await group('/other').locator('.chosen').waitFor()
     assert(

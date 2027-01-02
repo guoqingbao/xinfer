@@ -1024,6 +1024,7 @@ details > pre,
   font-size: 12px;
   color: var(--muted);
   margin: 6px 0;
+  overflow-wrap: anywhere;
 }
 .permission .inline {
   display: flex;

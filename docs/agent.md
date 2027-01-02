@@ -129,7 +129,9 @@ These tools run in the private agent. Clients of the inference APIs continue to 
 
 ### Reading and editing files
 
-File tools accept relative UTF-8 paths and text files up to 1 MiB. They reject parent traversal, symlinks and Git metadata paths. The harness gives all presets and custom prompts the same search and paging guidance.
+Local sessions with write access accept absolute paths and parent-relative paths such as `../other-project/src/lib.rs` for file tools and shell working directories. In **Full access**, the agent can read and edit other projects without prompting. **Smart** and **Ask to write** show the absolute destination and ask before each external operation, including reads. **Allow once** applies to that operation only. The session folder and Git sidebar stay on the original project.
+
+Read-only sessions and paired executors keep file tools inside the session directory. File tools require UTF-8 paths, accept text files up to 1 MiB and reject symlinks and Git metadata paths.
 
 * Use `glob` to find files by path, for example `{"path":"src","pattern":"**/*.rs"}`. Patterns are relative to `path`, which defaults to the working directory. Returned paths work directly with `read_file`. Within one path component, `*` matches any number of characters and `?` matches one. Use `**/` for zero or more folders. Results default to 50 paths and allow up to 100. Both recursive tools stop after 3,000 entries and skip symlinks, `.git`, `target`, `.venv` and `node_modules`.
 * Use `search` to find a symbol or error in a file or directory. It matches literal text by default. For example, `{"path":"src","query":"^fn (open|save)","mode":"regex","context":2,"limit":10}` finds up to ten matching lines with two lines on each side. Regex mode uses Rust syntax. The default is 30 matches with no surrounding lines. The maximum is 100 matches and five lines on either side. Narrow the path or pattern if the search reports truncation.

@@ -37,12 +37,9 @@ pub(super) async fn reads(
 ) -> HashMap<usize, Outcome> {
     if s.executor != "local"
         || calls.len() < 2
-        || !calls.iter().all(|c| {
-            matches!(
-                c.name.as_str(),
-                "read_file" | "list_files" | "search" | "glob"
-            )
-        })
+        // A path outside the session folder must go through the permission
+        // check in transcript order, even in a batch of read-only tools.
+        || !calls.iter().all(|c| c.file_read() && matches!(c.plan(s), Ok(None)))
     {
         return HashMap::new();
     }
@@ -177,7 +174,7 @@ Implementation
 - For generation tests, check finish_reason and allow enough output tokens for a final answer. Verify the actual response body and a follow-up request to the same server. A truncated response, echoed input or internal reasoning alone is insufficient.
 - Use edit for existing source and write for new files. Use exact substrings without line labels. The write content and returned edit diffs are already in context. Apply independent edits together. Wait for their results before dependent actions.
 - Run the project's relevant checks. Use the first actionable diagnostic to correct failures and repeat the affected check. For runtime failures, reproduce with the smallest input and a backtrace. Verify actual input dimensions, types and intermediate values against the reference at the first failing boundary. Instrument that boundary immediately when logs are insufficient. Avoid guessing at causes or tuning settings repeatedly. Remove temporary diagnostics before finishing. When runtime behavior is requested, exercise it and inspect actual output. If blocked, explain the concrete failure and completed work. Never commit or push without a request.
-- Use bash for builds, tests, Git, and operations outside the file tools. Call bash by its exact name without a namespace. Give each command a short description. File tools and workdir are restricted to this workspace. When the user explicitly requests a sibling project, inspect it with absolute paths in the bash command from this directory. Set timeout in milliseconds for builds. Commands run in separate shells. Prefer one bounded command for dependent steps and keep diagnostic output focused."#);
+- Use bash for builds, tests, Git, and operations outside the file tools. Call bash by its exact name without a namespace. Give each command a short description. For work the user requests in another folder, use the file tools directly with absolute or parent-relative paths. Bash also accepts a workdir outside this folder. The session permission mode controls approval. Set timeout in milliseconds for builds. Commands run in separate shells. Prefer one bounded command for dependent steps and keep diagnostic output focused."#);
     }
     if has("start_process") {
         rules.push_str(r#"

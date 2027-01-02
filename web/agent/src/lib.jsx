@@ -258,13 +258,13 @@ export function ModeInfo({ mode }) {
             '仅查看文件和 Git 历史，禁止写入和命令。',
           ),
           smart: t(
-            'Routine workspace and GPU checks run automatically. Approve the first edit to each file per turn and other commands.',
-            '常规工作区和 GPU 检查自动执行。每轮首次写入每个文件及其他命令需批准。',
+            'Routine workspace and GPU checks run automatically. Approve the first edit per file each turn, other commands and each access outside the session folder.',
+            '常规工作区和 GPU 检查自动执行。每轮首次写入每个文件、其他命令及每次访问会话目录之外的路径需批准。',
           ),
-          ask: t('Approve every file write and shell command.', '每次文件写入及命令都需批准。'),
+          ask: t('Approve every write, shell command and access outside the session folder.', '每次写入、执行命令及访问会话目录之外的路径都需批准。'),
           full: t(
-            'Tools run without approval. Local shell commands have your OS account privileges. Only use trusted projects.',
-            '工具自动执行。本地命令拥有当前系统用户权限。仅用于可信项目。',
+            'Local tools can edit files outside the workspace and run shell commands with your OS account privileges without asking. Only use trusted projects.',
+            '本地工具可直接编辑工作区外的文件，并以当前系统用户权限执行命令，无需批准。仅用于可信项目。',
           ),
         }[mode]
       }

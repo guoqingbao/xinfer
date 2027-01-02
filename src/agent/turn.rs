@@ -801,16 +801,23 @@ async fn turn(
             } else {
                 None
             };
-            let invalid = call.preflight().err();
-            let needs_approval = invalid.is_none()
+            let plan = call.plan(s);
+            let target = plan.as_ref().ok().and_then(Option::as_ref);
+            let needs_approval = plan.is_ok()
                 && !duplicate
                 && inspection.is_none()
-                && call.needs_approval(&s.mode, &grants);
+                && if let Some(target) = target {
+                    target.needs_approval(&s.mode)
+                } else {
+                    call.needs_approval(&s.mode, &grants)
+                };
             app.db.event(
                 &s.id,
                 "call",
-                json!({"call":call,"ticket":ticket,"id":id,"pending":needs_approval,"inspection":inspection.is_some()}),
+                json!({"call":call,"ticket":ticket,"id":id,"pending":needs_approval,
+                    "inspection":inspection.is_some(),"local_target":target.map(|p|&p.path)}),
             )?;
+            let mut approved = false;
             if needs_approval && instruction.is_none() {
                 let (tx, rx) = oneshot::channel();
                 if let Some(job) = app.jobs.lock().get_mut(&s.id) {
@@ -829,7 +836,9 @@ async fn turn(
                 if let Some(d) = decision {
                     app.db.record_decision(s, &d)?;
                     ensure!(d.allow, "Permission denied. No further tools ran.");
-                    if matches!(call.name.as_str(), "write_file" | "edit_file") {
+                    approved = true;
+                    if target.is_none() && matches!(call.name.as_str(), "write_file" | "edit_file")
+                    {
                         grants.insert(call.arg("path")?.into());
                     }
                 }
@@ -845,13 +854,15 @@ async fn turn(
             let log_cursor = (call.name == "run").then(|| process.log_cursor()).flatten();
             let out = if instruction.is_some() {
                 Outcome::failed("Skipped because the user redirected the task")
-            } else if let Some(error) = invalid {
+            } else if let Err(error) = plan {
                 Outcome::failed(format!("{error:#}"))
             } else if duplicate {
                 Outcome::failed("Duplicate request skipped. Use the previous result. If the task is complete, answer now. Otherwise take the next distinct action toward the requested outcome.")
             } else {
                 let automatic = inspection.is_some();
-                let result = if let Some(out) = reads.remove(&index) {
+                let result = if let Ok(Some(target)) = plan {
+                    target.execute(&app.gate, s, approved).await
+                } else if let Some(out) = reads.remove(&index) {
                     Ok(out)
                 } else if call.name == "todowrite" {
                     Ok(Outcome::text(call.args["todos"].to_string()))
@@ -1241,6 +1252,29 @@ mod tests {
             assert_eq!(call.args, json!({"path":"lib.rs","limit":max}));
             assert!(validate_calls(&[read(max + 1)], &tools).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn mixed_local_reads_defer_external_paths_until_approval() -> Result<()> {
+        let cwd = std::env::temp_dir().canonicalize()?.join(uuid());
+        let s: Session = serde_json::from_value(json!({
+            "id":uuid(),"title":"test","workspace":cwd,"cwd":cwd,
+            "mode":"smart","executor":"local","thinking":false,"updated":now()
+        }))?;
+        let tools = toolbox::definitions(true, true, false);
+        let batch = ["src/main.rs", "../sibling/src/lib.rs"].map(
+            |path| json!({"id":path,"function":{"name":"read","arguments":{"filePath":path}}}),
+        );
+        let calls: Vec<_> = validate_calls(&batch, &tools)?
+            .into_iter()
+            .map(|call| toolbox::native(call, &s.cwd))
+            .collect();
+        assert!(calls[0].plan(&s)?.is_none());
+        assert!(calls[1].plan(&s)?.unwrap().needs_approval(&s.mode));
+        assert!(harness::reads(&s, &calls, &Progress::default())
+            .await
+            .is_empty());
+        Ok(())
     }
 
     #[test]

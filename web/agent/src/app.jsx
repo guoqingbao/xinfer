@@ -1373,8 +1373,8 @@ function ApprovalButtons({ decision }) {
               {t('Allow for this session', '本会话始终允许')}
               <small>
                 {t(
-                  'Switch to Full access. Future tools, including local shell commands, run without asking until you change the mode.',
-                  '切换到完全访问。此会话后续工具及本地命令无需再确认，直到你更改权限。',
+                  'Switch to Full access. Local files outside the workspace and shell commands will no longer require approval.',
+                  '切换到完全访问。此后访问工作区外的本地文件及执行命令均无需批准。',
                 )}
               </small>
             </span>
@@ -1575,8 +1575,11 @@ function Tool({ d, result, approval, decision, review, busy, approved, scope }) 
         <div className="permission">
           <strong>
             <ShieldCheck />
-            {t('Allow this action?', '允许此次操作？')}
+            {d.local_target
+              ? t('Allow access outside the session folder?', '允许访问会话目录之外的路径？')
+              : t('Allow this action?', '允许此次操作？')}
           </strong>
+          {d.local_target && <p><code dir="ltr">{d.local_target}</code></p>}
           {shell && (
             <p>
               {t(
