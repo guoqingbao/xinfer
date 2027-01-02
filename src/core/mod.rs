@@ -108,7 +108,7 @@ pub trait DecodeStreamTrait: Send + Sync {
 /// tokenizer for each step so streams need neither a vocabulary copy nor
 /// a self-referential lifetime.
 #[derive(Default)]
-struct StreamDecoder {
+pub(crate) struct StreamDecoder {
     neutrino: Option<crate::models::neutrino2::MessageDecoder>,
     recipient: Option<crate::utils::muse_chat::RecipientDecoder>,
     ids: Vec<u32>,
@@ -117,7 +117,7 @@ struct StreamDecoder {
 }
 
 impl StreamDecoder {
-    fn step(
+    pub(crate) fn step(
         &mut self,
         tokenizer: &tokenizers::Tokenizer,
         id: u32,

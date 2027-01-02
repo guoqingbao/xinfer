@@ -26,6 +26,7 @@ Available parser names:
 - pythonic
 - llama
 - deepseek
+- deepseek_v41
 - glm45_moe
 - glm47_moe
 - step3
@@ -34,23 +35,45 @@ Available parser names:
 
 ### Streaming parsing
 
-Streaming requests use incremental parsing logic. Each incoming token is appended to an internal buffer and fed into the parser. The parser emits streaming tool call fragments, which are accumulated into full tool calls.
+The inference loop sends token IDs to the HTTP server. Each API request
+owns its incremental decoder. An `ApiEvent::Token` pairs a text fragment
+with every ID consumed since the last fragment. A multibyte character
+can require several tokens. The CLI and library retain their existing
+`StreamItem::Token` interface. Non-streaming requests collect IDs and
+parse the complete output.
 
-When an end marker is detected (token id or `</tool_call>` tag), the stream parser:
+Both Chat Completions and Anthropic Messages pass these fragments to
+`StreamToolParser::feed`. It selects a parser and marker configuration
+by model. Some formats have dedicated control IDs. Others require text
+matching across fragments.
 
-1. Flushes any unstreamed arguments from the external parser.
-2. Builds tool calls from the accumulated fragments.
-3. If no tool calls were produced, falls back to `parse_complete_with_fallback`
-   on the buffered content.
+- DeepSeek V4.1 uses native thinking boundaries when the active tokenizer
+  encodes each marker as one token. Spelling the same text with ordinary
+  tokens does not switch channels. Inside a buffered call the marker is data.
+- Several DSML tags share the token `｜DSML｜`. Fullwidth vertical lines
+  (U+FF5C) are required. The two newlines before `<｜DSML｜ calls>` belong
+  to the opener. The chat template adds them back on replay.
+- Muse Glimmer uses ATEM tags and preserves the whitespace before a call.
+  Other formats retain their existing model parsers and text adapters.
 
-If parsing still fails, the buffered content is emitted as normal text so the
-client does not lose output.
+For Chat Completions, the streaming path works in three stages.
 
-### Non-streaming parsing
+1. The parser separates text from possible tool payloads. It can fall
+   back to parsing a complete envelope, including at end of stream.
+   An unfinished DeepSeek batch cannot dispatch its individual calls.
+2. With `XINFER_STREAM_AS_REASONING_CONTENT` enabled, the server routes
+   text into `delta.content` or `delta.reasoning_content`. A prompt ending
+   in a reasoning opener starts in reasoning mode. The server holds a
+   possible partial marker until it can classify it. A marker inside
+   a parsed argument belongs to the argument.
+3. The server applies the requested tool choice and validation policy
+   before emitting complete indexed calls in `delta.tool_calls`, followed
+   by a finish chunk and optional usage. The agent consumes text and
+   structured calls. It does not append reasoning deltas to visible text.
 
-Non-streaming requests reuse the same stream parser and call
-`parse_complete_with_fallback`. This keeps parser selection and fallback logic
-identical between streaming and non-streaming paths.
+Anthropic Messages converts parsed events into indexed content blocks. Test each endpoint separately. In particular, compare
+the concatenated fields and parsed arguments across chunk boundaries,
+since the number of fragments can vary.
 
 ### Enforcing a parser
 

@@ -79,6 +79,21 @@ pub enum StreamItem {
     Error(String),
 }
 
+// CLI and library streams keep their decoder in the engine. API streams
+// take theirs at admission and consume the same IDs as completion clients.
+fn stream_item(
+    decoder: Option<&mut super::StreamDecoder>,
+    tokenizer: &Tokenizer,
+    id: u32,
+) -> Result<Option<StreamItem>> {
+    match decoder {
+        Some(decoder) => Ok(decoder
+            .step(tokenizer, id)?
+            .map(|text| StreamItem::Token(text, id))),
+        None => Ok(Some(StreamItem::TokenID(id))),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RequestType {
     Stream,
@@ -102,6 +117,7 @@ pub struct LLMEngine {
     pub runners: Arc<RwLock<RunnerType>>,
     pub scheduler: Scheduler,
     pub tokenizer: Tokenizer,
+    stream_tokenizer: Arc<Tokenizer>,
     pub econfig: EngineConfig,
     default_chat_template: String,
     template: ChatTemplate,
@@ -610,7 +626,8 @@ impl LLMEngine {
         }
 
         // Set tokenizer for JSON tool call detection (for models like Qwen3 that output raw JSON)
-        scheduler.set_tokenizer(Arc::new(tokenizer.clone()));
+        let stream_tokenizer = Arc::new(tokenizer.clone());
+        scheduler.set_tokenizer(stream_tokenizer.clone());
 
         log_warn!(
             "KV-cache pool {} tokens ({} blocks x block_size {}). Per-step scheduling budget {} tokens (max {} parallel reqs, max {} reqs). Additional CPU KV Cache blocks {}.",
@@ -675,6 +692,7 @@ impl LLMEngine {
             runners,
             scheduler,
             tokenizer,
+            stream_tokenizer,
             econfig,
             default_chat_template,
             template,
@@ -1612,14 +1630,12 @@ impl LLMEngine {
                             let replay =
                                 self.seq_prompt_replays.remove(&seq_id).unwrap_or_default();
                             for tok in replay.into_iter().chain(appended.iter().copied()) {
-                                if *request_type == RequestType::Stream {
-                                    if let Some(decoder) = self.stream_decoders.get_mut(&seq_id) {
-                                        if let Some(text) = decoder.step(&self.tokenizer, tok)? {
-                                            let _ = sender.try_send(StreamItem::Token(text, tok));
-                                        }
-                                    }
-                                } else {
-                                    let _ = sender.try_send(StreamItem::TokenID(tok));
+                                if let Some(item) = stream_item(
+                                    self.stream_decoders.get_mut(&seq_id),
+                                    &self.tokenizer,
+                                    tok,
+                                )? {
+                                    let _ = sender.try_send(item);
                                 }
                             }
                             if *request_type == RequestType::Stream {
@@ -1686,35 +1702,19 @@ impl LLMEngine {
                     }
 
                     if let Some(sender) = self.stream_senders.get_mut(&seq_id) {
-                        if let Some(request_type) = self.request_types.get(&seq_id) {
-                            if *request_type == RequestType::Stream {
-                                if let Some(decoder) = self.stream_decoders.get_mut(&seq_id) {
-                                    for token_id in token_ids {
-                                        if let Some(tok) =
-                                            decoder.step(&self.tokenizer, token_id)?
-                                        {
-                                            let result =
-                                                sender.try_send(StreamItem::Token(tok, token_id));
-                                            if result.is_err() {
-                                                crate::log_error!(
-                                                    "Error when sending token to client [seq_id {}]",
-                                                    seq_id
-                                                );
-                                                self.cancelled_sequences.push(seq_id);
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                for token_id in token_ids {
-                                    if let Err(_) = sender.try_send(StreamItem::TokenID(token_id)) {
-                                        crate::log_error!(
-                                            "Error when sending token to client [seq_id {}]",
-                                            seq_id
-                                        );
-                                        self.cancelled_sequences.push(seq_id);
-                                        break;
-                                    }
+                        for id in token_ids {
+                            if let Some(item) = stream_item(
+                                self.stream_decoders.get_mut(&seq_id),
+                                &self.tokenizer,
+                                id,
+                            )? {
+                                if sender.try_send(item).is_err() {
+                                    crate::log_error!(
+                                        "Error when sending token to client [seq_id {}]",
+                                        seq_id
+                                    );
+                                    self.cancelled_sequences.push(seq_id);
+                                    break;
                                 }
                             }
                         }
@@ -2154,6 +2154,29 @@ impl LLMEngine {
                 candle_core::bail!("{:?}", e)
             }
         }
+    }
+
+    /// Transfer the decoder before releasing the admission lock. No engine
+    /// step can race this handoff, including for prompt replay and final IDs.
+    pub(crate) fn generate_api_stream(
+        &mut self,
+        preprocessed: PreprocessedRequest,
+        images: Option<ImageData>,
+        logger: &Option<Arc<ChatCompletionLogger>>,
+    ) -> Result<(
+        usize,
+        usize,
+        Option<String>,
+        crate::server::streaming::ApiStream,
+    )> {
+        let (seq, len, end, rx) = self.generate_stream(preprocessed, images, logger)?;
+        let decoder = self
+            .stream_decoders
+            .remove(&seq)
+            .ok_or_else(|| candle_core::Error::msg("Missing request decoder at admission"))?;
+        let stream =
+            crate::server::streaming::ApiStream::new(rx, self.stream_tokenizer.clone(), decoder);
+        Ok((seq, len, end, stream))
     }
 
     pub fn get_usage_stats(&self, session_id: Option<String>) -> Result<UsageResponse> {

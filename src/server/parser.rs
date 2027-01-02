@@ -13,10 +13,10 @@ use tool_parser::{
     ParserFactory, ToolParser as ExternalToolParser,
 };
 
-const DSML_START: &str = "<｜DSML｜ calls>";
-const DSML_END: &str = "</｜DSML｜ calls>";
-const ATEM_START: &str = "<atem:function_calls>";
-const ATEM_END: &str = "</atem:function_calls>";
+mod deepseek;
+mod muse;
+use deepseek::{DSML_END, DSML_START};
+use muse::{ATEM_END, ATEM_START};
 
 /// Look up the JSON schema for a parameter from a tool's properties definition.
 /// Supports `anyOf`, `oneOf`, `allOf`, direct `type`, and `enum` fields.
@@ -298,6 +298,13 @@ fn parse_minimax_xml_tool_calls(text: &str, tools: &[Tool]) -> Vec<ToolCall> {
     }
 
     calls
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextChannel {
+    Assistant,
+    Reasoning,
+    Unclassified,
 }
 
 /// Parser state for streaming tool call detection
@@ -726,6 +733,7 @@ pub struct StreamToolParser {
     accumulated_output: String,
     // Reasoning block tracking
     active_reasoning_end: Option<String>,
+    think_tokens: Option<deepseek::ThinkTokens>,
     // Code block tracking
     in_code_block: bool,
     // Set when incremental parsing found ToolCallItem(s) for the latest processed token.
@@ -864,6 +872,7 @@ impl StreamToolParser {
             streaming_calls: Vec::new(),
             accumulated_output: String::new(),
             active_reasoning_end: None,
+            think_tokens: None,
             in_code_block: false,
             saw_buffer_parse_activity: false,
             buffer_had_parse_activity: false,
@@ -978,18 +987,20 @@ impl StreamToolParser {
             if self.in_code_block || (self.in_reasoning() && !self.detect_tools_in_reasoning) {
                 return StreamResult::Content(std::mem::take(&mut self.buffer));
             }
-            if let Some(start) = self.buffer.find(&self.config.start_token_str) {
+            let (start, end) = if self.config.start_token_str == DSML_START {
+                deepseek::opener(&self.buffer)
+            } else {
+                muse::opener(&self.buffer)
+            };
+            let prose = self.buffer.drain(..start).collect();
+            if let Some(end) = end {
+                self.buffer.drain(..end - start);
                 self.state = ParserState::Buffering;
                 if start > 0 {
-                    return StreamResult::Content(self.buffer.drain(..start).collect());
+                    return StreamResult::Content(prose);
                 }
             } else {
-                let end = self
-                    .buffer
-                    .rfind('<')
-                    .filter(|&i| self.config.start_token_str.starts_with(&self.buffer[i..]))
-                    .unwrap_or(self.buffer.len());
-                return StreamResult::Content(self.buffer.drain(..end).collect());
+                return StreamResult::Content(prose);
             }
         }
 
@@ -1008,9 +1019,60 @@ impl StreamToolParser {
         StreamResult::Buffering
     }
 
+    /// Bind native controls only for dialects that define their token
+    /// semantics. Other families retain their existing text adapters.
+    pub(crate) fn bind_reasoning_tokens(&mut self, tokenizer: &Tokenizer) {
+        if self.config.start_token_str == DSML_START {
+            self.think_tokens = deepseek::ThinkTokens::new(tokenizer);
+        }
+    }
+
+    /// Both API adapters consume the same classification. The XML parser
+    /// can hold a few bytes of prose preceding a marker, so route those
+    /// bytes using the state before consuming the marker.
+    pub(crate) async fn feed(
+        &mut self,
+        ids: &[u32],
+        text: &str,
+        parse_tools: bool,
+    ) -> (StreamResult, TextChannel) {
+        let channel = match self.think_tokens {
+            None => TextChannel::Unclassified,
+            Some(_) if self.in_reasoning() => TextChannel::Reasoning,
+            Some(_) => TextChannel::Assistant,
+        };
+        let boundary = self
+            .think_tokens
+            .filter(|_| self.state == ParserState::Normal && !self.in_code_block)
+            .and_then(|tokens| tokens.boundary(ids, text));
+        let mut result = if parse_tools {
+            self.process_delta(ids, text).await
+        } else {
+            if self.think_tokens.is_some() {
+                self.update_code_block_state(text);
+            }
+            StreamResult::Content(text.to_owned())
+        };
+        if let Some(open) = boundary {
+            self.active_reasoning_end = open.then(|| "</think>".to_string());
+            if let StreamResult::Content(prose) = &mut result {
+                if prose.ends_with(text) {
+                    prose.truncate(prose.len() - text.len());
+                }
+            }
+        }
+        (result, channel)
+    }
+
     /// Process a single incoming token.
     /// Returns StreamResult indicating what action to take.
     pub async fn process_token(&mut self, token_id: u32, token_text: &str) -> StreamResult {
+        self.process_delta(&[token_id], token_text).await
+    }
+
+    /// A decoder can hold multiple IDs until it has a complete Unicode fragment.
+    async fn process_delta(&mut self, ids: &[u32], token_text: &str) -> StreamResult {
+        let token_id = ids.last().copied().unwrap_or_default();
         self.saw_buffer_parse_activity = false;
         // Always accumulate
         self.accumulated_output.push_str(token_text);
@@ -1021,7 +1083,9 @@ impl StreamToolParser {
         // corrupt the reasoning/code-block tracking used for Normal-mode gating.
         if !matches!(self.state, ParserState::Buffering) {
             self.update_code_block_state(token_text);
-            self.update_reasoning_state(token_text);
+            if self.think_tokens.is_none() {
+                self.update_reasoning_state(token_text);
+            }
         }
 
         if matches!(
@@ -1043,9 +1107,11 @@ impl StreamToolParser {
                     return StreamResult::Content(token_text.to_string());
                 }
                 // Check for start trigger
-                if self.is_start_token(token_id, token_text) {
+                if self.is_start_token(ids) {
                     let started_from_special_token = self.config.has_start_tokens()
-                        && self.config.start_token_ids.contains(&token_id);
+                        && ids
+                            .iter()
+                            .any(|id| self.config.start_token_ids.contains(id));
                     self.state = ParserState::Buffering;
                     self.buffer.clear();
                     self.buffer.push_str(token_text);
@@ -1110,7 +1176,7 @@ impl StreamToolParser {
                         }
                     }
                 }
-                let end_reached = self.is_end_token(token_id, token_text)
+                let end_reached = self.is_end_token(ids, token_text)
                     || self.buffer_has_end_tag()
                     || self.maybe_complete_mistral_list();
                 if !end_reached && self.pending_end_marker_candidate {
@@ -1352,10 +1418,12 @@ impl StreamToolParser {
     }
 
     /// Check if token/text matches start trigger
-    fn is_start_token(&self, id: u32, _text: &str) -> bool {
+    fn is_start_token(&self, ids: &[u32]) -> bool {
         // Token ID match (if available)
         if self.config.has_start_tokens() {
-            return self.config.start_token_ids.contains(&id);
+            return ids
+                .iter()
+                .any(|id| self.config.start_token_ids.contains(id));
         }
 
         // Text-only mode: detect on the current line, allowing split tags while
@@ -1374,10 +1442,10 @@ impl StreamToolParser {
     }
 
     /// Check if token/text matches end trigger
-    fn is_end_token(&self, id: u32, text: &str) -> bool {
+    fn is_end_token(&self, ids: &[u32], text: &str) -> bool {
         // Token ID match (if available)
         if self.config.has_end_tokens() {
-            return self.config.end_token_ids.contains(&id);
+            return ids.iter().any(|id| self.config.end_token_ids.contains(id));
         }
         if self.parse_strategy == "mistral_list" && self.config.end_token_str == "]" {
             return false;
@@ -1688,57 +1756,15 @@ impl StreamToolParser {
         open_count > 0 && open_count == close_count
     }
 
-    fn complete_dsml(inner: &str) -> bool {
-        inner.ends_with("</｜DSML｜ invoke>")
-            && Self::has_balanced_xml_tags(inner, "<｜DSML｜ invoke ", "</｜DSML｜ invoke>")
-            && inner.matches("<｜DSML｜ parameter ").count()
-                == inner.matches("</｜DSML｜ parameter>").count()
-    }
-
     pub async fn parse_complete_with_fallback(&self, text: &str) -> Vec<ToolCall> {
         if self.config.start_token_str == DSML_START {
-            // The external parser also accepts bare invocations and partial
-            // batches. Never dispatch a truncated tool batch at EOS.
-            let Some((prefix, body)) = text.split_once(DSML_START) else {
-                return vec![];
-            };
-            let Some((inner, _)) = body.split_once(DSML_END) else {
-                return vec![];
-            };
-            if !Self::complete_dsml(inner.trim())
-                || prefix
-                    .lines()
-                    .filter(|l| l.trim_start().starts_with("```"))
-                    .count()
-                    % 2
-                    != 0
-                || (!self.detect_tools_in_reasoning
-                    && prefix
-                        .rsplit_once("<think>")
-                        .is_some_and(|(_, rest)| !rest.contains("</think>")))
-            {
-                return vec![];
-            }
-            let end = prefix.len() + DSML_START.len() + inner.len() + DSML_END.len();
-            return self
-                .parser
-                .parse_complete(&text[prefix.len()..end])
-                .await
-                .map(|(_, calls)| {
-                    calls
-                        .into_iter()
-                        .map(crate::tools::tool_call_from_parser)
-                        .collect()
-                })
-                .unwrap_or_default();
+            return self.parse_dsml(text).await;
         }
         if self.config.start_token_str == "<tool_calls:opensource>" {
             return parse_hy_tool_calls(text, &self.tools);
         }
         if self.config.start_token_str == ATEM_START {
-            // ATEM uses the same invoke/parameter attributes with an XML namespace.
-            let xml = text.replace("<atem:", "<").replace("</atem:", "</");
-            return parse_minimax_xml_tool_calls(&xml, &self.tools);
+            return self.parse_atem(text);
         }
         if self.parse_strategy == "gemma4" {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2836,7 +2862,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        assert_eq!(content.trim_end(), "Inspect files.");
+        assert_eq!(content, "Inspect files.");
         assert_eq!(streamed.len(), 2);
         for (i, call) in streamed.iter().enumerate() {
             assert_eq!(call.function.name, "bash");
@@ -2850,6 +2876,73 @@ mod tests {
         }
         assert!(!parser.contains_tool_markup("plain text"));
         assert_ne!(parser.sanitize_tool_markup_for_display(calls), calls);
+    }
+
+    #[tokio::test]
+    async fn dsml_opener_consumes_only_its_own_separator() {
+        // The empty parameter list occupies one line in the GGUF template.
+        let call = r#"<｜DSML｜ calls>
+<｜DSML｜ invoke name="pwd">
+
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#;
+        let parser = StreamToolParser::new(ModelType::DeepSeekV4, String::new());
+        assert!(parser
+            .parse_complete_with_fallback(&call.replace('｜', "|"))
+            .await
+            .is_empty());
+        for (prefix, expected) in [
+            ("", ""),
+            ("\n\n", ""),
+            ("α\n", "α\n"),
+            ("α\n\n", "α"),
+            ("α\n\n\n", "α\n"),
+            ("α", "α"),
+        ] {
+            let text = format!("{prefix}{call}");
+            for split in text
+                .char_indices()
+                .map(|(i, _)| i)
+                .take_while(|&i| i <= prefix.len() + DSML_START.len())
+            {
+                let mut parser = StreamToolParser::new(ModelType::DeepSeekV4, String::new());
+                let mut content = String::new();
+                let mut count = 0;
+                for chunk in [&text[..split], &text[split..]] {
+                    match parser.process_token(0, chunk).await {
+                        StreamResult::ToolCalls(calls) => count += calls.len(),
+                        StreamResult::Content(text) => content.push_str(&text),
+                        StreamResult::Buffering => (),
+                        other => panic!("{other:?}"),
+                    }
+                }
+                if let Some(result) = parser.finalize_buffered_tool_calls().await {
+                    match result {
+                        BufferedFinalizeResult::ToolCalls(calls) => count += calls.len(),
+                        other => panic!("{other:?}"),
+                    }
+                }
+                assert_eq!(content, expected);
+                assert_eq!(count, 1);
+            }
+        }
+        for text in ["line\n", "line\n\n", "α\n\n<｜D", "line\n\n<sample>"] {
+            let mut parser = StreamToolParser::new(ModelType::DeepSeekV4, String::new());
+            let mut content = String::new();
+            for c in text.chars() {
+                let StreamResult::Content(chunk) = parser.process_token(0, &c.to_string()).await
+                else {
+                    panic!("unexpected tool")
+                };
+                content.push_str(&chunk);
+            }
+            if let Some(BufferedFinalizeResult::FlushBuffer(tail)) =
+                parser.finalize_buffered_tool_calls().await
+            {
+                content.push_str(&tail);
+            }
+            assert_eq!(content, text);
+        }
     }
 
     #[tokio::test]

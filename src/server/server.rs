@@ -1,5 +1,6 @@
 // src/server/server.rs
 use super::logger::ChatCompletionLogger;
+use super::streaming::ApiEvent;
 use super::GrammarRequest;
 use super::{
     build_messages_and_images, normalize_reasoning_controls,
@@ -13,9 +14,9 @@ use super::{
     EmbeddingData, EmbeddingOutput, EmbeddingUsage, ErrorMsg, PromptTokensDetails, ServerData,
     Usage, UsageQuery,
 };
-use crate::core::engine::{LLMEngine, StreamItem};
+use crate::core::engine::LLMEngine;
 
-use crate::server::parser::{BufferedFinalizeResult, StreamResult, StreamToolParser};
+use crate::server::parser::{BufferedFinalizeResult, StreamResult, StreamToolParser, TextChannel};
 use crate::tools::helpers::{
     build_invalid_tool_call_feedback, build_tool_schema_map, filter_tool_calls, log_tool_calls,
     resolve_tools, retain_tool_calls_forced_name, strict_tool_call_validation_enabled,
@@ -47,60 +48,107 @@ struct StreamingContext {
     response_tx: tokio::sync::mpsc::Sender<ChatResponse>,
 }
 
-/// Routes streaming tokens to either `content` or `reasoning_content` in SSE
-/// chunks based on reasoning marker state from the tool parser.
-///
-/// When `XINFER_STREAM_AS_REASONING_CONTENT` is enabled (default), reasoning
-/// markers (`<think>`, `</think>`, etc.) are stripped from the stream and the
-/// inner text is emitted as `delta.reasoning_content` instead of `delta.content`.
-///
-/// The routing decision uses the tool parser's `in_reasoning()` state which
-/// correctly handles split tokens (e.g. `<thin` + `k>`). The router only
-/// strips complete markers from the text to avoid sending them to the client.
+/// Split only the text returned by the tool parser. Tool argument strings
+/// may contain literal markers and must never affect routing or usage.
+/// A marker can straddle deltas, or share a delta with text on both sides.
 struct ReasoningContentRouter {
     enabled: bool,
+    end: Option<String>,
+    pending: String,
+    reasoning: String,
 }
 
 impl ReasoningContentRouter {
-    fn new(enabled: bool) -> Self {
-        Self { enabled }
+    fn new(enabled: bool, prefilled_end: Option<String>) -> Self {
+        Self {
+            enabled,
+            end: prefilled_end,
+            pending: String::new(),
+            reasoning: String::new(),
+        }
     }
 
-    /// Route a content token to the appropriate SSE field.
-    /// `parser_in_reasoning` should be the tool parser's `in_reasoning()` state
-    /// captured BEFORE `process_token` was called for this token.
-    /// Returns false if the client disconnected.
-    fn send(&self, text: &str, parser_in_reasoning: bool, ctx: &StreamingContext) -> bool {
+    fn send_delta(&mut self, text: &str, channel: TextChannel, ctx: &StreamingContext) -> bool {
+        match channel {
+            TextChannel::Unclassified => self.send(text, ctx),
+            TextChannel::Assistant => text.is_empty() || ctx.send_token(text),
+            TextChannel::Reasoning => {
+                self.reasoning.push_str(text);
+                text.is_empty() || ctx.send_reasoning_token(text)
+            }
+        }
+    }
+
+    fn send(&mut self, text: &str, ctx: &StreamingContext) -> bool {
         if text.is_empty() {
             return true;
         }
-        if !self.enabled {
-            return ctx.send_token(text);
+        if !self.enabled && !ctx.send_token(text) {
+            return false;
         }
+        if self.pending.is_empty() && !text.contains(['<', '[']) {
+            return self.emit(text, ctx);
+        }
+        let mut buffer = std::mem::take(&mut self.pending);
+        buffer.push_str(text);
+        let mut start = 0;
+        let mut consumed = buffer.len();
+        for (i, _) in buffer.match_indices(['<', '[']) {
+            let tail = &buffer[i..];
+            let mut partial = false;
+            let mut marker = None;
+            for &(open, close) in crate::server::parser::reasoning_markers() {
+                if tail.starts_with(open) {
+                    marker = Some((open, Some(close)));
+                    break;
+                }
+                if tail.starts_with(close) {
+                    marker = Some((close, None));
+                    break;
+                }
+                partial |= open.starts_with(tail) || close.starts_with(tail);
+            }
+            if partial && marker.is_none() {
+                consumed = i;
+                break;
+            }
+            let Some((tag, next)) = marker else {
+                continue;
+            };
+            if !self.emit(&buffer[start..i], ctx) {
+                return false;
+            }
+            // A stray close cannot retroactively change already emitted text.
+            if self.end.is_none() || self.end.as_deref() == Some(tag) {
+                self.end = next.map(str::to_owned);
+            }
+            start = i + tag.len();
+        }
+        if !self.emit(&buffer[start..consumed], ctx) {
+            return false;
+        }
+        buffer.drain(..consumed);
+        self.pending = buffer;
+        true
+    }
 
-        let stripped = strip_reasoning_markers(text);
-        if stripped.is_empty() {
+    fn finish(&mut self, ctx: &StreamingContext) -> bool {
+        // An incomplete marker at EOS was ordinary text.
+        let tail = std::mem::take(&mut self.pending);
+        self.emit(&tail, ctx)
+    }
+
+    fn emit(&mut self, text: &str, ctx: &StreamingContext) -> bool {
+        if text.is_empty() {
             return true;
         }
-
-        if parser_in_reasoning {
-            ctx.send_reasoning_token(&stripped)
+        if self.end.is_some() {
+            self.reasoning.push_str(text);
+            !self.enabled || ctx.send_reasoning_token(text)
         } else {
-            ctx.send_token(&stripped)
+            !self.enabled || ctx.send_token(text)
         }
     }
-}
-
-/// Strip all reasoning start/end markers from a text fragment.
-/// Unlike `strip_reasoning_blocks` which removes matched pairs, this removes
-/// individual marker occurrences so they are never sent to the client.
-fn strip_reasoning_markers(text: &str) -> String {
-    let mut result = text.to_string();
-    for &(open, close) in crate::server::parser::reasoning_markers() {
-        result = result.replace(open, "");
-        result = result.replace(close, "");
-    }
-    result
 }
 
 const EMPTY_TOOL_RESULT_ACK: &str = "Tool executed successfully with no textual output.";
@@ -590,7 +638,7 @@ pub async fn chat_completion(
         };
         let (seq_id, prompt_length, prefilled_reasoning_end, stream) = {
             let mut e = data.engine.write();
-            match e.generate_stream(preprocessed, image_data, &logger) {
+            match e.generate_api_stream(preprocessed, image_data, &logger) {
                 Ok((seq_id, prompt_length, prefilled_reasoning_end, stream)) => {
                     (seq_id, prompt_length, prefilled_reasoning_end, stream)
                 }
@@ -625,7 +673,11 @@ pub async fn chat_completion(
             enforce_parser.clone(),
         );
         tool_parser.set_initial_reasoning_end_marker(prefilled_reasoning_end.clone());
-        tool_parser.set_detect_tools_in_reasoning(crate::utils::env::stream_as_reasoning_content());
+        let separate_reasoning = crate::utils::env::stream_as_reasoning_content();
+        tool_parser.set_detect_tools_in_reasoning(separate_reasoning);
+        if separate_reasoning {
+            tool_parser.bind_reasoning_tokens(stream.tokenizer());
+        }
         let forced_tool_name = forced_tool_name.clone();
         let stream_tool_schemas = tool_schemas.clone();
         if let Some(ref l) = logger {
@@ -637,7 +689,6 @@ pub async fn chat_completion(
             #[allow(unused_assignments)]
             let mut decode_start_time = 0u64;
             let mut total_decoded_tokens = 0usize;
-            let mut full_decoded_text = String::new();
             let mut pending_tool_calls: Vec<crate::tools::ToolCall> = Vec::new();
             let mut suppressed_tool_markup: String = String::new();
             let mut buffering_since: Option<Instant> = None;
@@ -658,8 +709,8 @@ pub async fn chat_completion(
             let mut tool_parser = tool_parser;
             let should_parse_tools = has_tools.clone();
 
-            let reasoning_router =
-                ReasoningContentRouter::new(crate::utils::env::stream_as_reasoning_content());
+            let mut reasoning_router =
+                ReasoningContentRouter::new(separate_reasoning, prefilled_reasoning_end);
 
             let mut current_stream = stream;
             let current_seq_id = seq_id;
@@ -690,7 +741,7 @@ pub async fn chat_completion(
                 };
 
                 match item {
-                    StreamItem::Token(token, token_id) => {
+                    ApiEvent::Token(token, token_ids) => {
                         if decode_start_time == 0 {
                             decode_start_time = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -698,182 +749,149 @@ pub async fn chat_completion(
                                 .as_millis() as u64;
                         }
 
-                        // Accumulate raw token text so reasoning blocks can
-                        // be tokenized at finalization for `reasoning_tokens`.
-                        // Cheap: text is already small per token.
-                        full_decoded_text.push_str(&token);
-
-                        // Use StreamToolParser for all tool call detection and buffering
-                        if should_parse_tools {
-                            match tool_parser.process_token(token_id, &token).await {
-                                StreamResult::Content(text) => {
-                                    buffering_since = None;
-                                    buffering_cancel_requested = false;
-                                    buffering_warned = false;
-                                    if text.is_empty() {
-                                        continue;
-                                    }
-                                    if tool_parser.contains_tool_markup(&text) {
-                                        suppressed_tool_markup.push_str(&text);
-                                        crate::log_warn!(
+                        let (result, channel) = tool_parser
+                            .feed(token_ids, &token, should_parse_tools)
+                            .await;
+                        match result {
+                            StreamResult::Content(text) => {
+                                buffering_since = None;
+                                buffering_cancel_requested = false;
+                                buffering_warned = false;
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                if should_parse_tools && tool_parser.contains_tool_markup(&text) {
+                                    suppressed_tool_markup.push_str(&text);
+                                    crate::log_warn!(
                                             "[Seq {}] Suppressing {} tool-markup chars pending final tool parsing",
                                             current_seq_id,
                                             text.len()
                                         );
+                                    continue;
+                                }
+                                if !pending_tool_calls.is_empty() {
+                                    if text.trim().is_empty() {
                                         continue;
                                     }
-                                    if !pending_tool_calls.is_empty() {
-                                        if text.trim().is_empty() {
-                                            continue;
-                                        }
-                                        crate::log_warn!(
+                                    crate::log_warn!(
                                             "[Seq {}] Dropping {} trailing text chars after tool call emission",
                                             current_seq_id,
                                             text.len()
                                         );
-                                        continue;
-                                    }
-                                    // Send content to client (routed to reasoning_content if inside <think>)
-                                    if let Some(ref l) = stream_logger {
-                                        l.log_stream_token(&text);
-                                    }
-                                    // Capture reasoning state before token processing for routing
-                                    let was_in_reasoning = tool_parser.in_reasoning();
-                                    if !reasoning_router.send(&text, was_in_reasoning, &stream_ctx)
-                                    {
-                                        crate::log_error!(
-                                            "[Seq {}] Stream send error (disconnected)",
-                                            current_seq_id
-                                        );
-                                        let mut e = engine_clone.write();
-                                        e.cancel(current_seq_id);
-                                        break;
-                                    }
+                                    continue;
                                 }
-                                StreamResult::Buffering => {
-                                    // Parser is buffering, don't send anything to client yet.
-                                    if buffering_since.is_none() {
-                                        buffering_since = Some(Instant::now());
-                                        buffering_warned = false;
-                                    }
-                                    if tool_parser.take_buffer_parse_activity() {
-                                        buffering_since = Some(Instant::now());
-                                        buffering_cancel_requested = false;
-                                        buffering_warned = false;
-                                    }
-                                    if let Some(ref l) = stream_logger {
-                                        l.log_stream_token(&token);
-                                    }
-                                    if !buffering_warned
-                                        && buffering_since.is_some_and(|since| {
-                                            since.elapsed() >= Duration::from_secs(120)
-                                        })
-                                    {
-                                        crate::log_warn!(
+                                // Send content to client (routed to reasoning_content if inside <think>)
+                                if let Some(ref l) = stream_logger {
+                                    l.log_stream_token(&text);
+                                }
+                                if !reasoning_router.send_delta(&text, channel, &stream_ctx) {
+                                    crate::log_error!(
+                                        "[Seq {}] Stream send error (disconnected)",
+                                        current_seq_id
+                                    );
+                                    let mut e = engine_clone.write();
+                                    e.cancel(current_seq_id);
+                                    break;
+                                }
+                            }
+                            StreamResult::Buffering => {
+                                // Parser is buffering, don't send anything to client yet.
+                                if buffering_since.is_none() {
+                                    buffering_since = Some(Instant::now());
+                                    buffering_warned = false;
+                                }
+                                if tool_parser.take_buffer_parse_activity() {
+                                    buffering_since = Some(Instant::now());
+                                    buffering_cancel_requested = false;
+                                    buffering_warned = false;
+                                }
+                                if let Some(ref l) = stream_logger {
+                                    l.log_stream_token(&token);
+                                }
+                                if !buffering_warned
+                                    && buffering_since.is_some_and(|since| {
+                                        since.elapsed() >= Duration::from_secs(120)
+                                    })
+                                {
+                                    crate::log_warn!(
                                             "[Seq {}] Tool call buffering exceeded 120s; still waiting for completion",
                                             current_seq_id
                                         );
-                                        buffering_warned = true;
-                                    }
-                                    if !buffering_cancel_requested
-                                        && !tool_buffer_timeout.is_zero()
-                                        && buffering_since.is_some_and(|since| {
-                                            since.elapsed() >= tool_buffer_timeout
-                                        })
-                                    {
-                                        crate::log_warn!(
+                                    buffering_warned = true;
+                                }
+                                if !buffering_cancel_requested
+                                    && !tool_buffer_timeout.is_zero()
+                                    && buffering_since
+                                        .is_some_and(|since| since.elapsed() >= tool_buffer_timeout)
+                                {
+                                    crate::log_warn!(
                                             "[Seq {}] Tool buffering exceeded {:?}, cancelling sequence for EOS finalization",
                                             current_seq_id,
                                             tool_buffer_timeout
                                         );
-                                        let mut e = engine_clone.write();
-                                        e.cancel(current_seq_id);
-                                        buffering_cancel_requested = true;
-                                    }
+                                    let mut e = engine_clone.write();
+                                    e.cancel(current_seq_id);
+                                    buffering_cancel_requested = true;
                                 }
-                                StreamResult::FlushBuffer(text) => {
-                                    buffering_since = None;
-                                    buffering_cancel_requested = false;
-                                    buffering_warned = false;
-                                    if text.is_empty() {
-                                        continue;
-                                    }
-                                    if tool_parser.contains_tool_markup(&text) {
-                                        suppressed_tool_markup.push_str(&text);
-                                        crate::log_warn!(
+                            }
+                            StreamResult::FlushBuffer(text) => {
+                                buffering_since = None;
+                                buffering_cancel_requested = false;
+                                buffering_warned = false;
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                if tool_parser.contains_tool_markup(&text) {
+                                    suppressed_tool_markup.push_str(&text);
+                                    crate::log_warn!(
                                             "[Seq {}] Suppressing {} buffered tool-markup chars pending final tool parsing",
                                             current_seq_id,
                                             text.len()
                                         );
+                                    continue;
+                                }
+                                if !pending_tool_calls.is_empty() {
+                                    if text.trim().is_empty() {
                                         continue;
                                     }
-                                    if !pending_tool_calls.is_empty() {
-                                        if text.trim().is_empty() {
-                                            continue;
-                                        }
-                                        crate::log_warn!(
+                                    crate::log_warn!(
                                             "[Seq {}] Dropping {} buffered chars after tool call emission",
                                             current_seq_id,
                                             text.len()
                                         );
-                                        continue;
-                                    }
-                                    let safe_text =
-                                        tool_parser.sanitize_tool_markup_for_display(&text);
-                                    if safe_text != text {
-                                        crate::log_warn!(
-                                            "[Seq {}] Sanitized leaked tool markup in flushed text",
-                                            current_seq_id
-                                        );
-                                    }
-                                    // False positive - flush buffered content as text
-                                    crate::log_info!(
-                                        "[Seq {}] Flushing {} chars (false positive)",
-                                        current_seq_id,
-                                        safe_text.len()
+                                    continue;
+                                }
+                                let safe_text = tool_parser.sanitize_tool_markup_for_display(&text);
+                                if safe_text != text {
+                                    crate::log_warn!(
+                                        "[Seq {}] Sanitized leaked tool markup in flushed text",
+                                        current_seq_id
                                     );
-                                    if let Some(ref l) = stream_logger {
-                                        l.log_stream_token(&safe_text);
-                                    }
-                                    if !reasoning_router.send(&safe_text, false, &stream_ctx) {
-                                        let mut e = engine_clone.write();
-                                        e.cancel(current_seq_id);
-                                        break;
-                                    }
                                 }
-                                StreamResult::ToolCalls(tools) => {
-                                    buffering_since = None;
-                                    buffering_cancel_requested = false;
-                                    buffering_warned = false;
-                                    pending_tool_calls.extend(tools);
-                                }
-                            }
-                        } else {
-                            // No tool parsing - stream directly. Advance the
-                            // reasoning state machine so `in_reasoning()` is
-                            // still accurate on the next iteration and the
-                            // SSE router can split `<think>…</think>` into
-                            // `delta.reasoning_content` for non-tools chats.
-                            tool_parser.advance_reasoning_state(&token);
-                            let was_in_reasoning = tool_parser.in_reasoning();
-                            if token.is_empty() {
-                                continue;
-                            }
-                            if let Some(ref l) = stream_logger {
-                                l.log_stream_token(&token);
-                            }
-                            if !reasoning_router.send(&token, was_in_reasoning, &stream_ctx) {
-                                crate::log_error!(
-                                    "[Seq {}] Stream send error (disconnected)",
-                                    current_seq_id
+                                // False positive - flush buffered content as text
+                                crate::log_info!(
+                                    "[Seq {}] Flushing {} chars (false positive)",
+                                    current_seq_id,
+                                    safe_text.len()
                                 );
-                                let mut e = engine_clone.write();
-                                e.cancel(current_seq_id);
-                                break;
+                                if let Some(ref l) = stream_logger {
+                                    l.log_stream_token(&safe_text);
+                                }
+                                if !reasoning_router.send(&safe_text, &stream_ctx) {
+                                    let mut e = engine_clone.write();
+                                    e.cancel(current_seq_id);
+                                    break;
+                                }
+                            }
+                            StreamResult::ToolCalls(tools) => {
+                                buffering_since = None;
+                                buffering_cancel_requested = false;
+                                buffering_warned = false;
+                                pending_tool_calls.extend(tools);
                             }
                         }
                     }
-                    StreamItem::Done((
+                    ApiEvent::Done((
                         prompt_start_time,
                         decode_start_time_done,
                         decode_finish_time,
@@ -920,7 +938,7 @@ pub async fn chat_completion(
                                                     current_seq_id,
                                                     safe_buffer.len()
                                                 );
-                                                stream_ctx.send_token(&safe_buffer);
+                                                reasoning_router.send(&safe_buffer, &stream_ctx);
                                             }
                                         }
                                     }
@@ -966,7 +984,7 @@ pub async fn chat_completion(
                                 if let Some(ref l) = stream_logger {
                                     l.log_stream_token(&safe_suppressed);
                                 }
-                                if !stream_ctx.send_token(&safe_suppressed) {
+                                if !reasoning_router.send(&safe_suppressed, &stream_ctx) {
                                     let mut e = engine_clone.write();
                                     e.cancel(current_seq_id);
                                     break;
@@ -980,6 +998,10 @@ pub async fn chat_completion(
                                     suppressed_tool_markup.len()
                                 );
                             }
+                        }
+
+                        if !reasoning_router.finish(&stream_ctx) {
+                            break;
                         }
 
                         let dropped = retain_tool_calls_forced_name(
@@ -1113,15 +1135,15 @@ pub async fn chat_completion(
                                 let cached = engine
                                     .get_num_cached_tokens_for_seq(current_seq_id)
                                     .unwrap_or(0);
-                                let reasoning_tokens =
-                                    crate::utils::chat_template::extract_reasoning_content(
-                                        &full_decoded_text,
-                                    )
-                                    .and_then(|(r, _)| {
-                                        engine.tokenizer.encode(r.as_str(), false).ok()
-                                    })
-                                    .map(|enc| enc.get_ids().len())
-                                    .unwrap_or(0);
+                                let reasoning_tokens = if reasoning_router.reasoning.is_empty() {
+                                    0
+                                } else {
+                                    engine
+                                        .tokenizer
+                                        .encode(reasoning_router.reasoning.as_str(), false)
+                                        .map(|enc| enc.len())
+                                        .unwrap_or(0)
+                                };
                                 Usage {
                                     prompt_tokens: prompt_length,
                                     completion_tokens: total_decoded_tokens,
@@ -1186,7 +1208,7 @@ pub async fn chat_completion(
 
                         break;
                     }
-                    StreamItem::Error(e) => {
+                    ApiEvent::Error(e) => {
                         crate::log_error!("[Seq {}] Stream error: {}", current_seq_id, e);
                         let error_chunk = ChatCompletionChunk {
                             id: format!("seq-{}", current_seq_id),
@@ -1210,7 +1232,6 @@ pub async fn chat_completion(
                         let _ = response_tx.try_send(ChatResponse::Chunk(error_chunk));
                         break;
                     }
-                    _ => {}
                 }
             }
 
@@ -1830,8 +1851,8 @@ mod tests {
     #[test]
     fn reasoning_router_disabled_sends_all_as_content() {
         let (ctx, mut rx) = make_test_ctx();
-        let router = ReasoningContentRouter::new(false);
-        assert!(router.send("<think>hello</think>world", false, &ctx));
+        let mut router = ReasoningContentRouter::new(false, None);
+        assert!(router.send("<think>hello</think>world", &ctx));
         let deltas = collect_deltas(&mut rx);
         assert_eq!(deltas.len(), 1);
         assert_eq!(deltas[0].0.as_deref(), Some("<think>hello</think>world"));
@@ -1841,11 +1862,11 @@ mod tests {
     #[test]
     fn reasoning_router_disabled_no_tools_sends_reasoning_as_content() {
         let (ctx, mut rx) = make_test_ctx();
-        let router = ReasoningContentRouter::new(false);
-        assert!(router.send("<think>", true, &ctx));
-        assert!(router.send("reasoning text", true, &ctx));
-        assert!(router.send("</think>", false, &ctx));
-        assert!(router.send("main content", false, &ctx));
+        let mut router = ReasoningContentRouter::new(false, None);
+        assert!(router.send("<think>", &ctx));
+        assert!(router.send("reasoning text", &ctx));
+        assert!(router.send("</think>", &ctx));
+        assert!(router.send("main content", &ctx));
         let deltas = collect_deltas(&mut rx);
         assert_eq!(deltas.len(), 4);
         for d in &deltas {
@@ -1863,9 +1884,8 @@ mod tests {
     #[test]
     fn reasoning_router_strips_markers_and_routes_reasoning() {
         let (ctx, mut rx) = make_test_ctx();
-        let router = ReasoningContentRouter::new(true);
-        // Token "<think>hello" arrives while parser says in_reasoning=true
-        assert!(router.send("<think>hello", true, &ctx));
+        let mut router = ReasoningContentRouter::new(true, None);
+        assert!(router.send("<think>hello", &ctx));
         let deltas = collect_deltas(&mut rx);
         assert_eq!(deltas.len(), 1);
         assert_eq!(deltas[0].0, None);
@@ -1875,9 +1895,8 @@ mod tests {
     #[test]
     fn reasoning_router_strips_end_marker_routes_content() {
         let (ctx, mut rx) = make_test_ctx();
-        let router = ReasoningContentRouter::new(true);
-        // Token "</think>world" arrives while parser says in_reasoning=false (already transitioned)
-        assert!(router.send("</think>world", false, &ctx));
+        let mut router = ReasoningContentRouter::new(true, None);
+        assert!(router.send("</think>world", &ctx));
         let deltas = collect_deltas(&mut rx);
         assert_eq!(deltas.len(), 1);
         assert_eq!(deltas[0].0.as_deref(), Some("world"));
@@ -1887,13 +1906,12 @@ mod tests {
     #[test]
     fn reasoning_router_handles_split_tokens() {
         let (ctx, mut rx) = make_test_ctx();
-        let router = ReasoningContentRouter::new(true);
+        let mut router = ReasoningContentRouter::new(true, None);
         // Simulating: <think> | reasoning part | </think> | content part
-        // Parser state: false→true for <think>, true for reasoning, true→false for </think>, false for content
-        assert!(router.send("<think>", true, &ctx)); // marker only, stripped
-        assert!(router.send("reasoning part", true, &ctx));
-        assert!(router.send("</think>", false, &ctx)); // marker only, stripped
-        assert!(router.send("content part", false, &ctx));
+        assert!(router.send("<think>", &ctx)); // marker only, stripped
+        assert!(router.send("reasoning part", &ctx));
+        assert!(router.send("</think>", &ctx)); // marker only, stripped
+        assert!(router.send("content part", &ctx));
         let deltas = collect_deltas(&mut rx);
         assert_eq!(deltas.len(), 2);
         assert_eq!(deltas[0].0, None);
@@ -1905,11 +1923,10 @@ mod tests {
     #[test]
     fn reasoning_router_handles_prefilled_reasoning() {
         let (ctx, mut rx) = make_test_ctx();
-        let router = ReasoningContentRouter::new(true);
-        // Prefilled: prompt ends with <think>, parser starts in_reasoning=true
-        assert!(router.send("I'm thinking", true, &ctx));
-        assert!(router.send("</think>", false, &ctx));
-        assert!(router.send("answer", false, &ctx));
+        let mut router = ReasoningContentRouter::new(true, Some("</think>".to_owned()));
+        assert!(router.send("I'm thinking", &ctx));
+        assert!(router.send("</think>", &ctx));
+        assert!(router.send("answer", &ctx));
         let deltas = collect_deltas(&mut rx);
         assert_eq!(deltas.len(), 2);
         assert_eq!(deltas[0].0, None);
@@ -1921,9 +1938,9 @@ mod tests {
     #[test]
     fn reasoning_router_handles_qwen_markers() {
         let (ctx, mut rx) = make_test_ctx();
-        let router = ReasoningContentRouter::new(true);
-        assert!(router.send("<|think|>reasoning", true, &ctx));
-        assert!(router.send("<|/think|>answer", false, &ctx));
+        let mut router = ReasoningContentRouter::new(true, None);
+        assert!(router.send("<|think|>reasoning", &ctx));
+        assert!(router.send("<|/think|>answer", &ctx));
         let deltas = collect_deltas(&mut rx);
         assert_eq!(deltas.len(), 2);
         assert_eq!(deltas[0].0, None);
@@ -1935,8 +1952,8 @@ mod tests {
     #[test]
     fn reasoning_router_empty_text_is_noop() {
         let (ctx, mut rx) = make_test_ctx();
-        let router = ReasoningContentRouter::new(true);
-        assert!(router.send("", false, &ctx));
+        let mut router = ReasoningContentRouter::new(true, None);
+        assert!(router.send("", &ctx));
         let deltas = collect_deltas(&mut rx);
         assert!(deltas.is_empty());
     }
@@ -1944,9 +1961,9 @@ mod tests {
     #[test]
     fn reasoning_router_marker_only_token_sends_nothing() {
         let (ctx, mut rx) = make_test_ctx();
-        let router = ReasoningContentRouter::new(true);
-        assert!(router.send("<think>", true, &ctx));
-        assert!(router.send("</think>", false, &ctx));
+        let mut router = ReasoningContentRouter::new(true, None);
+        assert!(router.send("<think>", &ctx));
+        assert!(router.send("</think>", &ctx));
         let deltas = collect_deltas(&mut rx);
         assert!(
             deltas.is_empty(),
@@ -1957,8 +1974,8 @@ mod tests {
     #[test]
     fn reasoning_router_plain_content_no_markers() {
         let (ctx, mut rx) = make_test_ctx();
-        let router = ReasoningContentRouter::new(true);
-        assert!(router.send("hello world", false, &ctx));
+        let mut router = ReasoningContentRouter::new(true, None);
+        assert!(router.send("hello world", &ctx));
         let deltas = collect_deltas(&mut rx);
         assert_eq!(deltas.len(), 1);
         assert_eq!(deltas[0].0.as_deref(), Some("hello world"));
@@ -1966,14 +1983,89 @@ mod tests {
     }
 
     #[test]
-    fn strip_reasoning_markers_removes_all_marker_types() {
-        assert_eq!(strip_reasoning_markers("<think>hello</think>"), "hello");
-        assert_eq!(strip_reasoning_markers("<|think|>hi<|/think|>"), "hi");
-        assert_eq!(strip_reasoning_markers("[THINK]hi[/THINK]"), "hi");
-        assert_eq!(strip_reasoning_markers("<thought>hi</thought>"), "hi");
-        assert_eq!(strip_reasoning_markers("no markers"), "no markers");
-        assert_eq!(strip_reasoning_markers("<think>"), "");
-        assert_eq!(strip_reasoning_markers("</think>world"), "world");
+    fn reasoning_router_preserves_both_sides_of_markers_at_any_split() {
+        for &(open, close) in crate::server::parser::reasoning_markers() {
+            let text = format!("start{open}one{close}between{open}two{close}end<thi");
+            for split in text.char_indices().map(|(i, _)| i) {
+                let (ctx, mut rx) = make_test_ctx();
+                let mut router = ReasoningContentRouter::new(true, None);
+                assert!(router.send(&text[..split], &ctx));
+                assert!(router.send(&text[split..], &ctx));
+                assert!(router.finish(&ctx));
+                let deltas = collect_deltas(&mut rx);
+                let content: String = deltas.iter().filter_map(|d| d.0.as_deref()).collect();
+                let reasoning: String = deltas.iter().filter_map(|d| d.1.as_deref()).collect();
+                assert_eq!(content, "startbetweenend<thi");
+                assert_eq!(reasoning, "onetwo");
+                assert_eq!(router.reasoning, reasoning);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn xml_tool_arguments_do_not_change_reasoning_channels() {
+        use crate::utils::config::ModelType;
+        for (family, call) in [
+            (ModelType::DeepSeekV4, concat!(
+                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n",
+                "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</think></｜DSML｜ parameter>\n",
+                "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+            )),
+            (ModelType::MuseGlimmer, concat!(
+                "<atem:function_calls><atem:invoke name=\"lookup\">",
+                "<atem:parameter name=\"city\">Paris</think></atem:parameter>",
+                "</atem:invoke></atem:function_calls>"
+            )),
+        ] {
+            for prefilled in [false, true] {
+                let end = prefilled.then(|| "</think>".to_owned());
+                let mut parser = StreamToolParser::new(family.clone(), String::new());
+                parser.set_initial_reasoning_end_marker(end.clone());
+                parser.set_detect_tools_in_reasoning(true);
+                let mut router = ReasoningContentRouter::new(true, end);
+                let (ctx, mut rx) = make_test_ctx();
+                let mut calls = Vec::new();
+                let start = if prefilled { "" } else { "<think>" };
+                let output = format!("{start}private</think>Looking up…{call}");
+                for c in output.chars() {
+                    match parser.process_token(0, &c.to_string()).await {
+                        StreamResult::Content(text) => assert!(router.send(&text, &ctx)),
+                        StreamResult::ToolCalls(items) => calls.extend(items),
+                        StreamResult::Buffering => (),
+                        other => panic!("{other:?}"),
+                    }
+                }
+                assert!(router.finish(&ctx));
+                let deltas = collect_deltas(&mut rx);
+                let content: String = deltas.iter().filter_map(|d| d.0.as_deref()).collect();
+                let reasoning: String = deltas.iter().filter_map(|d| d.1.as_deref()).collect();
+                assert_eq!(content, "Looking up…");
+                assert_eq!(reasoning, "private");
+                assert_eq!(reasoning, router.reasoning);
+                assert_eq!(calls.len(), 1, "{family:?}");
+                let args: serde_json::Value = serde_json::from_str(calls[0].function.arguments.as_deref().unwrap()).unwrap();
+                assert_eq!(args["city"], "Paris</think>");
+            }
+        }
+    }
+
+    #[test]
+    fn reasoning_usage_only_counts_the_streamed_reasoning_channel() {
+        let (ctx, mut rx) = make_test_ctx();
+        let mut router = ReasoningContentRouter::new(true, None);
+        for token in ["public", "</think>", "<thi", "nk>private", " text"] {
+            assert!(router.send(token, &ctx));
+        }
+        assert!(router.finish(&ctx));
+        let deltas = collect_deltas(&mut rx);
+        assert_eq!(
+            deltas
+                .iter()
+                .filter_map(|d| d.0.as_deref())
+                .collect::<String>(),
+            "public"
+        );
+        assert_eq!(router.reasoning, "private text");
     }
 
     #[test]

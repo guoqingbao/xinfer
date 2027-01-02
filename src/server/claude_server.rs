@@ -1,10 +1,11 @@
+use super::streaming::ApiEvent;
 use super::{
     build_messages_and_images, ChatMessage, ImageUrlContent, MessageContent, MessageContentType,
     ServerData,
 };
-use crate::core::engine::{LLMEngine, StreamItem};
+use crate::core::engine::LLMEngine;
 use crate::server::logger::ChatCompletionLogger;
-use crate::server::parser::{BufferedFinalizeResult, StreamResult, StreamToolParser};
+use crate::server::parser::{BufferedFinalizeResult, StreamResult, StreamToolParser, TextChannel};
 use crate::tools::helpers::{
     build_invalid_tool_call_feedback, build_tool_schema_map, filter_tool_calls,
     retain_tool_calls_forced_name, strict_tool_call_validation_enabled,
@@ -1454,6 +1455,7 @@ struct ClaudeThinkingStreamEmitter {
     next_block_index: usize,
     open_text_block: Option<usize>,
     parse_buffer: String,
+    native_thinking: Option<usize>,
     mode: ClaudeThinkingStreamMode,
 }
 
@@ -1463,6 +1465,7 @@ impl ClaudeThinkingStreamEmitter {
             next_block_index: 0,
             open_text_block: None,
             parse_buffer: String::new(),
+            native_thinking: None,
             mode: ClaudeThinkingStreamMode::Text,
         }
     }
@@ -1587,6 +1590,52 @@ impl ClaudeThinkingStreamEmitter {
         Ok(())
     }
 
+    fn push_delta(
+        &mut self,
+        channel: TextChannel,
+        ctx: &ClaudeStreamingContext,
+        logger: Option<&ChatCompletionLogger>,
+        text: &str,
+    ) -> Result<(), StreamSendError> {
+        match channel {
+            TextChannel::Unclassified => self.push_chunk(ctx, logger, text),
+            TextChannel::Assistant => {
+                self.finish_native_thinking(ctx)?;
+                self.emit_text(ctx, logger, text)
+            }
+            TextChannel::Reasoning => {
+                let index = match self.native_thinking {
+                    Some(i) => i,
+                    None => {
+                        let i = self.start_thinking_block(ctx)?;
+                        self.native_thinking = Some(i);
+                        i
+                    }
+                };
+                ctx.send_json_event(
+                    "content_block_delta",
+                    &ClaudeContentBlockDeltaEvent {
+                        event_type: "content_block_delta",
+                        index,
+                        delta: ClaudeContentDelta::ThinkingDelta {
+                            thinking: text.to_owned(),
+                        },
+                    },
+                )
+            }
+        }
+    }
+
+    fn finish_native_thinking(
+        &mut self,
+        ctx: &ClaudeStreamingContext,
+    ) -> Result<(), StreamSendError> {
+        if let Some(index) = self.native_thinking.take() {
+            self.close_thinking_block(ctx, index, " ")?;
+        }
+        Ok(())
+    }
+
     fn push_chunk(
         &mut self,
         stream_ctx: &ClaudeStreamingContext,
@@ -1605,6 +1654,7 @@ impl ClaudeThinkingStreamEmitter {
         stream_ctx: &ClaudeStreamingContext,
         logger: Option<&ChatCompletionLogger>,
     ) -> Result<usize, StreamSendError> {
+        self.finish_native_thinking(stream_ctx)?;
         self.drain(stream_ctx, logger, true)?;
         self.close_text_block(stream_ctx)?;
         Ok(self.next_block_index)
@@ -2358,7 +2408,7 @@ pub async fn messages(
         };
         let (seq_id, prompt_length, prefilled_reasoning_end, stream) = {
             let mut e = data.engine.write();
-            match e.generate_stream(preprocessed, image_data, &logger) {
+            match e.generate_api_stream(preprocessed, image_data, &logger) {
                 Ok((seq_id, prompt_length, prefilled_reasoning_end, stream)) => {
                     (seq_id, prompt_length, prefilled_reasoning_end, stream)
                 }
@@ -2512,7 +2562,8 @@ pub async fn messages(
             let use_claude_thinking_stream = anthropic_thinking_enabled;
             let mut thinking_stream =
                 use_claude_thinking_stream.then(ClaudeThinkingStreamEmitter::new);
-            if use_claude_thinking_stream && should_parse_tools {
+            if use_claude_thinking_stream {
+                tool_parser.bind_reasoning_tokens(stream.tokenizer());
                 tool_parser.set_detect_tools_in_reasoning(true);
             }
 
@@ -2546,243 +2597,203 @@ pub async fn messages(
                     .reset(time::Instant::now() + idle_timeout);
 
                 match item {
-                    StreamItem::Token(token, token_id) => {
+                    ApiEvent::Token(token, token_ids) => {
                         total_decoded_tokens += 1;
 
-                        if should_parse_tools {
-                            match tool_parser.process_token(token_id, &token).await {
-                                StreamResult::Content(text) => {
-                                    buffering_since = None;
-                                    buffering_cancel_requested = false;
-                                    buffering_warned = false;
-                                    if text.is_empty() {
-                                        continue;
-                                    }
-                                    if tool_parser.contains_tool_markup(&text) {
-                                        suppressed_tool_markup.push_str(&text);
-                                        crate::log_warn!(
+                        let (result, channel) = tool_parser
+                            .feed(token_ids, &token, should_parse_tools)
+                            .await;
+                        match result {
+                            StreamResult::Content(text) => {
+                                buffering_since = None;
+                                buffering_cancel_requested = false;
+                                buffering_warned = false;
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                if should_parse_tools && tool_parser.contains_tool_markup(&text) {
+                                    suppressed_tool_markup.push_str(&text);
+                                    crate::log_warn!(
                                             "[Seq {}] Suppressing {} tool-markup chars pending final tool parsing",
                                             seq_id,
                                             text.len()
                                         );
+                                    continue;
+                                }
+                                if !pending_tool_calls.is_empty() {
+                                    if text.trim().is_empty() {
                                         continue;
                                     }
-                                    if !pending_tool_calls.is_empty() {
-                                        if text.trim().is_empty() {
-                                            continue;
-                                        }
-                                        crate::log_warn!(
+                                    crate::log_warn!(
                                             "[Seq {}] Dropping {} trailing text chars after tool call emission",
                                             seq_id,
                                             text.len()
                                         );
-                                        continue;
-                                    }
-                                    let send_result = if use_claude_thinking_stream {
-                                        thinking_stream
-                                            .as_mut()
-                                            .expect("thinking stream emitter")
-                                            .push_chunk(
-                                                &stream_ctx,
-                                                stream_logger.as_ref().map(|logger| &**logger),
-                                                &text,
-                                            )
-                                    } else {
-                                        if let Some(ref l) = stream_logger {
-                                            l.log_stream_token(&text);
-                                        }
-                                        send_text_with_start(
+                                    continue;
+                                }
+                                let send_result = if use_claude_thinking_stream {
+                                    thinking_stream
+                                        .as_mut()
+                                        .expect("thinking stream emitter")
+                                        .push_delta(
+                                            channel,
                                             &stream_ctx,
-                                            &mut text_block_started,
-                                            text_block_index,
+                                            stream_logger.as_ref().map(|logger| &**logger),
                                             &text,
                                         )
-                                    };
-                                    if let Err(err) = send_result {
-                                        let text_status = thinking_stream
-                                            .as_ref()
-                                            .and_then(|emitter| emitter.open_text_block_index());
-                                        handle_stream_send_error(
-                                            err,
-                                            seq_id,
-                                            &response_tx,
-                                            text_status.is_some() || text_block_started,
-                                            text_status.unwrap_or(text_block_index),
-                                            total_decoded_tokens,
-                                            true,
-                                        )
-                                        .await;
-                                        let mut e = engine_clone.write();
-                                        e.cancel(seq_id);
-                                        stream_finished = true;
-                                        break 'stream;
-                                    }
-                                }
-                                StreamResult::Buffering => {
-                                    if buffering_since.is_none() {
-                                        buffering_since = Some(Instant::now());
-                                        buffering_warned = false;
-                                    }
-                                    if tool_parser.take_buffer_parse_activity() {
-                                        buffering_since = Some(Instant::now());
-                                        buffering_cancel_requested = false;
-                                        buffering_warned = false;
-                                    }
+                                } else {
                                     if let Some(ref l) = stream_logger {
-                                        l.log_stream_token(&token);
+                                        l.log_stream_token(&text);
                                     }
-                                    if !buffering_warned
-                                        && buffering_since.is_some_and(|since| {
-                                            since.elapsed() >= Duration::from_secs(120)
-                                        })
-                                    {
-                                        crate::log_warn!(
+                                    send_text_with_start(
+                                        &stream_ctx,
+                                        &mut text_block_started,
+                                        text_block_index,
+                                        &text,
+                                    )
+                                };
+                                if let Err(err) = send_result {
+                                    let text_status = thinking_stream
+                                        .as_ref()
+                                        .and_then(|emitter| emitter.open_text_block_index());
+                                    handle_stream_send_error(
+                                        err,
+                                        seq_id,
+                                        &response_tx,
+                                        text_status.is_some() || text_block_started,
+                                        text_status.unwrap_or(text_block_index),
+                                        total_decoded_tokens,
+                                        true,
+                                    )
+                                    .await;
+                                    let mut e = engine_clone.write();
+                                    e.cancel(seq_id);
+                                    stream_finished = true;
+                                    break 'stream;
+                                }
+                            }
+                            StreamResult::Buffering => {
+                                if buffering_since.is_none() {
+                                    buffering_since = Some(Instant::now());
+                                    buffering_warned = false;
+                                }
+                                if tool_parser.take_buffer_parse_activity() {
+                                    buffering_since = Some(Instant::now());
+                                    buffering_cancel_requested = false;
+                                    buffering_warned = false;
+                                }
+                                if let Some(ref l) = stream_logger {
+                                    l.log_stream_token(&token);
+                                }
+                                if !buffering_warned
+                                    && buffering_since.is_some_and(|since| {
+                                        since.elapsed() >= Duration::from_secs(120)
+                                    })
+                                {
+                                    crate::log_warn!(
                                             "[Seq {}] Tool call buffering exceeded 120s; still waiting for completion",
                                             seq_id
                                         );
-                                        buffering_warned = true;
-                                    }
-                                    if !buffering_cancel_requested
-                                        && !tool_buffer_timeout.is_zero()
-                                        && buffering_since.is_some_and(|since| {
-                                            since.elapsed() >= tool_buffer_timeout
-                                        })
-                                    {
-                                        crate::log_warn!(
+                                    buffering_warned = true;
+                                }
+                                if !buffering_cancel_requested
+                                    && !tool_buffer_timeout.is_zero()
+                                    && buffering_since
+                                        .is_some_and(|since| since.elapsed() >= tool_buffer_timeout)
+                                {
+                                    crate::log_warn!(
                                             "[Seq {}] Tool buffering exceeded {:?}, cancelling sequence for EOS finalization",
                                             seq_id,
                                             tool_buffer_timeout
                                         );
-                                        let mut e = engine_clone.write();
-                                        e.cancel(seq_id);
-                                        buffering_cancel_requested = true;
-                                    }
+                                    let mut e = engine_clone.write();
+                                    e.cancel(seq_id);
+                                    buffering_cancel_requested = true;
                                 }
-                                StreamResult::FlushBuffer(text) => {
-                                    buffering_since = None;
-                                    buffering_cancel_requested = false;
-                                    buffering_warned = false;
-                                    if text.is_empty() {
-                                        continue;
-                                    }
-                                    if tool_parser.contains_tool_markup(&text) {
-                                        suppressed_tool_markup.push_str(&text);
-                                        crate::log_warn!(
+                            }
+                            StreamResult::FlushBuffer(text) => {
+                                buffering_since = None;
+                                buffering_cancel_requested = false;
+                                buffering_warned = false;
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                if tool_parser.contains_tool_markup(&text) {
+                                    suppressed_tool_markup.push_str(&text);
+                                    crate::log_warn!(
                                             "[Seq {}] Suppressing {} buffered tool-markup chars pending final tool parsing",
                                             seq_id,
                                             text.len()
                                         );
+                                    continue;
+                                }
+                                if !pending_tool_calls.is_empty() {
+                                    if text.trim().is_empty() {
                                         continue;
                                     }
-                                    if !pending_tool_calls.is_empty() {
-                                        if text.trim().is_empty() {
-                                            continue;
-                                        }
-                                        crate::log_warn!(
+                                    crate::log_warn!(
                                             "[Seq {}] Dropping {} buffered chars after tool call emission",
                                             seq_id,
                                             text.len()
                                         );
-                                        continue;
-                                    }
-                                    let safe_text =
-                                        tool_parser.sanitize_tool_markup_for_display(&text);
-                                    if !use_claude_thinking_stream && safe_text != text {
-                                        crate::log_warn!(
-                                            "[Seq {}] Sanitized leaked tool markup in flushed text",
-                                            seq_id
-                                        );
-                                    }
-                                    let send_result = if use_claude_thinking_stream {
-                                        thinking_stream
-                                            .as_mut()
-                                            .expect("thinking stream emitter")
-                                            .push_chunk(
-                                                &stream_ctx,
-                                                stream_logger.as_ref().map(|logger| &**logger),
-                                                &safe_text,
-                                            )
-                                    } else {
-                                        if let Some(ref l) = stream_logger {
-                                            l.log_stream_token(&safe_text);
-                                        }
-                                        send_text_with_start(
+                                    continue;
+                                }
+                                let safe_text = tool_parser.sanitize_tool_markup_for_display(&text);
+                                if !use_claude_thinking_stream && safe_text != text {
+                                    crate::log_warn!(
+                                        "[Seq {}] Sanitized leaked tool markup in flushed text",
+                                        seq_id
+                                    );
+                                }
+                                let send_result = if use_claude_thinking_stream {
+                                    thinking_stream
+                                        .as_mut()
+                                        .expect("thinking stream emitter")
+                                        .push_chunk(
                                             &stream_ctx,
-                                            &mut text_block_started,
-                                            text_block_index,
+                                            stream_logger.as_ref().map(|logger| &**logger),
                                             &safe_text,
                                         )
-                                    };
-                                    if let Err(err) = send_result {
-                                        let text_status = thinking_stream
-                                            .as_ref()
-                                            .and_then(|emitter| emitter.open_text_block_index());
-                                        handle_stream_send_error(
-                                            err,
-                                            seq_id,
-                                            &response_tx,
-                                            text_status.is_some() || text_block_started,
-                                            text_status.unwrap_or(text_block_index),
-                                            total_decoded_tokens,
-                                            true,
-                                        )
-                                        .await;
-                                        let mut e = engine_clone.write();
-                                        e.cancel(seq_id);
-                                        stream_finished = true;
-                                        break 'stream;
+                                } else {
+                                    if let Some(ref l) = stream_logger {
+                                        l.log_stream_token(&safe_text);
                                     }
-                                }
-                                StreamResult::ToolCalls(calls) => {
-                                    buffering_since = None;
-                                    buffering_cancel_requested = false;
-                                    buffering_warned = false;
-                                    pending_tool_calls.extend(calls);
+                                    send_text_with_start(
+                                        &stream_ctx,
+                                        &mut text_block_started,
+                                        text_block_index,
+                                        &safe_text,
+                                    )
+                                };
+                                if let Err(err) = send_result {
+                                    let text_status = thinking_stream
+                                        .as_ref()
+                                        .and_then(|emitter| emitter.open_text_block_index());
+                                    handle_stream_send_error(
+                                        err,
+                                        seq_id,
+                                        &response_tx,
+                                        text_status.is_some() || text_block_started,
+                                        text_status.unwrap_or(text_block_index),
+                                        total_decoded_tokens,
+                                        true,
+                                    )
+                                    .await;
+                                    let mut e = engine_clone.write();
+                                    e.cancel(seq_id);
+                                    stream_finished = true;
+                                    break 'stream;
                                 }
                             }
-                        } else if !token.is_empty() {
-                            let send_result = if use_claude_thinking_stream {
-                                thinking_stream
-                                    .as_mut()
-                                    .expect("thinking stream emitter")
-                                    .push_chunk(
-                                        &stream_ctx,
-                                        stream_logger.as_ref().map(|logger| &**logger),
-                                        &token,
-                                    )
-                            } else {
-                                if let Some(ref l) = stream_logger {
-                                    l.log_stream_token(&token);
-                                }
-                                send_text_with_start(
-                                    &stream_ctx,
-                                    &mut text_block_started,
-                                    text_block_index,
-                                    &token,
-                                )
-                            };
-                            if let Err(err) = send_result {
-                                let text_status = thinking_stream
-                                    .as_ref()
-                                    .and_then(|emitter| emitter.open_text_block_index());
-                                handle_stream_send_error(
-                                    err,
-                                    seq_id,
-                                    &response_tx,
-                                    text_status.is_some() || text_block_started,
-                                    text_status.unwrap_or(text_block_index),
-                                    total_decoded_tokens,
-                                    true,
-                                )
-                                .await;
-                                let mut e = engine_clone.write();
-                                e.cancel(seq_id);
-                                stream_finished = true;
-                                break 'stream;
+                            StreamResult::ToolCalls(calls) => {
+                                buffering_since = None;
+                                buffering_cancel_requested = false;
+                                buffering_warned = false;
+                                pending_tool_calls.extend(calls);
                             }
                         }
                     }
-                    StreamItem::Done((
+                    ApiEvent::Done((
                         prompt_start_time,
                         decode_start_time,
                         decode_finish_time,
@@ -3212,7 +3223,7 @@ pub async fn messages(
                         stream_finished = true;
                         break 'stream;
                     }
-                    StreamItem::Error(err) => {
+                    ApiEvent::Error(err) => {
                         let error = ClaudeErrorResponse {
                             response_type: "error",
                             error: ClaudeErrorBody {
@@ -3237,7 +3248,6 @@ pub async fn messages(
                         stream_finished = true;
                         break;
                     }
-                    _ => {}
                 }
             }
 
@@ -3619,6 +3629,32 @@ mod tests {
     use super::*;
     use crate::tools::schema::SchemaBuilder;
     use serde_json::json;
+
+    #[test]
+    fn classified_reasoning_blocks_close_before_text_and_tools() {
+        let (tx, _rx) = mpsc::channel(32);
+        let ctx = ClaudeStreamingContext::new(1, tx);
+        let mut emitter = ClaudeThinkingStreamEmitter::new();
+        emitter
+            .push_delta(TextChannel::Reasoning, &ctx, None, "one")
+            .unwrap();
+        emitter
+            .push_delta(TextChannel::Reasoning, &ctx, None, "two")
+            .unwrap();
+        assert_eq!(emitter.native_thinking, Some(0));
+        emitter
+            .push_delta(TextChannel::Assistant, &ctx, None, "<think>")
+            .unwrap();
+        assert_eq!(emitter.native_thinking, None);
+        assert_eq!(emitter.open_text_block_index(), Some(1));
+        emitter
+            .push_delta(TextChannel::Reasoning, &ctx, None, "three")
+            .unwrap();
+        assert_eq!(emitter.open_text_block_index(), None);
+        assert_eq!(emitter.native_thinking, Some(2));
+        assert_eq!(emitter.finish(&ctx, None).unwrap(), 3);
+        assert_eq!(emitter.native_thinking, None);
+    }
 
     #[test]
     fn converts_text_messages() {
