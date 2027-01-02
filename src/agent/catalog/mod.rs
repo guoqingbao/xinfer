@@ -93,7 +93,15 @@ pub(super) struct Model {
     reason: Option<String>,
     pub current: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    engram: Option<PathBuf>,
+    pub engram: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dspark: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ple: Option<PathBuf>,
+    #[serde(skip)]
+    pub ngram: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    shards: Vec<PathBuf>,
     #[serde(skip)]
     shape: draft::Shape,
     #[serde(skip)]
@@ -168,6 +176,13 @@ fn modelscope() -> PathBuf {
 fn placement(model: &mut Model, gpus: &[Gpu], allow_offload: bool, host: Option<u64>) {
     model.devices = gpu::plan(model, gpus, true).unwrap_or_default();
     if allow_offload {
+        let host = host.map(|free| {
+            if model.engram.is_some() {
+                free - free / 5 // The default Engram host cache.
+            } else {
+                free.saturating_sub(model.bytes.saturating_sub(model.gpu_bytes))
+            }
+        });
         model.offload = model
             .weights
             .as_ref()
@@ -240,6 +255,9 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
         } else {
             gpu::plan(model, &gpus, false).map(|v| v.len())
         };
+        if model.current && model.engram.is_some() {
+            model.dspark = inv.dspark_tokens.and(inv.draft.as_ref().map(PathBuf::from));
+        }
         if inv.single_node && model.supported && !model.current && app.control.available() {
             placement(model, &gpus, app.control.offload_actions(), host);
         }

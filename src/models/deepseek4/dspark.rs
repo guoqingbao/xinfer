@@ -98,7 +98,7 @@ fn gguf(path: &Path, layers: usize) -> Result<Weights> {
     );
     let count = h.size()?;
     let fields = h.size()?;
-    ensure!(count <= 4096 && fields <= 65536);
+    ensure!((1..=4096).contains(&count) && fields <= 65536);
     let mut alignment = 32;
     let mut arch = false;
     for _ in 0..fields {

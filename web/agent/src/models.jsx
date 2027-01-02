@@ -215,7 +215,11 @@ function Entry({ model: m, choose, busy, metal }) {
       onClick={() => choose({ action: 'switch', model: m, index: plan.choices.length - 1 })}
     >
       {disk ? <HardDrive /> : <Cpu />}
-      {disk ? t('Disk offload', '磁盘卸载') : t('CPU offload', 'CPU 卸载')}
+      {disk
+        ? t('Disk offload', '磁盘卸载')
+        : plan.automatic
+          ? t('Switch with CPU offload', '切换并使用 CPU 卸载')
+          : t('CPU offload', 'CPU 卸载')}
     </button>
   )
   const required =
@@ -234,6 +238,12 @@ function Entry({ model: m, choose, busy, metal }) {
     'Unsupported architecture': '不支持的架构',
     'Missing or incomplete weights': '权重缺失或不完整',
     'Missing GGUF shard': '缺少 GGUF 分片',
+    'Invalid GGUF shard': 'GGUF 分片无效',
+    'Inconsistent GGUF tensor count': 'GGUF 张量数量不一致',
+    'Missing or invalid DeepSeek Engram': 'DeepSeek Engram 文件缺失或无效',
+    'Multiple matching DeepSeek Engram files': '有多个匹配的 DeepSeek Engram 文件',
+    'Invalid Qwen4 PLE table': 'Qwen4 PLE 表无效',
+    'Missing feed-forward weights': '缺少前馈网络权重',
     'Mixed GGUF and safetensors directory': 'GGUF 与 safetensors 共用目录',
     'Invalid GGUF header': 'GGUF 文件头无效',
     'Unsupported GGUF metadata': '不支持的 GGUF 元数据',
@@ -260,27 +270,31 @@ function Entry({ model: m, choose, busy, metal }) {
           {!!m.gpu_bytes && (
             <span>
               {size(m.gpu_bytes)}{' '}
-              {plan || m.resident_bytes != null
+              {plan || m.engram || m.resident_bytes != null
                 ? t('weights', '权重')
                 : t('GPU weights', 'GPU 权重')}
             </span>
           )}
-          {m.engram && !!m.bytes && (
-            <span>
-              {size(m.bytes)} {t('on disk', '磁盘占用')}
-            </span>
+          {m.shards?.length > 1 && (
+            <span>{t(`${m.shards.length} GGUF shards`, `${m.shards.length} 个 GGUF 分片`)}</span>
           )}
+          {!m.gpu_bytes && !!m.bytes && <span>{size(m.bytes)} {t('on disk', '磁盘占用')}</span>}
+          {m.ple && <span>PLE · {size(m.bytes - m.gpu_bytes)}</span>}
+          {m.engram && <span>Engram</span>}
+          {m.dspark && <span>DSpark-3</span>}
           {m.resident_bytes != null ? (
             <span>
               GPU · {size(m.resident_bytes)} · {metal ? t('Disk', '磁盘') : 'CPU'}{' '}
               {size(m.gpu_bytes - m.resident_bytes)}
             </span>
           ) : (
-            !m.draft_kind && <span>{required}</span>
+            !m.draft_kind && (m.gpu_bytes > 0 || m.engram || !m.bytes) && <span>{required}</span>
           )}
         </div>
         {m.reason ? (
           <small>{t(m.reason, reason || m.reason)}</small>
+        ) : plan?.automatic && canOffload ? (
+          <small>{t('Expert cache size is set automatically at startup.', '启动时自动设置专家缓存大小。')}</small>
         ) : plan && !m.devices.length ? (
           <small>
             {canOffload
@@ -317,8 +331,12 @@ function Entry({ model: m, choose, busy, metal }) {
             {m.arch} · {size(m.bytes)} {t('on disk', '磁盘占用')}
           </div>
           {m.devices.length > 0 && <div>{gpuIds(m.devices)}</div>}
-          <code>{m.path}</code>
+          {canOffload && !m.devices.length && <div>{gpuIds(plan.devices)}</div>}
+          {m.shards?.length > 1
+            ? m.shards.map((path) => <code key={path}>{path === m.ple && 'PLE · '}{path}</code>)
+            : <code>{m.path}</code>}
           {m.engram && <code>Engram · {m.engram}</code>}
+          {m.dspark && <code>DSpark-3 · {m.dspark}</code>}
           {!!m.devices.length && button}
         </details>
         {!m.current && <DraftOptions model={m} choose={choose} busy={busy} />}
@@ -391,6 +409,10 @@ export function ServerSettings({ db, notify }) {
   const cache = db.fp8 ? 'FP8' : 'Q8_0'
   const cacheAction = db.fp8 ? 'set_fp8' : 'set_q8_0'
   const cacheEnabled = db.fp8?.enabled ?? db.q8_0
+  const interruption = t(
+    'This interrupts active inference and agent turns and cancels pending approvals.',
+    '正在进行的推理和智能体任务将中断，待审批的操作将取消。',
+  )
   const labels = {
     stop: t('Stop server', '停止服务'),
     restart: t('Restart server', '重启服务'),
@@ -444,6 +466,10 @@ export function ServerSettings({ db, notify }) {
         m.format,
         m.arch,
         m.draft_kind,
+        m.engram,
+        m.dspark,
+        m.ple && 'PLE',
+        ...(m.shards || []),
         ...(m.drafts || []).flatMap((d) => ['DFlash2', d.name, d.path]),
       ]
         .join(' ')
@@ -738,10 +764,7 @@ export function ServerSettings({ db, notify }) {
         >
           <div>
             {action === 'stop'
-              ? t(
-                  'Stop the server? This interrupts active inference and agent turns and cancels pending approvals. ',
-                  '确定停止服务吗？正在进行的推理和智能体任务将中断，待审批的操作将取消。',
-                ) + afterStop
+              ? t('Stop the server?', '确定停止服务吗？')
               : action === 'set_engram'
                 ? pending.enabled
                   ? t('Restart and preload the complete Engram tables? Startup may take several minutes and requires enough available RAM.',
@@ -765,14 +788,17 @@ export function ServerSettings({ db, notify }) {
                     )
                 : action === 'restart'
                   ? t(
-                      'Restart with the same model and settings? This interrupts active inference and agent turns and cancels pending approvals.',
-                      '确定使用相同的模型和配置重启服务吗？正在进行的推理和智能体任务将中断，待审批的操作将取消。',
+                      'Restart with the same model and settings?',
+                      '确定使用相同的模型和配置重启服务吗？',
                     )
                   : t(
                       'Stop the current model and restart the server with the selected model?',
                       '确定停止当前模型并使用所选模型重启服务吗？',
                     )}
           </div>
+          {['stop', 'restart', 'switch'].includes(action) && (
+            <p>{interruption}{action === 'stop' && ' ' + afterStop}</p>
+          )}
           <div className="note">
             {db.model}
             {action === cacheAction && (
@@ -802,6 +828,9 @@ export function ServerSettings({ db, notify }) {
                     <code>{model.path}</code>
                   </>
                 )}
+                {model.ple && <code>PLE · {model.ple}</code>}
+                {model.engram && <code>Engram · {model.engram}</code>}
+                {model.dspark && <code>DSpark-3 · {model.dspark}</code>}
                 {draft && (
                   <>
                     <br />
@@ -813,7 +842,11 @@ export function ServerSettings({ db, notify }) {
               </>
             )}
           </div>
-          {plan && (
+          {plan?.automatic && (
+            <p>{t('The runner sizes the expert cache after loading the model and reserving memory for context.',
+                '运行器加载模型并预留上下文内存后，会自动设置专家缓存大小。')}</p>
+          )}
+          {plan && !plan.automatic && (
             <WeightSplit
               model={model}
               index={pending.index}

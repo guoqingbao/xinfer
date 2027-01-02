@@ -18,6 +18,7 @@ pub(super) struct Weights {
     pub experts: u64,
     pub topk: u64,
     pub staging: u64,
+    pub automatic: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -31,6 +32,7 @@ struct Choice {
 pub(in crate::agent) struct Plan {
     backend: &'static str,
     pub cpu_dense: bool,
+    pub automatic: bool,
     pub devices: Vec<usize>,
     available: u64,
     bank_bytes: u64,
@@ -73,6 +75,9 @@ impl Weights {
     }
 
     pub(super) fn resident(&self, total: u64) -> Option<u64> {
+        if self.automatic {
+            return None;
+        }
         let dense = self.experts == 1 && cfg!(feature = "cuda");
         let raw = std::env::var(if dense {
             crate::utils::env::CUDA_FFN_CACHE_ENV
@@ -160,7 +165,19 @@ impl Weights {
             return None;
         }
         let disk = host.is_none();
-        let mut choices = self.choices(disk, model.gpu_bytes - bank, bank);
+        // Models with a native cache allocate the remaining VRAM to experts
+        // themselves. Check the minimum route and companion overhead with
+        // the same host, staging, reserve and device rules as slider plans.
+        let automatic = self.automatic;
+        let mut choices = if automatic {
+            let route = (bank as u128 * self.topk as u128).div_ceil(self.experts as u128) as u64;
+            vec![Choice {
+                value: 0,
+                gpu_bytes: model.gpu_bytes - bank + route,
+            }]
+        } else {
+            self.choices(disk, model.gpu_bytes - bank, bank)
+        };
         if choices.is_empty() {
             return None;
         }
@@ -181,6 +198,7 @@ impl Weights {
             });
         }
         let mut plan = Plan {
+            automatic,
             cpu_dense,
             backend: if disk { "disk" } else { "cpu" },
             available: 0,
@@ -196,7 +214,7 @@ impl Weights {
             return Some(plan);
         }
         for ranks in 1..=cards.len() {
-            if !gpu::valid_ranks(model, ranks) || ((disk || cpu_dense) && ranks != 1) {
+            if !gpu::valid_ranks(model, ranks) || ((disk || cpu_dense || automatic) && ranks != 1) {
                 continue;
             }
             let fits = |g: &Gpu, bytes: u64| {
@@ -366,6 +384,7 @@ impl Banks {
             .try_fold(0u64, |sum, (_, n)| sum.checked_add(n))?;
         Some(Weights {
             staging,
+            automatic: false,
             layers,
             experts,
             topk,
@@ -404,6 +423,35 @@ mod tests {
             let rate = plan.resolve(slots).unwrap().parse::<f32>().unwrap();
             assert_eq!((rate * 64.).ceil() as u64, slots);
         }
+    }
+
+    #[test]
+    fn automatic_cache_requires_a_full_host_bank_and_space_for_one_route() {
+        let weights = Weights {
+            layers: vec![GIB; 16],
+            experts: 64,
+            topk: 8,
+            staging: 3 * GIB,
+            automatic: true,
+        };
+        let model = Model {
+            gpu_bytes: 20 * GIB,
+            ..Default::default()
+        };
+        let plan = |gpu: u64, host: u64| {
+            weights
+                .plan(&model, &[gpu::test_device(2, gpu * GIB)], Some(host * GIB))
+                .unwrap()
+        };
+        assert!(plan(11, 18).host_short);
+        assert!(plan(10, 19).devices.is_empty());
+        // 4 GiB fixed + 2 GiB route + 2 GiB reserve + 3 GiB staging.
+        let ready = plan(11, 19);
+        assert!(ready.automatic);
+        assert_eq!(ready.devices, [2]);
+        assert_eq!(ready.choices.len(), 1);
+        assert_eq!(ready.choices[0].value, 0);
+        assert_eq!(ready.minimum_gpu, 6 * GIB);
     }
 
     #[test]

@@ -1,5 +1,8 @@
+mod deepseek;
 use super::*;
+use crate::utils::downloader::selection::{self, SHARD};
 use crate::utils::{canonical_gguf_arch, config::QuantConfig, get_arch_rope};
+use candle_core::quantized::gguf_file::Value as GgufValue;
 use std::{
     collections::{BTreeMap, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
@@ -236,38 +239,190 @@ fn skip(r: &mut BufReader<fs::File>, ty: u32, n: u64) -> Result<()> {
     Ok(())
 }
 
-// Read tensor descriptors across shards without decoding the vocabulary or
-// touching weight data. A failed estimate must not block normal loading.
-fn gguf_banks(parts: &[PathBuf], layers: usize) -> Result<offload::Weights> {
-    let mut banks = offload::Banks::default();
-    for path in parts {
+// Scan each header once. Tokenizer arrays and weight payloads stay on disk.
+#[derive(Default)]
+struct Header {
+    tensors: u64,
+    total: Option<u64>,
+    index: Option<usize>,
+    count: Option<usize>,
+    alignment: u64,
+    arch: String,
+    file_type: Option<u32>,
+    heads: usize,
+    shape: draft::Shape,
+    experts: u64,
+    topk: u64,
+    family: Option<String>,
+    draft: HashMap<String, GgufValue>,
+}
+
+fn header(r: &mut BufReader<fs::File>) -> Result<Header> {
+    ensure!(
+        u32le(r)? == 0x46554747 && matches!(u32le(r)?, 2 | 3),
+        "Invalid GGUF header"
+    );
+    let mut h = Header {
+        tensors: u64le(r)?,
+        alignment: 32,
+        ..Default::default()
+    };
+    let fields = u64le(r)?;
+    ensure!(
+        fields <= 4096 && h.tensors <= 200_000,
+        "Oversized GGUF header"
+    );
+    let mut nextn = 0;
+    for _ in 0..fields {
+        let key = string(r)?;
+        let ty = u32le(r)?;
+        if (key.starts_with("dflash.") || key == "tokenizer.ggml.mask_token_id")
+            && (matches!(ty, 4..=7 | 10 | 11) || key == "dflash.target_layers")
+        {
+            let value = match ty {
+                4 => GgufValue::U32(u32le(r)?),
+                5 => GgufValue::I32(u32le(r)? as i32),
+                6 => GgufValue::F32(f32::from_bits(u32le(r)?)),
+                7 => {
+                    let mut b = [0];
+                    r.read_exact(&mut b)?;
+                    GgufValue::Bool(b[0] != 0)
+                }
+                10 => GgufValue::U64(u64le(r)?),
+                11 => GgufValue::I64(u64le(r)? as i64),
+                9 => {
+                    ensure!(matches!(u32le(r)?, 4 | 5), "Invalid draft layer IDs");
+                    let n = u64le(r)?;
+                    ensure!(n <= 4096, "Oversized draft layer list");
+                    GgufValue::Array(
+                        (0..n)
+                            .map(|_| u32le(r).map(GgufValue::U32))
+                            .collect::<std::io::Result<_>>()?,
+                    )
+                }
+                _ => anyhow::bail!("Invalid draft metadata"),
+            };
+            h.draft.insert(key, value);
+            continue;
+        }
+        match (key.as_str(), ty) {
+            ("split.no" | "split.count", 2 | 4) => {
+                let value = if ty == 2 {
+                    let mut b = [0; 2];
+                    r.read_exact(&mut b)?;
+                    u16::from_le_bytes(b) as usize
+                } else {
+                    u32le(r)? as usize
+                };
+                if key == "split.no" {
+                    h.index = Some(value)
+                } else {
+                    h.count = Some(value)
+                }
+            }
+            ("split.tensors.count", 4 | 5) => h.total = Some(u32le(r)? as u64),
+            ("general.alignment", 4) => h.alignment = u32le(r)? as u64,
+            ("general.architecture", 8) => h.arch = string(r)?,
+            ("general.name" | "general.base_model.0.name", 8) => {
+                let name = string(r)?;
+                if let Some(family) = draft::family(&name) {
+                    h.family = Some(family);
+                }
+            }
+            ("general.file_type", 4) => h.file_type = Some(u32le(r)?),
+            (_, 4) if key.ends_with(".expert_count") => h.experts = u32le(r)? as u64,
+            (_, 4) if key.ends_with(".expert_used_count") => h.topk = u32le(r)? as u64,
+            (_, 4) if key.ends_with(".attention.head_count") => h.heads = u32le(r)? as usize,
+            (_, 4) if key.ends_with(".embedding_length") => h.shape.hidden = u32le(r)? as usize,
+            (_, 4) if key.ends_with(".block_count") => h.shape.layers = u32le(r)? as usize,
+            (_, 4) if key.ends_with(".nextn_predict_layers") => nextn = u32le(r)? as usize,
+            (_, 4) if key.ends_with(".vocab_size") => h.shape.vocab = u32le(r)? as usize,
+            (_, 9) => {
+                let elem = u32le(r)?;
+                let n = u64le(r)?;
+                if key == "tokenizer.ggml.tokens" {
+                    h.shape.vocab = n as usize;
+                }
+                skip(r, elem, n)?;
+            }
+            _ => skip(r, ty, 1)?,
+        }
+    }
+    h.shape.layers = h.shape.layers.saturating_sub(nextn);
+    Ok(h)
+}
+
+fn gguf(m: &mut Model, parts: &[PathBuf], aux: &[PathBuf]) -> Result<()> {
+    m.format = "GGUF".into();
+    for p in parts {
+        if let Some(n) = file_size(p) {
+            m.bytes = m.bytes.saturating_add(n);
+            m.shards.push(p.clone());
+        }
+    }
+    let first = parts
+        .first()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let legacy = selection::legacy_engram(first, parts.len())
+        && m.shards == parts[..5]
+        && !parts[5].exists();
+    if parts.len() == 2 && m.shards == parts[..1] && !parts[1].exists() {
+        let tables: Vec<_> = aux
+            .iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|name| selection::matching_table(&m.name, name))
+                    && file_size(p).is_some()
+            })
+            .collect();
+        if let [table] = tables.as_slice() {
+            m.bytes = m.bytes.saturating_add(file_size(table).unwrap_or_default());
+            m.shards.push((*table).clone());
+            m.ngram = Some((*table).clone());
+        }
+    }
+    ensure!(
+        !m.shards.is_empty() && (legacy || m.shards.len() == parts.len()),
+        "Missing GGUF shard"
+    );
+    let mut banks = Some(offload::Banks::default());
+    let mut total = None;
+    let mut tensors = 0;
+    let mut ftype = None;
+    let mut ple_bytes = 0;
+    for (index, path) in m.shards.iter().enumerate() {
         let mut r = BufReader::with_capacity(256 << 10, fs::File::open(path)?);
-        ensure!(
-            u32le(&mut r)? == 0x46554747 && matches!(u32le(&mut r)?, 2 | 3),
-            "Invalid GGUF"
-        );
-        let tensors = u64le(&mut r)?;
-        let count = u64le(&mut r)?;
-        ensure!(count <= 4096 && tensors <= 200_000, "Oversized GGUF header");
-        let mut padded = false;
-        for _ in 0..count {
-            let key = string(&mut r)?;
-            let ty = u32le(&mut r)?;
-            if ty == 8 && key == "general.architecture" {
-                padded = crate::utils::gguf_varbuilder::padded_dims(&string(&mut r)?);
-            } else if ty == 4 && key.ends_with(".expert_count") {
-                banks.experts = u32le(&mut r)? as u64;
-            } else if ty == 4 && key.ends_with(".expert_used_count") {
-                banks.topk = u32le(&mut r)? as u64;
-            } else if ty == 9 {
-                let elem = u32le(&mut r)?;
-                let n = u64le(&mut r)?;
-                skip(&mut r, elem, n)?;
-            } else {
-                skip(&mut r, ty, 1)?;
+        let h = header(&mut r)?;
+        if index == 0 {
+            ensure!(h.tensors > 0 || parts.len() > 1, "Invalid GGUF header");
+            m.arch = canonical_gguf_arch(&h.arch);
+            m.shape = h.shape;
+            m.heads = h.heads;
+            ftype = h.file_type;
+            if let Some(b) = &mut banks {
+                b.experts = h.experts;
+                b.topk = h.topk;
             }
         }
-        for _ in 0..tensors {
+        ensure!(
+            h.index.is_none_or(|i| i == index)
+                && h.count.is_none_or(|count| count == parts.len())
+                && (index == 0 || h.tensors > 0),
+            "Invalid GGUF shard"
+        );
+        if let Some(n) = h.total {
+            ensure!(
+                total.replace(n).is_none_or(|old| old == n),
+                "Inconsistent GGUF tensor count"
+            );
+        }
+        tensors += h.tensors;
+        let padded = crate::utils::gguf_varbuilder::padded_dims(&h.arch);
+        let mut selector = vec![];
+        for _ in 0..h.tensors {
             let name = string(&mut r)?;
             let mut rank = u32le(&mut r)? as usize;
             ensure!(rank <= 4, "Invalid GGUF rank");
@@ -276,85 +431,58 @@ fn gguf_banks(parts: &[PathBuf], layers: usize) -> Result<offload::Weights> {
                 *d = u64le(&mut r)?;
             }
             let ty = u32le(&mut r)?;
-            let _offset = u64le(&mut r)?;
+            let offset = u64le(&mut r)?;
             // GGUF stores dimensions in reverse order from Candle.
             while padded && rank > 1 && dims[rank - 1] == 1 {
                 rank -= 1;
             }
-            banks
-                .gguf_tensor(&name, &dims[..rank], ty)
-                .context("Unsupported FFN layout")?;
-        }
-    }
-    banks.finish(layers).context("Missing feed-forward weights")
-}
-
-// Read only the metadata prefix. Avoid materializing tokenizer arrays or
-// trusting file-supplied vector lengths while browsing a directory.
-fn gguf(m: &mut Model, parts: &[PathBuf]) -> Result<()> {
-    m.format = "GGUF".into();
-    let mut missing = false;
-    for p in parts {
-        match file_size(p) {
-            Some(n) => m.bytes = m.bytes.saturating_add(n),
-            None => missing = true,
-        }
-    }
-    ensure!(!missing, "Missing GGUF shard");
-    let mut r = BufReader::new(fs::File::open(
-        parts.first().context("Missing GGUF shard")?,
-    )?);
-    ensure!(
-        u32le(&mut r)? == 0x46554747
-            && matches!(u32le(&mut r)?, 2 | 3)
-            && (u64le(&mut r)? > 0 || parts.len() > 1),
-        "Invalid GGUF header"
-    );
-    let mut ftype = None;
-    let mut nextn = 0;
-    let count = u64le(&mut r)?;
-    for _ in 0..count.min(4096) {
-        let key = string(&mut r)?;
-        let ty = u32le(&mut r)?;
-        match (key.as_str(), ty) {
-            ("general.architecture", 8) => m.arch = canonical_gguf_arch(&string(&mut r)?),
-            ("general.file_type", 4) => ftype = Some(u32le(&mut r)?),
-            (_, 4) if key.ends_with(".attention.head_count") => m.heads = u32le(&mut r)? as usize,
-            (_, 4) if key.ends_with(".embedding_length") => {
-                m.shape.hidden = u32le(&mut r)? as usize
+            if name == "selector_predecessor.weight" {
+                selector = dims[..rank].iter().rev().map(|d| *d as usize).collect();
             }
-            (_, 4) if key.ends_with(".block_count") => m.shape.layers = u32le(&mut r)? as usize,
-            (_, 4) if key.ends_with(".nextn_predict_layers") => nextn = u32le(&mut r)? as usize,
-            (_, 4) if key.ends_with(".vocab_size") => m.shape.vocab = u32le(&mut r)? as usize,
-            (_, 9) => {
-                let element = u32le(&mut r)?;
-                let n = u64le(&mut r)?;
-                if key == "tokenizer.ggml.tokens" {
-                    m.shape.vocab = n as usize;
-                    // A large vocabulary is often the last metadata field we need.
-                    if !m.arch.is_empty()
-                        && ftype.is_some()
-                        && m.heads > 0
-                        && m.shape.layers > 0
-                        && m.shape.hidden > 0
-                    {
-                        break;
-                    }
+            if name == "per_layer_token_embd.weight" && crate::utils::is_qwen4_arch_name(&m.arch) {
+                ensure!(rank == 2 && m.ple.is_none(), "Invalid Qwen4 PLE table");
+                let (block, bytes) = match ty {
+                    20 => (32, 18),
+                    8 => (32, 34),
+                    1 | 30 => (1, 2),
+                    0 => (1, 4),
+                    _ => anyhow::bail!("Invalid Qwen4 PLE table"),
+                };
+                ple_bytes = (dims[0] / block)
+                    .saturating_mul(dims[1])
+                    .saturating_mul(bytes);
+                ensure!(
+                    ple_bytes > 0
+                        && offset.saturating_add(ple_bytes) <= r.get_ref().metadata()?.len(),
+                    "Invalid Qwen4 PLE table"
+                );
+                m.ple = Some(path.clone());
+            }
+            if let Some(b) = &mut banks {
+                if b.gguf_tensor(&name, &dims[..rank], ty).is_none() {
+                    banks = None;
                 }
-                skip(&mut r, element, n)?
             }
-            _ => skip(&mut r, ty, 1)?,
         }
-        if !m.arch.is_empty()
-            && ftype.is_some()
-            && m.heads > 0
-            && m.shape.layers > 0
-            && (!m.arch.starts_with("Qwen") || (m.shape.vocab > 0 && m.shape.hidden > 0))
-        {
-            break;
+        if h.arch == "dflash" {
+            m.draft_kind = Some("DFlash");
+            let cfg = crate::utils::gguf_dflash::from_metadata(&h.draft, &selector)
+                .context("Incomplete draft configuration")?;
+            m.draft_kind = Some("DFlash2");
+            m.draft_config = Some(cfg);
+            m.draft_family = h.family.or_else(|| draft::family(&m.name));
+            m.gpu_bytes = m.bytes;
+            m.format = "GGUF · DFlash2".into();
+            return Ok(());
         }
     }
-    m.shape.layers = m.shape.layers.saturating_sub(nextn);
+    ensure!(
+        total.is_none_or(|n| n == tensors + u64::from(legacy)),
+        "Missing GGUF shard"
+    );
+    if m.ngram.is_some() {
+        ensure!(m.ple == m.ngram, "Invalid Qwen4 PLE table");
+    }
     let kind = match ftype.unwrap_or(u32::MAX) {
         0 => "F32",
         1 => "F16",
@@ -389,23 +517,44 @@ fn gguf(m: &mut Model, parts: &[PathBuf]) -> Result<()> {
         _ => "Unknown",
     };
     m.format = format!("GGUF · {kind}");
-    m.gpu_bytes = m.bytes;
-    if !m.arch.starts_with("DeepseekV4") {
-        m.weights = gguf_banks(parts, m.shape.layers).ok();
-    }
+    let native = crate::utils::is_deepseek_v4_arch_name(&m.arch);
+    ensure!(!legacy || native, "Missing GGUF shard");
     ensure!(
         kind != "Unknown" && !m.arch.is_empty() && m.heads > 0,
         "Unsupported GGUF metadata"
     );
+    if native && m.engram.is_none() {
+        deepseek::pair(m, aux)?;
+    }
+    m.gpu_bytes = m.bytes.saturating_sub(ple_bytes);
+    m.weights = banks.and_then(|b| b.finish(m.shape.layers));
+    if native {
+        if let Some(weights) = &mut m.weights {
+            weights.automatic = true;
+            weights.staging = weights
+                .staging
+                .saturating_add(m.dspark.as_deref().and_then(file_size).unwrap_or(0));
+        } else if m.shape.layers > 0 {
+            anyhow::bail!("Missing feed-forward weights");
+        }
+    }
     Ok(())
 }
 
 fn inspect(path: PathBuf, parts: Option<Vec<PathBuf>>) -> Model {
+    inspect_with_aux(path, parts, &[], None)
+}
+
+fn inspect_with_aux(
+    path: PathBuf,
+    parts: Option<Vec<PathBuf>>,
+    aux: &[PathBuf],
+    engram: Option<PathBuf>,
+) -> Model {
     let name = if parts.is_some() && !path.is_dir() {
-        path.file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        let family = selection::family_name(&file);
+        family.strip_suffix(".gguf").unwrap_or(family).to_owned()
     } else {
         repo(&path).unwrap_or_else(|| {
             path.file_name()
@@ -417,11 +566,12 @@ fn inspect(path: PathBuf, parts: Option<Vec<PathBuf>>) -> Model {
     let mut m = Model {
         name,
         path,
+        engram,
         format: "Safetensors".into(),
         ..Default::default()
     };
     let result = match parts {
-        Some(files) => gguf(&mut m, &files),
+        Some(files) => gguf(&mut m, &files, aux),
         None => safetensors(&mut m),
     };
     let tokenizer = tokenizers::Tokenizer::new(tokenizers::models::bpe::BPE::default());
@@ -439,6 +589,12 @@ fn inspect(path: PathBuf, parts: Option<Vec<PathBuf>>) -> Model {
     m.supported = m.reason.is_none() && m.draft_kind.is_none();
     let mut h = DefaultHasher::new();
     (&m.path, &m.arch, &m.format, m.bytes).hash(&mut h);
+    if let Some(path) = &m.ngram {
+        path.hash(&mut h);
+    }
+    if let Some(path) = &m.engram {
+        (path, &m.dspark).hash(&mut h);
+    }
     m.id = format!("{:016x}", h.finish());
     m
 }
@@ -519,7 +675,15 @@ fn include_current(
     // Use the same main shards as the running model. Engram is supplied
     // separately and the first split may carry metadata only.
     if let Some(aux) = engram {
-        if let Ok(parts) = crate::models::deepseek4::gguf_files(&path) {
+        if let Ok(mut parts) = crate::models::deepseek4::gguf_files(&path) {
+            // The loader lists only existing files. Restore the declared
+            // split for validation when Engram replaces the final part.
+            if parts.len() == 5 {
+                let expected = shard_paths(&parts[0]);
+                if expected.len() == 6 && parts == expected[..5] {
+                    parts = expected;
+                }
+            }
             #[cfg(feature = "cuda")]
             models.retain(|m| m.path != path && !parts.contains(&m.path));
             #[cfg(feature = "metal")]
@@ -534,20 +698,15 @@ fn include_current(
                 }
                 models.retain(|m| !paired.contains(&canonical(&m.path)));
             }
-            let mut active = inspect(path.clone(), Some(parts));
-            active.engram = Some(aux);
-            // Disk bytes include offloaded weights, so they cannot be used
-            // as the GPU residency estimate for this active model.
-            active.gpu_bytes = 0;
-            models.push(active);
+            models.push(inspect_with_aux(path, Some(parts), &[], Some(aux)));
             return (models, truncated);
         }
     }
     if !models
         .iter()
-        .any(|m| m.path.canonicalize().ok().as_ref() == Some(&path))
+        .any(|m| m.path == path || m.path.canonicalize().ok().as_ref() == Some(&path))
     {
-        let parts = path.is_file().then(|| vec![path.clone()]);
+        let parts = path.is_file().then(|| shard_paths(&path));
         models.push(inspect(path.clone(), parts));
     }
     // GGUF checkpoints can sit beside the draft or in their own subdirectory.
@@ -588,8 +747,24 @@ pub(super) fn scan(roots: Vec<PathBuf>) -> (Vec<Model>, bool) {
     scan_roots(roots, None)
 }
 
+fn shard_paths(path: &Path) -> Vec<PathBuf> {
+    let Some(c) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| SHARD.captures(n))
+    else {
+        return vec![path.to_owned()];
+    };
+    let count = c[3].parse::<usize>().unwrap_or(0);
+    if !(1..=1024).contains(&count) {
+        return vec![];
+    }
+    (1..=count)
+        .map(|i| path.with_file_name(format!("{}-{i:05}-of-{count:05}.gguf", &c[1])))
+        .collect()
+}
+
 fn scan_roots(roots: Vec<PathBuf>, scope: Option<&Path>) -> (Vec<Model>, bool) {
-    let split = regex::Regex::new(r"^(.+)-\d{5}-of-(\d{5})\.gguf$").unwrap();
     let mut queue: VecDeque<_> = roots
         .into_iter()
         .filter_map(|p| p.canonicalize().ok().map(|p| (p, 0)))
@@ -610,6 +785,7 @@ fn scan_roots(roots: Vec<PathBuf>, scope: Option<&Path>) -> (Vec<Model>, bool) {
             continue;
         };
         let mut groups = BTreeMap::new();
+        let mut aux = Vec::new();
         let mut config = false;
         let mut weights = false;
         for e in entries.flatten() {
@@ -647,7 +823,17 @@ fn scan_roots(roots: Vec<PathBuf>, scope: Option<&Path>) -> (Vec<Model>, bool) {
                     depth == 0
                         || (depth < 5 && (name.starts_with("models--") || repo(&dir).is_some()))
                 };
-                if descend {
+                if name == "ngram" {
+                    if let Ok(files) = fs::read_dir(e.path()) {
+                        aux.extend(
+                            files
+                                .take(1024)
+                                .flatten()
+                                .map(|f| f.path())
+                                .filter(|p| p.extension().is_some_and(|s| s == "gguf")),
+                        );
+                    }
+                } else if descend {
                     queue.push_back((e.path(), depth + 1))
                 }
                 continue;
@@ -661,21 +847,23 @@ fn scan_roots(roots: Vec<PathBuf>, scope: Option<&Path>) -> (Vec<Model>, bool) {
                 _ if name.to_lowercase().ends_with(".gguf")
                     && !name.to_lowercase().contains("mmproj") =>
                 {
-                    if let Some(c) = split.captures(&name) {
-                        let count = c[2].parse::<usize>().unwrap_or(0);
-                        let prefix = &c[1];
-                        if !(1..=1024).contains(&count) {
-                            continue;
-                        }
-                        let first = dir.join(format!("{prefix}-00001-of-{count:05}.gguf"));
-                        groups.entry(first).or_insert_with(|| {
-                            (1..=count)
-                                .map(|i| dir.join(format!("{prefix}-{i:05}-of-{count:05}.gguf")))
-                                .collect()
-                        });
-                    } else {
-                        groups.insert(e.path(), vec![e.path()]);
+                    let lower = name.to_ascii_lowercase();
+                    if lower.contains("-ngram-")
+                        || lower.contains("engram")
+                        || lower.starts_with("ngram")
+                        || lower.starts_with("dspark")
+                    {
+                        aux.push(e.path());
+                        continue;
                     }
+                    let first = if let Some(c) = SHARD.captures(&name) {
+                        dir.join(format!("{}-00001-of-{}.gguf", &c[1], &c[3]))
+                    } else {
+                        e.path()
+                    };
+                    groups
+                        .entry(first.clone())
+                        .or_insert_with(|| shard_paths(&first));
                 }
                 _ => {}
             }
@@ -702,7 +890,9 @@ fn scan_roots(roots: Vec<PathBuf>, scope: Option<&Path>) -> (Vec<Model>, bool) {
             if models.len() >= 512 {
                 return (models, true);
             }
-            models.push(inspect(first, Some(parts)))
+            if !parts.is_empty() {
+                models.push(inspect_with_aux(first, Some(parts), &aux, None));
+            }
         }
     }
     (models, truncated)
@@ -839,7 +1029,11 @@ mod tests {
             }
         }
         fs::write(&first, &data)?;
-        fs::write(dir.join("model-IQ1_M-00002-of-00003.gguf"), [0; 42])?;
+        let mut second = b"GGUF".to_vec();
+        second.extend(3u32.to_le_bytes());
+        second.extend(1u64.to_le_bytes());
+        second.extend([0; 32]);
+        fs::write(dir.join("model-IQ1_M-00002-of-00003.gguf"), &second)?;
         assert_eq!(
             scan(vec![dir.clone()]).0[0].reason.as_deref(),
             Some("Missing GGUF shard")
@@ -852,9 +1046,68 @@ mod tests {
             assert!(m.supported, "{:?}", m.reason);
             assert_eq!(m.path, current);
             assert_eq!(m.format, "GGUF · IQ1_M");
-            assert_eq!(m.bytes, data.len() as u64 + 42);
+            assert_eq!(m.bytes, (data.len() + second.len()) as u64);
             assert_eq!(m.engram.as_ref(), Some(&aux));
         }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_shared_ple_and_numbered_shard_precedence() -> Result<()> {
+        let root = std::env::temp_dir().join(uuid());
+        let tables = root.join("ngram");
+        fs::create_dir_all(&tables)?;
+        let first = root.join("Qwen4-35B-A3B-Q4_K-00001-of-00002.gguf");
+        let second = root.join("Qwen4-35B-A3B-Q4_K-00002-of-00002.gguf");
+        let table = tables.join("Qwen4-35B-A3B-ngram-Q8_0.gguf");
+        let mut data = b"GGUF".to_vec();
+        data.extend(3u32.to_le_bytes());
+        data.extend(0u64.to_le_bytes());
+        data.extend(3u64.to_le_bytes());
+        for (key, n) in [
+            ("general.architecture", None),
+            ("general.file_type", Some(15u32)),
+            ("qwen4exp.attention.head_count", Some(16)),
+        ] {
+            data.extend((key.len() as u64).to_le_bytes());
+            data.extend(key.as_bytes());
+            if let Some(n) = n {
+                data.extend(4u32.to_le_bytes());
+                data.extend(n.to_le_bytes());
+            } else {
+                data.extend(8u32.to_le_bytes());
+                data.extend(8u64.to_le_bytes());
+                data.extend(b"qwen4exp");
+            }
+        }
+        fs::write(&first, data)?;
+        let mut data = b"GGUF".to_vec();
+        data.extend(3u32.to_le_bytes());
+        data.extend(1u64.to_le_bytes());
+        data.extend(0u64.to_le_bytes());
+        let key = b"per_layer_token_embd.weight";
+        data.extend((key.len() as u64).to_le_bytes());
+        data.extend(key);
+        data.extend(2u32.to_le_bytes());
+        data.extend(32u64.to_le_bytes());
+        data.extend(2u64.to_le_bytes());
+        data.extend(8u32.to_le_bytes());
+        data.extend(0u64.to_le_bytes());
+        data.resize(data.len().next_multiple_of(32) + 68, 0);
+        fs::write(tables.join("Wrong-ngram-Q8_0.gguf"), &data)?;
+        assert!(!scan(vec![root.clone()]).0[0].supported);
+        fs::write(&table, &data)?;
+        let (v, _) = scan(vec![root.clone()]);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].supported, "{:?}", v[0].reason);
+        assert_eq!(v[0].ngram.as_ref(), Some(&table));
+        assert_eq!(v[0].bytes - v[0].gpu_bytes, 68);
+        fs::write(&second, data)?;
+        let (v, _) = scan(vec![root.clone()]);
+        assert!(v[0].ngram.is_none());
+        assert_eq!(v[0].ple.as_ref(), Some(&second));
+        assert_eq!(v[0].shards, [first, second]);
         fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -887,6 +1140,8 @@ mod tests {
                 data.extend(b"qwen35");
             }
         }
+        data.extend(0u64.to_le_bytes());
+        data.extend([0; 16]);
         fs::write(root.join("test-00001-of-00002.gguf"), &data)?;
         fs::write(root.join("mmproj.gguf"), &data)?;
         assert!(!scan(vec![root.clone()]).0[0].supported);

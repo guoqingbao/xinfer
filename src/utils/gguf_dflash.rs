@@ -8,15 +8,30 @@ use std::path::Path;
 
 pub(crate) fn config(path: &Path) -> Result<DFlashModelConfig> {
     let header = Content::read(&mut std::io::BufReader::new(std::fs::File::open(path)?))?;
+    if !header
+        .metadata
+        .get("general.architecture")
+        .is_some_and(|v| v.to_string().is_ok_and(|s| s == "dflash"))
+    {
+        candle_core::bail!("Expected a DFlash GGUF assistant")
+    }
+    let selector = header
+        .tensor_infos
+        .get("selector_predecessor.weight")
+        .map(|t| t.shape.dims())
+        .unwrap_or_default();
+    from_metadata(&header.metadata, selector)
+}
+
+pub(crate) fn from_metadata(
+    metadata: &std::collections::HashMap<String, Value>,
+    selector: &[usize],
+) -> Result<DFlashModelConfig> {
     let field = |key: &str| {
-        header
-            .metadata
+        metadata
             .get(key)
             .ok_or_else(|| candle_core::Error::Msg(format!("missing DFlash GGUF field {key}")))
     };
-    if field("general.architecture")?.to_string()? != "dflash" {
-        candle_core::bail!("Expected a DFlash GGUF assistant")
-    }
     let parse_uint = |v: &Value, key: &str| -> Result<usize> {
         match v {
             Value::U32(n) => Ok(*n as usize),
@@ -49,14 +64,10 @@ pub(crate) fn config(path: &Path) -> Result<DFlashModelConfig> {
         })
         .collect::<Result<Vec<_>>>()?;
     let rank = dim("selector_rank")?;
-    let vocab_size = header
-        .tensor_infos
-        .get("selector_predecessor.weight")
-        .and_then(|t| match t.shape.dims() {
-            [.., v, r] if *r == rank => Some(*v),
-            _ => None,
-        })
-        .ok_or_else(|| candle_core::Error::Msg("invalid DFlash selector shape".into()))?;
+    let vocab_size = match selector {
+        [.., v, r] if *r == rank => *v,
+        _ => candle_core::bail!("invalid DFlash selector shape"),
+    };
     let heads = dim("attention.head_count")?;
     let kv = dim("attention.head_count_kv")?;
     let head_dim = dim("attention.key_length")?;
@@ -68,7 +79,7 @@ pub(crate) fn config(path: &Path) -> Result<DFlashModelConfig> {
     {
         candle_core::bail!("invalid DFlash GGUF attention or selector dimensions")
     }
-    let sliding_window = match header.metadata.get("dflash.attention.sliding_window") {
+    let sliding_window = match metadata.get("dflash.attention.sliding_window") {
         Some(v) => Some(parse_uint(v, "attention.sliding_window")?).filter(|&n| n > 0),
         None => None,
     };

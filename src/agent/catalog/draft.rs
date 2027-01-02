@@ -22,7 +22,7 @@ pub(in crate::agent) struct Companion {
 
 // The generic "qwen3" model_type of a DFlash2 checkpoint describes its
 // decoder, not its target. Several different Qwen generations share shapes.
-fn family(name: &str) -> Option<String> {
+pub(super) fn family(name: &str) -> Option<String> {
     static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)qwen[-_ ]?(3[._][0-9]+|3[-_ ]?vl|4(?:[._][0-9]+)?)").unwrap()
     });
