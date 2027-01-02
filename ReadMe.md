@@ -636,7 +636,7 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 | `XINFER_V4_NGRAM_GPU_CACHE_MIB` | [Engram GPU cache](docs/deepseek41.md#engram-cache) in MiB. Defaults to `500` for one sequence. |
 | `XINFER_V4_DEMAND_EXPERTS` | Set to `1` to read missing V4.1 expert banks from storage on demand. |
 | `XINFER_SSE_BUFFER_SIZE=256` | Size of the bounded SSE streaming buffer per client connection (default: 256). Increase for slow network proxies or high-throughput models. |
-| `XINFER_QWEN4_PLE_STORAGE=ram` | Qwen4 PLE storage mode. Default `ram` eagerly loads the 19.07 GiB FP8 table into host RAM; set to `mmap` to use demand-paged safetensors-backed storage instead. |
+| `XINFER_QWEN4_PLE_STORAGE=ram` | Qwen4 and Qwen3.8 Flash Next preload PLE weights into host RAM by default. Local Linux runners share one read-only copy per layer. Use `mmap` for on-demand reads from GGUF or safetensors. |
 | `SM90_LOWER_PRECISION_GDN_PREFILL=1` | Enable the FlashInfer SM90 persistent kernel for GatedDeltaNet (GDN) prefill on Hopper GPUs (SM90). Delivers faster prefill speedup for Qwen3.5/3.6, with a slight precision trade-off. |
 
 **Example (Blackwell with high-precision NVFP4 decode):**

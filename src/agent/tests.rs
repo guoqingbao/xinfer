@@ -99,7 +99,7 @@ fn local_parent_paths_use_session_scoped_grants() -> Result<()> {
 #[tokio::test]
 async fn sibling_project_tools_follow_local_session_permissions() -> Result<()> {
     let p = Project::new();
-    let gate = AsyncMutex::new(());
+    let gate = workspaces::Gates::default();
     let root = p.0.join("xinfer");
     std::fs::create_dir(&root)?;
     let mut s: Session = serde_json::from_value(json!({
@@ -119,7 +119,17 @@ async fn sibling_project_tools_follow_local_session_permissions() -> Result<()> 
     );
     let target = edit.plan(&s)?.unwrap();
     assert_eq!(target.path, path);
-    let out = target.execute(&gate, &s, false).await?;
+    // An explicit edit outside the session must wait for the workspace
+    // it targets, even though the source session has a different root.
+    let busy = gate.lock(&p.0.join("candle-vllm")).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), target.execute(&gate, &s, false))
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&path)?, "before\n");
+    drop(busy);
+    let out = edit.plan(&s)?.unwrap().execute(&gate, &s, false).await?;
     assert!(out.diff.contains("+after"));
     assert_eq!(std::fs::read_to_string(&path)?, "after\n");
     for (name, args) in [
@@ -189,7 +199,7 @@ async fn approved_external_write_rejects_redirected_parent() -> Result<()> {
     let target = write.plan(&s)?.unwrap();
     std::os::unix::fs::symlink(&s.cwd, p.0.join("sibling"))?;
     assert!(target
-        .execute(&AsyncMutex::new(()), &s, true)
+        .execute(&workspaces::Gates::default(), &s, true)
         .await
         .is_err());
     assert!(!p.0.join("work/file").exists());
@@ -266,7 +276,7 @@ async fn paths_permissions_and_atomic_edits() -> Result<()> {
 #[tokio::test]
 async fn shell_revisions_preserve_each_file_at_the_time_of_the_call() -> Result<()> {
     let p = Project::new();
-    let gate = AsyncMutex::new(());
+    let gate = workspaces::Gates::default();
     let run = |command: &str| {
         executor::execute_local(
             &gate,
@@ -329,12 +339,32 @@ async fn revisions_outside_git_include_empty_and_binary_files() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn workspace_locks_exclude_nested_roots_and_release_cancelled_waiters() -> Result<()> {
+    use tokio::time::timeout;
+    let project = Project::new();
+    let gates = workspaces::Gates::default();
+    let child = project.0.join("src");
+    let sibling = project.0.join("src-other");
+    let short = Duration::from_millis(50);
+    let guard = gates.lock(&child).await;
+    assert!(timeout(short, gates.lock(&project.0)).await.is_err());
+    assert!(timeout(short, gates.lock(&child)).await.is_err());
+    let other = timeout(Duration::from_secs(1), gates.lock(&sibling)).await?;
+    drop((guard, other));
+    let parent = timeout(Duration::from_secs(1), gates.lock(&project.0)).await?;
+    assert!(timeout(short, gates.lock(&child)).await.is_err());
+    drop(parent);
+    timeout(Duration::from_secs(1), gates.lock(&child)).await?;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn workspace_reads_stay_responsive_during_a_shell_command() -> Result<()> {
     use tokio::time::{sleep, timeout};
     let p = Project::new();
-    let gate = AsyncMutex::new(());
+    let gate = workspaces::Gates::default();
     let run = |call| executor::execute_local(&gate, &p.0, ".", call, true);
     let git = |args| run(call("git", args));
     let setup = run(call("run", json!({"command":
@@ -352,7 +382,26 @@ async fn workspace_reads_stay_responsive_during_a_shell_command() -> Result<()> 
         while !p.0.join("new-file").exists() {
             sleep(Duration::from_millis(10)).await;
         }
-        assert!(gate.try_lock().is_err());
+        // A shell in a different workspace must complete while the first
+        // command is still asleep, even though both calls use the same server.
+        let other = Project::new();
+        let shell = executor::execute_local(
+            &gate,
+            &other.0,
+            ".",
+            call(
+                "run",
+                json!({"command":"echo independent > result && grep independent result"}),
+            ),
+            true,
+        )
+        .await?;
+        assert!(!shell.error, "{}", shell.output);
+        assert!(shell.output.contains("independent"));
+        assert_eq!(
+            std::fs::read_to_string(other.0.join("result"))?,
+            "independent\n"
+        );
         for (name, args, expected) in [
             ("read_file", json!({"path":"tracked"}), "edited"),
             ("read_file", json!({"path":"."}), "new-file"),

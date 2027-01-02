@@ -400,6 +400,9 @@ impl LLMEngine {
             let num_nodes = econfig.num_nodes;
             let local_num_gpus = device_ids.len();
             let global_rank_offset = node_rank * local_num_gpus;
+            #[cfg(target_os = "linux")]
+            let ple_files =
+                crate::models::layers::qwen4::ple::shared::create(&config, local_num_gpus)?;
 
             #[cfg(feature = "nccl")]
             let nccl_id = if is_multi_node {
@@ -500,6 +503,11 @@ impl LLMEngine {
                     let mut econfig_rank = econfig.clone();
                     econfig_rank.device_ids = Some(vec![*dev_id]);
                     let init_msg = MessageType::Init(RunnerInitRequest {
+                        #[cfg(target_os = "linux")]
+                        ple_fds: ple_files
+                            .iter()
+                            .map(std::os::fd::AsRawFd::as_raw_fd)
+                            .collect(),
                         rank: global_rank,
                         dev_id: *dev_id,
                         num_shards: econfig.num_shards.unwrap_or(1),

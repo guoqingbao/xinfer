@@ -19,7 +19,8 @@
 //! ```
 //!
 //! The table is a pure row gather (never matmul), so it stays on host memory.
-//! By default, the compressed table is read into owned host buffers at startup. Set
+//! By default, the compressed table is preloaded at startup. Local Linux
+//! runners share one read-only RAM copy per layer. Set
 //! `XINFER_QWEN4_PLE_STORAGE=mmap` to keep it memory-mapped from the checkpoint
 //! shards instead. Eager prefill gathers rows during the forward pass. For decode
 //! graphs, row gathers are prepared on the host before replay and copied into
@@ -28,6 +29,8 @@
 
 #[cfg(feature = "metal")]
 use crate::models::layers::row_cache::PackedRows;
+#[cfg(target_os = "linux")]
+pub(crate) mod shared;
 use attention_rs::InputMetadata;
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Linear, Module};
@@ -232,6 +235,17 @@ enum PleShardData {
 }
 
 impl PleShardData {
+    fn preload_gguf(data: &[u8], _dense_id: usize) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        if let Some(file) = shared::open(_dense_id)? {
+            use std::io::Write;
+            return Ok(Self::Mmap(shared::preload(file, data.len(), |dst| {
+                dst.write_all(data)
+            })?));
+        }
+        Ok(Self::Ram(Arc::new(data.to_vec())))
+    }
+
     #[inline]
     fn as_slice(&self) -> &[u8] {
         match self {
@@ -271,6 +285,7 @@ impl PleTable {
         split_ngram_parts: usize,
         head_dim: usize,
         ram_backed: bool,
+        _dense_id: usize,
     ) -> Result<Self> {
         let shard_key_prefix = format!("{tensor_prefix}.shard_");
         let scale_key = format!("{tensor_prefix}.weight_scale");
@@ -279,6 +294,15 @@ impl PleTable {
         let mut table_dtype: Option<PleTableDtype> = None;
         let mut shard_rows = 0usize;
         let mut ram_bytes = 0usize;
+
+        #[cfg(target_os = "linux")]
+        let shared_file = if ram_backed {
+            shared::open(_dense_id)?
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let mut pending = Vec::new();
 
         for path in weight_files {
             let mut file = std::fs::File::open(path)
@@ -406,8 +430,13 @@ impl PleTable {
                 let (data, data_offset) = if let Some(mmap) = &mmap {
                     (PleShardData::Mmap(mmap.clone()), begin)
                 } else {
+                    ram_bytes += expected_bytes;
+                    #[cfg(target_os = "linux")]
+                    if shared_file.is_some() {
+                        pending.push((shard_idx, path, begin, expected_bytes, shape[0]));
+                        continue;
+                    }
                     let bytes = read_file_range(&mut file, begin, expected_bytes)?;
-                    ram_bytes += bytes.len();
                     (PleShardData::Ram(Arc::new(bytes)), 0)
                 };
                 shards[shard_idx] = Some(PleShard {
@@ -423,6 +452,38 @@ impl PleTable {
                 "No PLE ngram_embedding shards found (prefix {tensor_prefix})"
             ))
         })?;
+        #[cfg(target_os = "linux")]
+        if let Some(file) = shared_file {
+            // Define the shared layout by shard ID, independent of file enumeration.
+            pending.sort_unstable_by_key(|entry| entry.0);
+            if pending.len() != split_ngram_parts
+                || pending.iter().enumerate().any(|(i, s)| i != s.0)
+            {
+                candle_core::bail!("Missing or duplicate PLE shards");
+            }
+            let map = shared::preload(file, ram_bytes, |dst| {
+                for &(_, path, begin, len, _) in &pending {
+                    let mut source = std::fs::File::open(path)?;
+                    source.seek(SeekFrom::Start(begin as u64))?;
+                    if std::io::copy(&mut source.take(len as u64), dst)? != len as u64 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "Short PLE shard",
+                        ));
+                    }
+                }
+                Ok(())
+            })?;
+            let mut offset = 0;
+            for (idx, _, _, len, rows) in pending {
+                shards[idx] = Some(PleShard {
+                    data: PleShardData::Mmap(map.clone()),
+                    data_offset: offset,
+                    rows,
+                });
+                offset += len;
+            }
+        }
         let found = shards.iter().filter(|s| s.is_some()).count();
         if found != split_ngram_parts {
             candle_core::bail!(
@@ -745,7 +806,7 @@ impl Qwen4Ple {
         dtype: DType,
     ) -> Result<Self> {
         if let either::Either::Right(gguf) = &vb.0 {
-            return Self::from_gguf(gguf, ple, config, hc_count, dtype);
+            return Self::from_gguf(gguf, ple, config, hc_count, dtype, ple_dense_layer_id);
         }
         let device = vb.device();
         let hidden_size = config.hidden_size;
@@ -847,9 +908,7 @@ impl Qwen4Ple {
         })?;
         let ram_backed = Self::ram_backed(false)?;
         if ram_backed {
-            crate::log_info!(
-                "Loading Qwen4 PLE table into CPU RAM from safetensors; this checkpoint's FP8 table is about 20.5 GB"
-            );
+            crate::log_info!("Loading Qwen4 PLE table into CPU RAM from safetensors");
         }
         let table_load_start = std::time::Instant::now();
         let table = PleTable::scan(
@@ -858,6 +917,7 @@ impl Qwen4Ple {
             ple.split_ngram_parts,
             head_dim,
             ram_backed,
+            ple_dense_layer_id,
         )?;
         if ram_backed {
             crate::log_info!(
@@ -908,6 +968,7 @@ impl Qwen4Ple {
         config: &crate::utils::config::Config,
         hc_count: usize,
         dtype: DType,
+        dense_id: usize,
     ) -> Result<Self> {
         use candle_core::quantized::{gguf_file::Value, GgmlDType};
         let integers = |key: &str| -> Result<Vec<i64>> {
@@ -967,12 +1028,12 @@ impl Qwen4Ple {
                 "Preloading {:.2} GiB of {kind:?} Qwen4 GGUF PLE weights into CPU RAM",
                 len as f64 / (1u64 << 30) as f64
             );
-            let bytes = data.to_vec();
+            let bytes = PleShardData::preload_gguf(&data, dense_id)?;
             crate::log_info!(
                 "Qwen4 GGUF PLE table loaded in {:.1}s",
                 start.elapsed().as_secs_f64()
             );
-            (PleShardData::Ram(Arc::new(bytes)), len)
+            (bytes, len)
         } else {
             crate::log_info!(
                 "Qwen4 GGUF PLE: mapping {:.2} GiB of {kind:?} weights for on-demand row lookup",

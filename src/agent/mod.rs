@@ -118,7 +118,7 @@ struct Workspace {
     rec: metrics::Recorder,
     jobs: Mutex<HashMap<String, Job>>,
     sharing: AsyncMutex<Option<remote::Sharing>>,
-    gate: Arc<AsyncMutex<()>>,
+    gate: Arc<workspaces::Gates>,
 }
 pub struct Prepared {
     before: catalog::Snapshot,

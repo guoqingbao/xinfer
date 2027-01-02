@@ -6384,7 +6384,7 @@ dependencies = [
 
 [[package]]
 name = "xinfer"
-version = "0.14.12"
+version = "0.14.13"
 dependencies = [
  "ahash",
  "akin",

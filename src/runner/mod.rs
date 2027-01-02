@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct RunnerInitRequest {
+    #[cfg(target_os = "linux")]
+    pub ple_fds: Vec<std::os::fd::RawFd>,
     pub rank: usize,
     pub dev_id: usize,
     pub num_shards: usize,
@@ -612,6 +614,8 @@ pub fn run_runner_process(args: Vec<String>) -> anyhow::Result<()> {
     let runner = match msg {
         MessageType::Init(mut init_req) => {
             crate::log_info!("Received init request: {:?}", init_req);
+            #[cfg(target_os = "linux")]
+            crate::models::layers::qwen4::ple::shared::init(std::mem::take(&mut init_req.ple_fds))?;
             let device = new_device(init_req.dev_id)?;
 
             #[cfg(feature = "nccl")]

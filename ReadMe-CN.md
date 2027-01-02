@@ -637,7 +637,7 @@ xinfer --m Qwen/Qwen3.6-27B-FP8 --agent --enable-tool-grammar
 | `XINFER_V4_NGRAM_GPU_CACHE_MIB` | [Engram 显存缓存](docs/deepseek41.md#engram-cache)，单序列默认 `500` MiB。 |
 | `XINFER_V4_DEMAND_EXPERTS` | 设为 `1` 时，按需从磁盘读取未命中的 V4.1 专家权重。 |
 | `XINFER_SSE_BUFFER_SIZE=256` | 每个客户端连接的 SSE 流式缓冲区大小（默认：256）。对于慢速网络代理或高吞吐模型，可适当增大。 |
-| `XINFER_QWEN4_PLE_STORAGE=ram` | Qwen4 PLE 存储方式。默认 `ram` 会在启动时将 19.07 GiB FP8 表读入主机 RAM；设置为 `mmap` 可改用 safetensors 文件的按需映射读取。 |
+| `XINFER_QWEN4_PLE_STORAGE=ram` | Qwen4 和 Qwen3.8 Flash Next 默认将 PLE 权重预加载到主机内存。同一台 Linux 主机上的各个运行进程共享每层的一份只读副本。设为 `mmap` 可按需从 GGUF 或 safetensors 文件读取。 |
 | `SM90_LOWER_PRECISION_GDN_PREFILL=1` | 在 Hopper (SM90) GPU 上启用 FlashInfer SM90 持久化内核加速 GatedDeltaNet (GDN) 预填充。可为 Qwen3.5/3.6 等混合架构模型带来预填充加速，但精度略有损失。|
 
 **示例（Blackwell 高精度 NVFP4 解码）：**
