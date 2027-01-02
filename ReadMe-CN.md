@@ -190,6 +190,7 @@ XINFER_MOE_OFFLOAD=0.2 xinfer \
 * ✅ GLM4 MoE（4.6/4.7）
 * ✅ GLM4.7 Flash
 * ✅ GLM 5.2（DeepSeek V3.2 DSA 架构）
+* [GLM 5.3、5.3 Flash 和 5.4](docs/glm5.md)（实验性文本推理，支持 safetensors 和 GGUF）
 * ✅ DeepSeek V3/R1/V3.2
 * ✅ **[DeepSeek V4.1 Flash](docs/deepseek41.md)**（DSpark-3 推测解码、专家权重卸载、1 位和 2 位 GGUF）
 * ✅ Phi3 / Phi4（Phi-3、Phi-4、Phi-4-mini 等）

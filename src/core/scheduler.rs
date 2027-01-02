@@ -137,6 +137,13 @@ impl Scheduler {
             .effective_prefill_chunk_size()
             .div_ceil(econfig.block_size)
             .max(1);
+        let arch = config
+            .architectures
+            .as_ref()
+            .and_then(|v| v.first())
+            .map(String::as_str)
+            .unwrap_or_default();
+        let glm_state = crate::models::glm5::config::stateful(arch);
         Self {
             waiting: VecDeque::new(),
             running: Vec::new(),
@@ -148,14 +155,10 @@ impl Scheduler {
                 (econfig.cpu_mem_fold.unwrap_or(0.5f32) * econfig.num_blocks as f32) as usize,
                 econfig.block_size,
                 prefix_cache_cfg,
-                config
-                    .architectures
-                    .as_ref()
-                    .and_then(|arches| arches.first())
-                    .map(|arch| crate::utils::is_qwen3_hybrid_arch_name(arch))
-                    .unwrap_or(false),
+                crate::utils::is_qwen3_hybrid_arch_name(arch) || glm_state,
                 mamba_snapshot_default_stride_blocks,
-            ),
+            )
+            .with_prompt_checkpoint(glm_state),
             next_seq_id: 0,
             finished_cached_tokens: HashMap::new(),
             eos_token_id: match &config.eos_token_id {

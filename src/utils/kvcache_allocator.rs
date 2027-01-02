@@ -296,7 +296,7 @@ impl CutlassUsage {
 /// The runner, memory planner and Agent must agree on whether the FP8
 /// FlashInfer path is present in this binary. The build-time software FP8
 /// option cannot be inferred from the process environment or GPU name.
-#[cfg(feature = "flashinfer")]
+#[cfg(any(feature = "flashinfer", test))]
 fn uses_flashinfer(config: &Config, world: usize, cache: KvCacheDtype, is_mla: bool) -> bool {
     let arch = config
         .architectures
@@ -318,6 +318,9 @@ fn uses_flashinfer(config: &Config, world: usize, cache: KvCacheDtype, is_mla: b
                 | "HYV4FlashForCausalLM"
                 | "HYV4FlashForConditionalGeneration"
                 | "hy_v4_flash"
+                | "Glm5NextForConditionalGeneration"
+                | "GlmLoopForConditionalGeneration"
+                | "Glm5DsaForCausalLM"
         )
     {
         return false;
@@ -613,9 +616,11 @@ impl KVCacheAllocator {
             (0, 0)
         };
 
-        let (hybrid_mamba_slot_bytes, hybrid_num_gdn_layers) = if let Some(block_types) =
-            qwen3_hybrid_layer_types(config)
+        let (hybrid_mamba_slot_bytes, hybrid_num_gdn_layers) = if let Some((bytes, layers)) =
+            crate::models::glm5::config::slot_size(config)
         {
+            (Some(bytes), layers)
+        } else if let Some(block_types) = qwen3_hybrid_layer_types(config) {
             let num_gdn_layers = block_types
                 .iter()
                 .filter(|t| t.as_str() == "linear_attention")
@@ -709,7 +714,10 @@ impl KVCacheAllocator {
             econfig.kvcache_dtype
         };
 
-        let per_layer_cache_config = match crate::models::hy_v4_flash::cache_layout(config)
+        let per_layer_cache_config = match crate::models::glm5::config::cache_layout(config)
+            .ok()
+            .flatten()
+            .or_else(|| crate::models::hy_v4_flash::cache_layout(config))
             .or_else(|| gemma4_per_layer_cache_config(config))
         {
             Some(configs) if configs.len() == num_kv_layers => Some(configs),
@@ -1401,7 +1409,7 @@ impl KVCacheAllocator {
                     .architectures
                     .as_deref()
                     .and_then(ModelType::from_architectures),
-                Some(ModelType::HyV4Flash)
+                Some(ModelType::HyV4Flash | ModelType::Glm5Family)
             )
         {
             return ranges;
@@ -2532,6 +2540,28 @@ mod tests {
             );
             assert_eq!(before, allocated_backend_workspace());
         }
+    }
+
+    #[test]
+    fn glm5_and_hy4_keep_custom_cache_dispatch() {
+        let mut c: Config = serde_json::from_value(serde_json::json!({
+            "num_attention_heads":16,"num_key_value_heads":4,"max_position_embeddings":8192,
+            "hidden_size":2048,"num_hidden_layers":8,"rms_norm_eps":1e-6,"hidden_act":"silu"
+        }))
+        .unwrap();
+        for arch in [
+            "HYV4FlashForCausalLM",
+            "HYV4FlashForConditionalGeneration",
+            "hy_v4_flash",
+            "Glm5NextForConditionalGeneration",
+            "GlmLoopForConditionalGeneration",
+            "Glm5DsaForCausalLM",
+        ] {
+            c.architectures = Some(vec![arch.into()]);
+            assert!(!uses_flashinfer(&c, 2, KvCacheDtype::Auto, false), "{arch}");
+        }
+        c.architectures = Some(vec!["LlamaForCausalLM".into()]);
+        assert!(uses_flashinfer(&c, 2, KvCacheDtype::Auto, false));
     }
 
     #[test]

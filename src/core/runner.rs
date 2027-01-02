@@ -1,5 +1,6 @@
 use crate::models::gemma3::Gemma3ForConditionalGeneration;
 use crate::models::gemma4::Gemma4ForCausalLM;
+use crate::models::glm5::Glm5;
 use crate::models::hy_v4_flash::HyV4FlashForConditionalGeneration;
 use crate::models::muse_glimmer::MuseGlimmerForConditionalGeneration;
 use crate::models::neutrino2::Neutrino2;
@@ -193,6 +194,7 @@ pub enum Model {
     GLM5(Arc<DeepSeekForCausalLM>),
     Mistral3VL(Arc<Mistral3ForConditionalGeneration>),
     Gemma3(Arc<Gemma3ForConditionalGeneration>),
+    Glm5Family(Arc<Glm5>),
     HyV4Flash(Arc<HyV4FlashForConditionalGeneration>),
     MuseGlimmer(Arc<MuseGlimmerForConditionalGeneration>),
     Gemma4(Arc<Gemma4ForCausalLM>),
@@ -204,6 +206,7 @@ impl Model {
     pub(crate) fn uses_hybrid_mamba(&self) -> bool {
         match self {
             Model::Qwen3_5(_) | Model::Qwen3_5MoE(_) | Model::Qwen4(_) => true,
+            Model::Glm5Family(m) => m.stateful(),
             Model::Qwen3VL(m) => m.uses_hybrid_mamba_text_model(),
             _ => false,
         }
@@ -528,6 +531,7 @@ impl ModelRunner {
                 GLM5 => DeepSeekForCausalLM,
                 Mistral3VL => Mistral3ForConditionalGeneration,
                 Gemma3 => Gemma3ForConditionalGeneration,
+                Glm5Family => Glm5,
                 HyV4Flash => HyV4FlashForConditionalGeneration,
                 Neutrino2 => Neutrino2,
                 MuseGlimmer => MuseGlimmerForConditionalGeneration,
@@ -569,6 +573,7 @@ impl ModelRunner {
                 GLM5 => EmbedInputs,
                 Mistral3VL => NoneArg,
                 Gemma3 => NoneArg,
+                Glm5Family => NoneArg,
                 HyV4Flash => NoneArg,
                 Neutrino2 => EmbedInputs,
                 MuseGlimmer => NoneArg,
@@ -611,6 +616,7 @@ impl ModelRunner {
                         GLM5 => EmbedInputs,
                         Mistral3VL => NoneArg,
                         Gemma3 => NoneArg,
+                        Glm5Family => NoneArg,
                         HyV4Flash => NoneArg,
                         Neutrino2 => EmbedInputs,
                         MuseGlimmer => NoneArg,
@@ -759,6 +765,7 @@ impl ModelRunner {
             mamba_prefix_capacity = mamba_prefix_capacity.max(mamba_cache_capacity.max(1));
         }
         match &model {
+            Model::Glm5Family(m) => m.set_mamba_prefix_cache_capacity(mamba_prefix_capacity),
             Model::Qwen3_5(model) => {
                 model.preallocate_mamba_cache(mamba_cache_capacity)?;
                 model.set_mamba_prefix_cache_capacity(mamba_prefix_capacity);
@@ -1092,7 +1099,11 @@ impl ModelRunner {
 
     fn restore_mamba_prefix_states_for_prefill(&self, seqs: &[&Sequence]) -> Result<()> {
         match &self.model {
-            Model::Qwen3_5(_) | Model::Qwen3_5MoE(_) | Model::Qwen4(_) | Model::Qwen3VL(_) => {
+            Model::Glm5Family(_)
+            | Model::Qwen3_5(_)
+            | Model::Qwen3_5MoE(_)
+            | Model::Qwen4(_)
+            | Model::Qwen3VL(_) => {
                 for seq in seqs {
                     if seq.num_cached_tokens == 0 {
                         continue;
@@ -1126,6 +1137,7 @@ impl ModelRunner {
 
     fn restore_mamba_prefix_state(&self, seq_id: usize, hash: u64) -> Result<bool> {
         match &self.model {
+            Model::Glm5Family(model) => model.restore_mamba_prefix_state(seq_id, hash),
             Model::Qwen3_5(model) => model.restore_mamba_prefix_state(seq_id, hash),
             Model::Qwen3_5MoE(model) => model.restore_mamba_prefix_state(seq_id, hash),
             Model::Qwen4(model) => model.restore_mamba_prefix_state(seq_id, hash),
@@ -1141,6 +1153,7 @@ impl ModelRunner {
         preserve: bool,
     ) -> Result<bool> {
         match &self.model {
+            Model::Glm5Family(model) => model.capture_mamba_prefix_state(seq_id, hash, preserve),
             Model::Qwen3_5(model) => model.capture_mamba_prefix_state(seq_id, hash, preserve),
             Model::Qwen3_5MoE(model) => model.capture_mamba_prefix_state(seq_id, hash, preserve),
             Model::Qwen4(model) => model.capture_mamba_prefix_state(seq_id, hash, preserve),
@@ -1151,6 +1164,7 @@ impl ModelRunner {
 
     pub fn has_mamba_prefix_state(&self, hash: u64) -> Result<bool> {
         match &self.model {
+            Model::Glm5Family(model) => Ok(model.has_mamba_prefix_state(hash)),
             Model::Qwen3_5(model) => Ok(model.has_mamba_prefix_state(hash)),
             Model::Qwen3_5MoE(model) => Ok(model.has_mamba_prefix_state(hash)),
             Model::Qwen4(model) => Ok(model.has_mamba_prefix_state(hash)),
@@ -1161,6 +1175,7 @@ impl ModelRunner {
 
     pub fn remove_mamba_prefix_state(&self, hash: u64) -> Result<bool> {
         match &self.model {
+            Model::Glm5Family(model) => Ok(model.remove_mamba_prefix_state(hash)),
             Model::Qwen3_5(model) => Ok(model.remove_mamba_prefix_state(hash)),
             Model::Qwen3_5MoE(model) => Ok(model.remove_mamba_prefix_state(hash)),
             Model::Qwen4(model) => Ok(model.remove_mamba_prefix_state(hash)),
@@ -1447,6 +1462,7 @@ impl ModelRunner {
                     GLM5 => false,
                     Mistral3VL => images,
                     Gemma3 => images,
+                    Glm5Family => images,
                     HyV4Flash => images,
                     Neutrino2 => false,
                     MuseGlimmer => images,
@@ -1526,6 +1542,7 @@ impl ModelRunner {
                 Phi4 => false,
                 GLM4 => false,
                 Gemma3 => None,
+                Glm5Family => None,
                 HyV4Flash => None,
                 Neutrino2 => false,
                 MuseGlimmer => None,
@@ -1818,7 +1835,11 @@ impl ModelRunner {
         // Keep host block tables for models that address pages directly.
         let block_tables_host = matches!(
             self.model,
-            Model::DeepSeekV4(_) | Model::Qwen4(_) | Model::HyV4Flash(_) | Model::Neutrino2(_)
+            Model::DeepSeekV4(_)
+                | Model::Qwen4(_)
+                | Model::Glm5Family(_)
+                | Model::HyV4Flash(_)
+                | Model::Neutrino2(_)
         )
         .then(|| {
             seqs.iter()
@@ -1980,6 +2001,7 @@ impl ModelRunner {
                     self.model,
                     Model::DeepSeekV4(_)
                         | Model::Qwen4(_)
+                        | Model::Glm5Family(_)
                         | Model::HyV4Flash(_)
                         | Model::Neutrino2(_)
                 ))
@@ -2142,6 +2164,7 @@ impl ModelRunner {
             drafter.clear_seq_hidden(id);
         }
         match &self.model {
+            Model::Glm5Family(model) => model.release_sequence_state(id),
             Model::DeepSeekV4(model) => model.release_sequence_state(id),
             Model::Qwen3_5(model) => model.release_sequence_state(id),
             Model::Qwen3_5MoE(model) => model.release_sequence_state(id),
@@ -2170,6 +2193,7 @@ impl ModelRunner {
             Model::GLM5(model) => model.get_vocab_size(),
             Model::Mistral3VL(model) => model.get_vocab_size(),
             Model::Gemma3(model) => model.get_vocab_size(),
+            Model::Glm5Family(model) => model.get_vocab_size(),
             Model::HyV4Flash(model) => model.get_vocab_size(),
             Model::Neutrino2(model) => model.get_vocab_size(),
             Model::MuseGlimmer(model) => model.get_vocab_size(),

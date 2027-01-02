@@ -259,7 +259,9 @@ impl LLMEngine {
             "Only one architecture is supported at the moment!"
         );
         let arch = config.architectures.as_ref().unwrap()[0].clone();
-        if crate::utils::is_qwen3_hybrid_arch_name(arch.as_str()) {
+        if crate::utils::is_qwen3_hybrid_arch_name(arch.as_str())
+            || crate::models::glm5::config::stateful(arch.as_str())
+        {
             if let Some(p_cfg) = &econfig.pd_config {
                 let role = match p_cfg.role {
                     PdRole::Server => "pd-server",

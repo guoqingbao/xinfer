@@ -21,6 +21,25 @@ use either::Either;
 use std::rc::Rc;
 use std::sync::Arc;
 
+fn expert_activation(
+    gate_up: &Tensor,
+    width: usize,
+    act: &Activation,
+    limit: Option<f64>,
+) -> Result<Tensor> {
+    let Some(limit) = limit else {
+        return gated_activation(gate_up, width, act);
+    };
+    if gate_up.device().is_cuda() && gate_up.dtype() == DType::BF16 {
+        return attention_rs::moe_w2::moe_w2_swiglu_clamp_bf16(gate_up, width, limit as f32);
+    }
+    let gate = gate_up.narrow(D::Minus1, 0, width)?.minimum(limit)?;
+    let up = gate_up
+        .narrow(D::Minus1, width, width)?
+        .clamp(-limit, limit)?;
+    gate.silu()? * up
+}
+
 /// Apply gated activation on fused gate_up tensor.
 /// Uses optimized `silu_and_mul` kernel for SiLU activation, falls back to
 /// generic tensor operations for other activations (e.g., GeluPytorchTanh).
@@ -377,7 +396,7 @@ fn resolve_packed_down_layout(cfg: &Config) -> PackedDownLayout {
 #[allow(dead_code)]
 pub struct FusedMoe {
     gate: Linear,
-    swiglu_limit: Option<f64>,
+    pub(crate) swiglu_limit: Option<f64>,
     gate_up_w: Tensor,
     down_w: Tensor,
     w_size_n: usize,
@@ -601,7 +620,8 @@ This usually means packed down_proj / gate_up_proj layout was interpreted incorr
             cfg.quantization_config.is_none(),
             "Invalid quantization format!"
         );
-        let gate_dtype = if latent.is_some() || cfg.higher_precision_required() {
+        let gate_dtype = if latent.is_some() || cfg.higher_precision_required() || glm5_router(cfg)
+        {
             DType::F32
         } else {
             dtype
@@ -714,25 +734,7 @@ This usually means packed down_proj / gate_up_proj layout was interpreted incorr
             is_prefill,
         )?;
 
-        let down_inputs = if let Some(limit) = self.swiglu_limit {
-            if gate_up.device().is_cuda() && gate_up.dtype() == DType::BF16 {
-                attention_rs::moe_w2::moe_w2_swiglu_clamp_bf16(
-                    &gate_up,
-                    self.w_size_n,
-                    limit as f32,
-                )?
-            } else {
-                let gate = gate_up
-                    .narrow(D::Minus1, 0, self.w_size_n)?
-                    .minimum(limit)?;
-                let up = gate_up
-                    .narrow(D::Minus1, self.w_size_n, self.w_size_n)?
-                    .clamp(-limit, limit)?;
-                (gate.silu()? * up)?
-            }
-        } else {
-            gated_activation(&gate_up, self.w_size_n, &self.act)?
-        };
+        let down_inputs = expert_activation(&gate_up, self.w_size_n, &self.act, self.swiglu_limit)?;
 
         let mut ys = moe::moe_gemm(
             &down_inputs,
@@ -1143,6 +1145,7 @@ impl FusedMoeWNA16 {
 }
 
 pub struct FusedMoeGGUF {
+    pub(crate) swiglu_limit: Option<f64>,
     #[cfg(feature = "metal")]
     disk: Option<super::moe_offload::disk::Experts>,
     #[cfg(feature = "cuda")]
@@ -1580,6 +1583,7 @@ impl FusedMoeGGUF {
             gate_experts,
             up_experts,
             down_experts,
+            swiglu_limit: None,
             act: cfg.hidden_act,
             routing: MoeRouting::from_moe_cfg(moe_cfg, bias),
             all_reduce: AllReduce::new(comm),
@@ -1815,6 +1819,7 @@ impl FusedMoeGGUF {
             gate_experts,
             up_experts,
             down_experts,
+            swiglu_limit: None,
             act: cfg.hidden_act,
             routing: MoeRouting::from_moe_cfg(moe_cfg, bias),
             all_reduce: AllReduce::new(comm),
@@ -1907,7 +1912,11 @@ impl FusedMoeGGUF {
         let compute =
             |xs: &Tensor, topk_weights: Tensor, topk_ids: Tensor, k: usize| -> Result<Tensor> {
                 #[cfg(feature = "cuda")]
-                if !is_prefill && k == 8 && matches!(self.act, Activation::Silu) {
+                if self.swiglu_limit.is_none()
+                    && !is_prefill
+                    && k == 8
+                    && matches!(self.act, Activation::Silu)
+                {
                     if let Some(rows) = attention_rs::qwen4::try_gguf_experts(
                         xs,
                         &gate_w,
@@ -1960,6 +1969,11 @@ impl FusedMoeGGUF {
                     self.dtype,
                 )?;
 
+                let (gate, up) = if let Some(limit) = self.swiglu_limit {
+                    (gate.minimum(limit)?, up.clamp(-limit, limit)?)
+                } else {
+                    (gate, up)
+                };
                 #[cfg(feature = "cuda")]
                 let down_inputs = if is_prefill
                     && self.dtype == DType::BF16
@@ -2489,8 +2503,32 @@ impl FusedMoeISQ {
     }
 }
 
+fn glm5_router(cfg: &Config) -> bool {
+    use crate::utils::config::ModelType;
+    matches!(
+        cfg.architectures
+            .as_deref()
+            .and_then(ModelType::from_architectures),
+        Some(ModelType::Glm5Family)
+    )
+}
+
+pub(crate) fn ue8m0_scales(bytes: &Tensor) -> Result<Tensor> {
+    let table: Vec<f32> = (0..256)
+        .map(|b| match b {
+            0 => f32::from_bits(1 << 22),
+            255 => f32::NAN,
+            _ => f32::from_bits(b << 23),
+        })
+        .collect();
+    Tensor::from_vec(table, 256, bytes.device())?
+        .index_select(&bytes.to_dtype(DType::U32)?.flatten_all()?, 0)?
+        .reshape(bytes.shape())
+}
+
 #[allow(dead_code)]
 pub struct FusedMoeFp8 {
+    pub(crate) swiglu_limit: Option<f64>,
     gate: Linear,
     gate_up_experts: Tensor,
     gate_up_experts_scale: Tensor,
@@ -2562,7 +2600,7 @@ impl FusedMoeFp8 {
         #[cfg(feature = "cuda")]
         let experts_vb = host_vb.as_ref().unwrap_or(&experts_vb);
 
-        let gate_dtype = if cfg.higher_precision_required() {
+        let gate_dtype = if cfg.higher_precision_required() || glm5_router(cfg) {
             DType::F32
         } else {
             dtype
@@ -2766,6 +2804,16 @@ impl FusedMoeFp8 {
         };
         let gate_up_experts = Tensor::cat(&[&gate_experts, &up_experts], 1)?;
         let gate_up_experts_scale = Tensor::cat(&[&gate_experts_scale, &up_experts_scale], 1)?;
+        // MXFP8 stores biased exponents as bytes. The sharded loader
+        // converts them numerically to floats, while GEMM expects multipliers.
+        let (gate_up_experts_scale, down_experts_scale) = if quant_cfg.quant_method == "mxfp8" {
+            (
+                ue8m0_scales(&gate_up_experts_scale)?,
+                ue8m0_scales(&down_experts_scale)?,
+            )
+        } else {
+            (gate_up_experts_scale, down_experts_scale)
+        };
         let w_size_n = gate_up_experts.dim(1)? / 2;
         #[cfg(feature = "cuda")]
         let (offload, [gate_up_experts, gate_up_experts_scale, down_experts, down_experts_scale]) =
@@ -2789,6 +2837,7 @@ impl FusedMoeFp8 {
             down_experts,
             down_experts_scale,
             w_size_n,
+            swiglu_limit: None,
             act: cfg.hidden_act,
             routing: MoeRouting::from_moe_cfg(
                 moe_cfg,
@@ -2861,7 +2910,7 @@ impl FusedMoeFp8 {
             is_prefill,
         )?;
 
-        let down_inputs = gated_activation(&gate_up, self.w_size_n, &self.act)?;
+        let down_inputs = expert_activation(&gate_up, self.w_size_n, &self.act, self.swiglu_limit)?;
 
         let ys = moe_gemm_fp8(
             &down_inputs,

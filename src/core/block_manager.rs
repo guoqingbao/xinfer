@@ -49,12 +49,20 @@ pub struct BlockManager {
     runners: Arc<RwLock<RunnerType>>,
     prefix_cache: Option<PrefixCache>,
     mamba_prefix_enabled: bool,
+    checkpoint_prompt_tail: bool,
     mamba_snapshot_block_stride_blocks: usize,
     mamba_prefix_hashes_by_block: HashMap<usize, HashSet<u64>>,
     mamba_prefix_block_by_hash: HashMap<u64, usize>,
 }
 
 impl BlockManager {
+    // A recurrent decoder can reuse a partial final prompt only if its
+    // state was captured at the preceding complete page.
+    pub(crate) fn with_prompt_checkpoint(mut self, enabled: bool) -> Self {
+        self.checkpoint_prompt_tail = enabled;
+        self
+    }
+
     pub fn new(
         runners: Arc<RwLock<RunnerType>>,
         num_blocks: usize,
@@ -113,6 +121,7 @@ impl BlockManager {
             runners,
             prefix_cache,
             mamba_prefix_enabled,
+            checkpoint_prompt_tail: false,
             mamba_snapshot_block_stride_blocks,
             mamba_prefix_hashes_by_block: HashMap::new(),
             mamba_prefix_block_by_hash: HashMap::new(),
@@ -527,7 +536,7 @@ impl BlockManager {
         // matched pages have no state, repair the known junction first
         // instead of spending the only slot on a speculative continuation.
         let continuing = restored > 0 && restored >= raw.saturating_sub(restored);
-        if seq.sampling_params.mcp_mode == Some(true)
+        if (self.checkpoint_prompt_tail || seq.sampling_params.mcp_mode == Some(true))
             && seq.images.is_none()
             && seq.output_ids.is_empty()
             && tail > 0
@@ -1511,6 +1520,18 @@ mod tests {
         seq.sampling_params.lora_adapters.clear();
         pool.mamba_prefix_enabled = false;
         assert_eq!(pool.prefill_checkpoint(&seq, 64, 60, 129), None);
+    }
+
+    #[test]
+    fn prompt_checkpoint_is_opt_in_and_page_aligned() {
+        let mut pool = pool(6);
+        pool.mamba_prefix_enabled = true;
+        let seq = Sequence::new(vec![1; 15], 4, Default::default(), &None, -1);
+        assert_eq!(pool.prefill_checkpoint(&seq, 0, 0, 4), None);
+        let pool = pool.with_prompt_checkpoint(true);
+        assert_eq!(pool.prefill_checkpoint(&seq, 0, 0, 4), Some(12));
+        assert_eq!(pool.prefill_checkpoint(&seq, 3, 3, 4), None);
+        assert_eq!(pool.prefill_checkpoint(&seq, 0, 0, 2), None);
     }
 
     #[test]
