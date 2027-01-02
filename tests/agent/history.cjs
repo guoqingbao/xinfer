@@ -80,6 +80,7 @@ let state = {
   presets: { Engineer: 'Test' },
   executors: [{ id: 'remote', name: 'Test remote', addr: 'localhost:9900', write: false }],
 }
+let loading
 const serve = async (r) => {
   const req = r.request(),
     u = new URL(req.url()),
@@ -88,6 +89,8 @@ const serve = async (r) => {
   if (['/', '/app.css', '/app.js'].includes(url))
     return r.fulfill({ path: 'web/agent/' + (url === '/' ? 'index.html' : 'dist' + url) })
   const done = (json) => r.fulfill({ json })
+  if (loading && url === '/api/runtime') return r.fulfill({ status: 503, json: loading })
+  if (loading && url === '/api/state') return r.fulfill({ status: 503, body: 'Loading' })
   if (url === '/api/state') return done({ ...state, sessions })
   if (url === '/api/workspaces/browse') {
     const { path } = req.postDataJSON()
@@ -512,6 +515,22 @@ const serve = async (r) => {
     await p.locator('.modelEntry').first().waitFor()
     assert.equal(await p.locator('.modelEntry button').count(), 1)
     await p.getByText('62.0 GiB available after unload').waitFor()
+    library.engram_suggested_mib = 8192
+    library.dspark_tokens = 5
+    library.active_draft = 'DSpark.gguf'
+    await p.getByRole('button', { name: 'Rescan models' }).click()
+    await p.getByRole('button', { name: 'Load all into RAM' }).waitFor()
+    await p.getByText(/DSpark supports greedy decoding/).waitFor()
+    library.engram_preloaded_bytes = 103 * 2 ** 30
+    await p.getByRole('button', { name: 'Rescan models' }).click()
+    await p.getByText(/All Engram weights preloaded into RAM · 103.0 GiB/).waitFor()
+    assert.equal(await p.getByRole('button', { name: 'Load all into RAM' }).count(), 0)
+    await p.getByRole('button', { name: /Switch to on-demand cache/ }).click()
+    await p.getByRole('button', { name: 'Cancel' }).click()
+    delete library.engram_preloaded_bytes
+    delete library.engram_suggested_mib
+    delete library.dspark_tokens
+    delete library.active_draft
     library.metal = true
     await p.getByRole('button', { name: 'Rescan models' }).click()
     await p.getByText('Metal memory budget').waitFor()
@@ -538,7 +557,20 @@ const serve = async (r) => {
     assert.deepEqual(changes, [
       { action: 'switch', model: 'a', devices: [0], instance: 'test-server', confirmed: true },
     ])
-    console.log('Model library, eligibility and confirmation checks OK')
+    loading = { loaded: 20, total: 40 }
+    const progress = p.locator('.loadingProgress')
+    await progress.getByText('Loading model layers').waitFor()
+    loading = { loaded: 40, total: 40, engram: { loaded: 2 ** 30, total: 4 * 2 ** 30 } }
+    await progress.getByText('Loading Engram into RAM').waitFor()
+    assert.match(await progress.innerText(), /1.0 GiB \/ 4.0 GiB · 25.0%/)
+    assert.equal(await progress.locator('progress').evaluate((bar) => bar.position), 0.25)
+    loading.engram.loaded *= 3
+    await progress.getByText(/75.0%/).waitFor()
+    state.instance = 'after-switch'
+    loading = null
+    await progress.waitFor({ state: 'detached' })
+    await p.locator('.modelServer [role=status]').waitFor({ state: 'detached' })
+    console.log('Model library, switch progress and reconnect checks OK')
     await p.getByText('Statistics', { exact: true }).first().click()
     const midnight = p.locator('.traffic .plot text').filter({ hasText: /^00:00$/ })
     await midnight.waitFor()

@@ -1132,7 +1132,7 @@ impl ModelType {
 }
 
 #[cfg_attr(feature = "python", pyclass)]
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GenerationConfig {
     /// Randomness of sampling.
     /// rec. default = 1

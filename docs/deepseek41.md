@@ -125,9 +125,11 @@ Percentages in parentheses show the change in xInfer throughput relative to Stra
 
 On CUDA with `--max-num-seqs 1` (the default), xInfer reserves **500 MiB of VRAM** for Engram within the model budget, including on 80 GB GPUs. To use 1 GiB, set `export XINFER_V4_NGRAM_GPU_CACHE_MIB=1024` before launch. Set it to `0` to disable the GPU cache or unset it to restore the default. Restart to apply changes. Larger values leave less VRAM for experts and KV. Multi-sequence configurations use the host cache only.
 
-`--ngram-cache-mib` sets the total **host RAM** budget for Engram per runner. When you omit the option, interactive launches offer a choice between caching rows with 20% of available RAM and loading all weights at startup. Unattended launches use the suggested budget. On Linux, a smaller cgroup memory limit also bounds the estimate. A budget at least as large as the packed codes and scales loads all weights into RAM. In the agent, change this under **Settings → Inference server → Engram host memory** and confirm the restart.
+`--ngram-cache-mib` sets one **host RAM** budget for Engram. xInfer splits this budget between the two Engram layers. Each runner caches only the layers it owns. When you omit the option, interactive launches offer a choice between caching rows with 20% of available RAM and loading all weights at startup. Unattended launches use the suggested budget. On Linux, a smaller cgroup memory limit also bounds the estimate. A budget at least as large as the packed codes and scales loads all weights into RAM. In the agent, change this under **Settings → Inference server → Engram host memory** and confirm the restart.
 
-With the 8 GiB example, xInfer reads GGUF rows as prompts need them. A cold prompt may spend most of prefill waiting for storage, especially over a network. Use local SSD storage when possible. No manual warmup or file copying is required.
+The cache stores each row at its packed width, including separate scales when present. The current GGUF layouts use 144 bytes per IQ4_NL row and 272 bytes per Q8_0 row. Original FP8 rows use 256 bytes of codes and 8 bytes of scales. The budget also covers the cache index and allocation overhead.
+
+During prefill, xInfer looks ahead within the current prompt chunk. It queues layer 1 before layer 14, reads each missing row once per window in file order, and restores the original token and head order before use. The next window can load while the GPU processes the current one. Reuse within a window counts toward CPU hits even when the persistent row cache is disabled. A cold prompt can still spend most of its time waiting on network storage. Use local SSD storage when possible.
 
 The cache persists across requests until the runner exits. Repeated words and phrases can reuse rows even when the full prompt prefix changes. A larger cache retains more rows between turns, reducing evictions and repeat reads. It cannot eliminate the first read of unseen rows unless the entire table fits.
 
@@ -142,7 +144,7 @@ The cache persists across requests until the runner exits. Repeated words and ph
 | `196608` | Preload all original FP8 Engram weights (192 GiB budget). |
 | `204800` | Preload all Q8_0 Engram weights (200 GiB budget). |
 
-Full preload moves the storage wait to startup. Reserve enough RAM for expert weights and the OS before choosing it.
+Full preload moves the storage wait to startup. Reserve enough RAM for expert weights and the OS before choosing it. During a preload, the terminal reports the amount copied to RAM every five seconds and at completion. The agent startup page and reconnecting workspace show a separate Engram progress bar with the amount copied and percentage complete. After every Engram table is resident, **Settings** shows the total preloaded size and offers a switch back to on-demand caching. Preloading only the FP8 scales does not count as a full preload.
 
 Check the CLI logs or the agent’s **Logs → N-gram** and session status for misses, evictions and wait time. High misses with few evictions usually mean cold reads. Frequent evictions and long waits on later turns suggest trying a larger cache. Engram, expert weights and KV prefixes have separate caches.
 
@@ -174,7 +176,9 @@ xInfer reads the checkpoint depth and splits the backbone at layers that recompu
 
 Ranks use the smallest context and batch limits reported by any device. `XINFER_V4_VRAM_MIB` applies to each GPU separately. Leave room for CUDA and NCCL outside that model budget. The Engram cache budget is divided between the two tables when different ranks own them.
 
-Set `--draft-model` to enable up to five proposals per step. Override with `--num-speculative-tokens 1` through `5`. Use greedy sampling (`--temperature 0` in the request or CLI). Concurrent active sequences, constrained generation, nonzero frequency or presence penalties and stochastic sampling use ordinary decoding. To disable DSpark, omit both draft options.
+Set `--draft-model` to enable up to five proposals per step. Override with `--num-speculative-tokens 1` through `5`. DSpark uses the same sampling settings as ordinary decoding. xInfer reads the checkpoint generation config or GGUF `general.sampling.temp`, `general.sampling.top_p` and `general.sampling.top_k`. Missing settings default to [DeepSeek’s recommendation](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) of temperature 1.0 and top-p 1.0 with no top-k cutoff. CLI options override model settings and request parameters override the CLI. Use temperature 0 for greedy decoding.
+
+xInfer samples the target distribution at each proposed position. It commits matching drafts up to the first mismatch and emits the target token there. When all drafts match, it emits one additional target token. Higher temperatures can reduce draft acceptance. Concurrent active sequences, constrained generation and nonzero frequency or presence penalties use ordinary decoding. To disable DSpark, omit both draft options.
 
 ## Official model
 

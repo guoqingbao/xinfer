@@ -76,6 +76,8 @@ import {
   base,
   num,
   short,
+  size,
+  pct,
 } from './lib'
 import { Inspector, Review, KV } from './inspector'
 import { Logs } from './activity'
@@ -113,6 +115,41 @@ function App() {
     </Language.Provider>
   )
 }
+// The startup router deliberately returns 503 until inference is ready.
+// Its public runtime response contains only aggregate progress counters.
+function LoadingProgress() {
+  const t = useT()
+  const [status, setStatus] = useState(null)
+  usePoll(async (stale) => {
+    const response = await fetch('/api/runtime', {
+      cache: 'no-store',
+      headers: { Authorization: 'Bearer ' + sessionStorage.getItem('access') },
+    })
+    const value = response.status === 503 ? await response.json() : null
+    if (!stale()) setStatus(value)
+  }, 1000)
+  const { loaded, total } = status?.engram ?? status ?? {}
+  if (!(total > 0)) return null
+  const complete = loaded >= total
+  const label = complete
+    ? t('Starting the inference API', '正在启动推理服务')
+    : status.engram
+      ? t('Loading Engram into RAM', '正在将 Engram 载入内存')
+      : t('Loading model layers', '正在加载模型层')
+  return (
+    <section className="loadingProgress" role="status">
+      <div>
+        <strong>{label}</strong>
+        {!complete && <span>
+          {status.engram ? (loaded ? size(loaded) : '0 GiB') + ' / ' + size(total) : loaded + ' / ' + total}
+          {' · '}{pct(loaded, total)}
+        </span>}
+      </div>
+      <progress aria-label={label} value={complete ? undefined : loaded} max={total} />
+    </section>
+  )
+}
+
 function Home(prefs) {
   const t = useT()
   const [db, setDb] = useState(null),
@@ -234,7 +271,7 @@ function Home(prefs) {
             <button className="primary full">{t('Open workspace', '打开工作区')}</button>
           </form>
         ) : offline ? (
-          t('Reconnecting…', '正在重新连接…')
+          <>{t('Reconnecting…', '正在重新连接…')}<LoadingProgress /></>
         ) : (
           <LoaderCircle className="spin" />
         )}
@@ -327,6 +364,7 @@ function Home(prefs) {
             <i className={offline ? 'offline' : 'live'} />
           </button>
         </header>
+        {offline && <LoadingProgress />}
         {page === 'agent' && (
           <Agent
             key={(session?.id || 'new') + generation}

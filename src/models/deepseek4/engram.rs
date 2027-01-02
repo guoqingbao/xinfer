@@ -1,12 +1,14 @@
 use super::V;
 use crate::core::CacheStatus;
+use crate::models::layers::row_cache::Counts;
+use crate::utils::progress::EngramLoad;
 use anyhow::{ensure, Context, Result};
 use attention_rs::deepseek_v4::decoder::{EngramKey, EngramPacket, EngramRows};
 use attention_rs::deepseek_v4::decoder::{Raw, Weights};
 use candle_core::quantized::gguf_file::Value;
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use std::{
@@ -98,72 +100,83 @@ pub(super) fn array(w: &Weights, key: &str) -> Result<Vec<u64>> {
         .collect()
 }
 
-// The cache owns the packed bytes, including the separate FP8 scales.
-// Each layer has a separate key space. Sets grow lazily, and a cold read
-// locks only its own four-way set, coalescing concurrent misses.
-type Row = [u8; 272];
-use crate::models::layers::row_cache::{Counts, WAYS};
-type RowCache = crate::models::layers::row_cache::RowCache<272>;
+// Storage width follows the checkpoint. Padding is only needed at the
+// decoder boundary, whose packet layout is defined by attention.rs.
+const HEADS: usize = 24;
+const ROW_BYTES: usize = std::mem::size_of::<EngramPacket>() / HEADS;
+type Row = [u8; ROW_BYTES];
+type RowCache = crate::models::layers::row_cache::RowCache<ROW_BYTES>;
 
 struct Table {
     codes: Raw,
     scales: Option<Raw>,
     stride: usize,
+    scale_stride: usize,
     cache: RowCache,
 }
 impl Table {
+    fn new(codes: Raw, scales: Option<Raw>, rows: usize) -> Result<Self> {
+        let code_bytes = codes.range.len();
+        let scale_bytes = scales.as_ref().map_or(0, |s| s.range.len());
+        ensure!(
+            rows > 0 && code_bytes >= rows && code_bytes % rows == 0 && scale_bytes % rows == 0,
+            "invalid Engram row layout"
+        );
+        let stride = code_bytes / rows;
+        let scale_stride = scale_bytes / rows;
+        ensure!(
+            stride + scale_stride <= ROW_BYTES,
+            "Engram row exceeds decoder packet width"
+        );
+        Ok(Self {
+            codes,
+            scales,
+            stride,
+            scale_stride,
+            cache: RowCache::new(0)?,
+        })
+    }
+
+    fn set_budget(&mut self, bytes: usize) -> Result<()> {
+        self.cache = RowCache::packed(bytes, self.stride + self.scale_stride)?;
+        Ok(())
+    }
+
     fn raw_row(&self, r: usize) -> Row {
-        let mut buf = [0; 272];
+        let mut buf = [0; ROW_BYTES];
         let start = r * self.stride;
         buf[..self.stride].copy_from_slice(&self.codes.bytes()[start..start + self.stride]);
         if let Some(scales) = &self.scales {
-            buf[256..264].copy_from_slice(&scales.bytes()[r * 8..r * 8 + 8]);
+            let start = r * self.scale_stride;
+            buf[self.stride..self.stride + self.scale_stride]
+                .copy_from_slice(&scales.bytes()[start..start + self.scale_stride]);
         }
         buf
     }
 
-    fn read(&self, r: usize, counts: &Counts) -> Row {
+    fn read(&self, r: u32, counts: &Counts) -> Row {
         self.cache
-            .read_counted(r as u32, counts, || self.raw_row(r))
+            .read_counted(r, counts, || self.raw_row(r as usize))
     }
+}
 
-    // A prompt packet uses 24 independent, often distant file pages. Schedule
-    // cold pages before waiting on the first fault. The hint can fail without
-    // affecting the ordinary mmap read or the cache's duplicate-miss guard.
-    fn packet(&self, rows: [usize; 24], counts: &Counts) -> Box<EngramPacket> {
-        #[cfg(target_os = "linux")]
-        {
-            let mut out = Box::new([[0; 272]; 24]);
-            let mut pending = 0u32;
-            for (i, &r) in rows.iter().enumerate() {
-                if let Some(row) = self.cache.try_read(r as u32) {
-                    out[i] = row;
-                } else {
-                    pending |= 1 << i;
-                    let offset = self.codes.range.start + r * self.stride;
-                    let _ = self.codes.data.advise_range(
-                        memmap2::Advice::WillNeed,
-                        offset,
-                        self.stride,
-                    );
-                }
-            }
-            counts
-                .hits
-                .fetch_add(24 - u64::from(pending.count_ones()), Relaxed);
-            while pending != 0 {
-                let i = pending.trailing_zeros() as usize;
-                pending &= pending - 1;
-                out[i] = self.read(rows[i], counts);
-            }
-            out
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Box::new(rows.map(|r| self.read(r, counts)))
+// One writer per unique row, potentially many destinations. Send a packet
+// as soon as all of its heads are ready, independently of later layers.
+struct Packet {
+    rows: Option<Box<EngramPacket>>,
+    left: usize,
+    tx: std::sync::mpsc::Sender<Box<EngramPacket>>,
+}
+impl Packet {
+    fn fill(&mut self, head: usize, row: Row) {
+        self.rows.as_mut().unwrap()[head] = row;
+        self.left -= 1;
+        if self.left == 0 {
+            let _ = self.tx.send(self.rows.take().unwrap());
         }
     }
 }
+
 #[derive(Default)]
 struct Track {
     counts: Arc<Counts>,
@@ -212,7 +225,7 @@ impl Monitor {
         let hits = t.counts.hits.load(Relaxed);
         let gpu_hits = t.counts.gpu.load(Relaxed);
         let evictions = t.counts.evictions.load(Relaxed);
-        let capacity = e.tables.iter().map(|t| (t.cache.capacity()) as u64).sum();
+        let capacity = e.tables.iter().map(|t| t.cache.capacity() as u64).sum();
         let used = e.tables.iter().map(|t| t.cache.used.load(Relaxed)).sum();
         let wait_ms = t.wait.as_millis() as u64;
         if log {
@@ -281,10 +294,10 @@ pub(super) struct Engram {
     resident: bool,
     preload_bytes: usize,
 }
-fn hashes(ids: &[u64], sizes: &[u64; 48], li: usize, tokens: &[u32]) -> [usize; 24] {
+fn hashes(ids: &[u64], sizes: &[u64; 48], li: usize, tokens: &[u32]) -> [usize; HEADS] {
     let mut h = 0;
     let mut offset = 0;
-    let mut rows = [0; 24];
+    let mut rows = [0; HEADS];
     for j in 0..4 {
         let token = tokens.iter().rev().nth(j).copied().unwrap_or(2);
         h ^= ids[token as usize] * MULT[li][j];
@@ -293,7 +306,7 @@ fn hashes(ids: &[u64], sizes: &[u64; 48], li: usize, tokens: &[u32]) -> [usize; 
         }
         for a in 0..8 {
             let col = (j - 1) * 8 + a;
-            let m = sizes[li * 24 + col];
+            let m = sizes[li * HEADS + col];
             rows[col] = (offset + h % m) as usize;
             offset += m;
         }
@@ -314,12 +327,15 @@ fn cache_plan(codes: usize, scales: usize, budget: Option<usize>) -> (usize, usi
     }
 }
 
-fn resident_copy(src: &[u8]) -> Result<memmap2::Mmap> {
+fn resident_copy(src: &[u8], report: impl Fn(usize) + Sync) -> Result<memmap2::Mmap> {
     let mut dst = memmap2::MmapMut::map_anon(src.len())?;
     const CHUNK: usize = 32 * MIB;
     dst.par_chunks_mut(CHUNK)
         .zip(src.par_chunks(CHUNK))
-        .for_each(|(d, s)| d.copy_from_slice(s));
+        .for_each(|(d, s)| {
+            d.copy_from_slice(s);
+            report(s.len());
+        });
     Ok(dst.make_read_only()?)
 }
 
@@ -351,19 +367,13 @@ impl Engram {
                 continue;
             }
             let table = if let Some(codes) = w.packed_table(i, ROWS[li])? {
-                Table {
-                    cache: RowCache::new(0)?,
-                    stride: codes.bytes().len() / ROWS[li],
-                    codes,
-                    scales: None,
-                }
+                Table::new(codes, None, ROWS[li])?
             } else {
-                Table {
-                    codes: w.table(i, ROWS[li], false)?,
-                    scales: Some(w.table(i, ROWS[li], true)?),
-                    cache: RowCache::new(0)?,
-                    stride: 256,
-                }
+                Table::new(
+                    w.table(i, ROWS[li], false)?,
+                    Some(w.table(i, ROWS[li], true)?),
+                    ROWS[li],
+                )?
             };
             tables.push(table);
         }
@@ -382,12 +392,12 @@ impl Engram {
             for table in &mut tables {
                 #[cfg(target_os = "linux")]
                 table.codes.data.advise(memmap2::Advice::Random)?;
-                table.cache = RowCache::new(per_table)?;
+                table.set_budget(per_table)?;
             }
             eprintln!(
-                "Engram CPU row cache: {} MiB total, {} rows per table, allocated on demand",
+                "Engram CPU row cache: {} MiB total, {} rows, allocated on demand",
                 row_budget / MIB,
-                per_table / RowCache::COST * WAYS
+                tables.iter().map(|t| t.cache.capacity()).sum::<usize>()
             );
         }
         Ok(Self {
@@ -402,8 +412,15 @@ impl Engram {
     }
     /// Optional for network mounts: faulting isolated pages of both the
     /// codes and scales can dominate decode time. Copy once per process.
-    pub fn preload(&mut self) -> Result<()> {
+    pub fn preload(&mut self, rank: usize, progress: impl Fn(EngramLoad) + Sync) -> Result<()> {
         let bytes = self.preload_bytes;
+        // Include ranks with a zero copy budget when determining full residency.
+        let load = EngramLoad {
+            copied: 0,
+            total: bytes,
+            full: self.resident,
+        };
+        progress(load);
         if bytes == 0 {
             return Ok(());
         }
@@ -414,7 +431,32 @@ impl Engram {
         );
         eprintln!("Preloading {} MiB of Engram data", bytes / MIB);
         let start = std::time::Instant::now();
-        let mut copied = 0;
+        let state = Mutex::new((0usize, start, start));
+        // Rayon finishes chunks out of order. Count completed bytes, never
+        // offsets. Throttle IPC and terminal output independently.
+        let report = |chunk: usize| {
+            let mut state = state.lock();
+            let (copied, last_update, last_log) = &mut *state;
+            *copied += chunk;
+            let now = Instant::now();
+            if *copied == bytes || now.duration_since(*last_update) >= Duration::from_millis(500) {
+                progress(EngramLoad {
+                    copied: *copied,
+                    ..load
+                });
+                *last_update = now;
+            }
+            if *copied == bytes || now.duration_since(*last_log) >= Duration::from_secs(5) {
+                eprintln!(
+                    "Rank {rank} Engram in RAM: {:.1} / {:.1} GiB ({:.1}%) in {:.1}s",
+                    *copied as f64 / (1u64 << 30) as f64,
+                    bytes as f64 / (1u64 << 30) as f64,
+                    100. * *copied as f64 / bytes as f64,
+                    now.duration_since(start).as_secs_f32()
+                );
+                *last_log = now;
+            }
+        };
         for table in &mut self.tables {
             let t = Arc::get_mut(table).context("Engram lookup already running")?;
             for r in self
@@ -432,15 +474,8 @@ impl Engram {
                     r.data.advise(memmap2::Advice::Normal)?;
                 }
                 // Contiguous ranges avoid small random requests on NFS.
-                r.data = Arc::new(self.pool.install(|| resident_copy(r.bytes()))?);
+                r.data = Arc::new(self.pool.install(|| resident_copy(r.bytes(), &report))?);
                 r.range = 0..len;
-                copied += len;
-                eprintln!(
-                    "Engram in RAM: {} / {} MiB in {:.1}s",
-                    copied / MIB,
-                    bytes / MIB,
-                    start.elapsed().as_secs_f32()
-                );
             }
             #[cfg(target_os = "linux")]
             if !self.resident {
@@ -457,83 +492,122 @@ impl Engram {
             )
         })
     }
+
     pub fn request(
         &self,
-        tokens: &[u32],
-        short: bool,
+        tokens: &[u32; 4],
         counts: &Arc<Counts>,
         cached: impl Fn(EngramKey) -> Option<EngramRows>,
     ) -> Pending {
-        self.tables
+        self.window(std::slice::from_ref(tokens), counts, cached)
+            .pop()
+            .unwrap()
+    }
+
+    // Issue the entire first layer before the next. Only IDs are needed, so
+    // the next window can be in flight while the decoder consumes this one.
+    pub fn window(
+        &self,
+        histories: &[[u32; 4]],
+        counts: &Arc<Counts>,
+        cached: impl Fn(EngramKey) -> Option<EngramRows>,
+    ) -> Vec<Pending> {
+        let mut result: Vec<_> = histories
             .iter()
-            .enumerate()
-            .map(|(li, table)| {
-                let li = self.first_table + li;
+            .map(|_| Vec::with_capacity(self.tables.len()))
+            .collect();
+        for (li, table) in self.tables.iter().enumerate() {
+            let li = self.first_table + li;
+            let mut misses = Vec::new();
+            let mut packets = Vec::new();
+            for (tokens, pending) in histories.iter().zip(&mut result) {
                 let mut key = [li as u32; 5];
-                for j in 0..4 {
-                    key[j + 1] =
-                        self.ids[tokens.iter().rev().nth(j).copied().unwrap_or(2) as usize] as u32;
+                for (dst, &id) in key[1..].iter_mut().zip(tokens.iter().rev()) {
+                    *dst = self.ids[id as usize] as u32;
                 }
                 if let Some(packet) = cached(key) {
-                    counts.gpu.fetch_add(24, Relaxed);
-                    return Lookup::Ready(Some(packet));
+                    counts.gpu.fetch_add(HEADS as u64, Relaxed);
+                    pending.push(Lookup::Ready(Some(packet)));
+                    continue;
                 }
                 let rows = hashes(&self.ids, &self.sizes, li, tokens);
                 if self.resident {
-                    return Lookup::Ready(Some(EngramRows::Host(
+                    pending.push(Lookup::Ready(Some(EngramRows::Host(
                         key,
                         Box::new(rows.map(|r| table.raw_row(r))),
-                    )));
+                    ))));
+                    continue;
                 }
-                if !short || table.cache.capacity() == 0 {
-                    // Prompt tokens already keep the reader pool busy. Avoid
-                    // spawning a separate job for every row of a long prompt.
-                    let (tx, rx) = channel();
-                    let table = table.clone();
-                    let counts = counts.clone();
-                    self.pool.spawn_fifo(move || {
-                        let _ = tx.send(table.packet(rows, &counts));
-                    });
-                    return Lookup::Reading(key, rx);
-                }
-                // Never wait for I/O on the engine thread. Submit independent
-                // cold reads immediately and restore the original head order.
-                let mut out = Box::new([[0; 272]; 24]);
-                let mut pending = 0u32;
-                for (i, &r) in rows.iter().enumerate() {
-                    if let Some(v) = table.cache.try_read(r as u32) {
-                        out[i] = v;
+                let mut out = Box::new([[0; ROW_BYTES]; HEADS]);
+                let start = misses.len();
+                for (head, &row) in rows.iter().enumerate() {
+                    if let Some(hit) = table.cache.try_read(row as u32) {
+                        out[head] = hit;
                     } else {
-                        pending |= 1 << i;
+                        misses.push((row as u32, packets.len() * HEADS + head));
                     }
                 }
-                counts
-                    .hits
-                    .fetch_add(24 - u64::from(pending.count_ones()), Relaxed);
-                if pending == 0 {
-                    return Lookup::Ready(Some(EngramRows::Host(key, out)));
+                let left = misses.len() - start;
+                counts.hits.fetch_add((HEADS - left) as u64, Relaxed);
+                if left == 0 {
+                    pending.push(Lookup::Ready(Some(EngramRows::Host(key, out))));
+                } else {
+                    let (tx, rx) = channel();
+                    packets.push(Mutex::new(Packet {
+                        rows: Some(out),
+                        left,
+                        tx,
+                    }));
+                    pending.push(Lookup::Reading(key, rx));
                 }
-                let (tx, rx) = channel();
-                let group = Arc::new(Mutex::new((Some(out), pending.count_ones())));
-                while pending != 0 {
-                    let i = pending.trailing_zeros() as usize;
-                    pending &= pending - 1;
-                    let (group, table, tx) = (group.clone(), table.clone(), tx.clone());
-                    let r = rows[i];
-                    let counts = counts.clone();
-                    self.pool.spawn_fifo(move || {
-                        let row = table.read(r, &counts);
-                        let mut lock = group.lock();
-                        lock.0.as_mut().unwrap()[i] = row;
-                        lock.1 -= 1;
-                        if lock.1 == 0 {
-                            let _ = tx.send(lock.0.take().unwrap());
-                        }
-                    });
+            }
+            if !misses.is_empty() {
+                self.submit(table, counts, misses, packets);
+            }
+        }
+        result
+    }
+
+    fn submit(
+        &self,
+        table: &Arc<Table>,
+        counts: &Arc<Counts>,
+        mut misses: Vec<(u32, usize)>,
+        packets: Vec<Mutex<Packet>>,
+    ) {
+        // Sorted row IDs follow the file layout. Workers claim successive
+        // reads as they finish, so work stealing cannot scatter the I/O.
+        misses.sort_unstable_by_key(|v| v.0);
+        let workers = self.pool.current_num_threads().min(misses.len());
+        let jobs = Arc::new((AtomicUsize::new(0), misses, packets));
+        for _ in 0..workers {
+            let (table, counts, jobs) = (table.clone(), counts.clone(), jobs.clone());
+            self.pool.spawn_fifo(move || {
+                let (next, misses, packets) = &*jobs;
+                loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    let Some(&(id, _)) = misses.get(i) else { break };
+                    // Only the first occurrence reads the row and scatters it
+                    // to all matching heads, even with the host cache disabled.
+                    if i > 0 && misses[i - 1].0 == id {
+                        continue;
+                    }
+                    let row = table.read(id, &counts);
+                    let mut end = i + 1;
+                    while end < misses.len() && misses[end].0 == id {
+                        end += 1;
+                    }
+                    if end > i + 1 {
+                        let reused = (end - i - 1) as u64;
+                        counts.hits.fetch_add(reused, Relaxed);
+                        table.cache.hits.fetch_add(reused, Relaxed);
+                    }
+                    for &(_, dst) in &misses[i..end] {
+                        packets[dst / HEADS].lock().fill(dst % HEADS, row);
+                    }
                 }
-                Lookup::Reading(key, rx)
-            })
-            .collect()
+            });
+        }
     }
 }
 #[cfg(test)]
@@ -583,16 +657,16 @@ mod tests {
             vec![n, 8],
             "F8_E8M0",
         )?;
-        for resident in [false, true] {
-            let mut table = Table {
-                codes: w.table(1, n, false)?,
-                scales: Some(w.table(1, n, true)?),
-                cache: RowCache::new(if resident { 0 } else { MIB })?,
-                stride: 256,
-            };
-            let scale = table.scales.as_mut().unwrap();
-            scale.data = Arc::new(resident_copy(scale.bytes())?);
-            scale.range = 0..8 * n;
+        for (resident, preload_scales) in [(false, false), (false, true), (true, true)] {
+            let mut table = Table::new(w.table(1, n, false)?, Some(w.table(1, n, true)?), n)?;
+            if !resident {
+                table.set_budget(MIB)?;
+            }
+            if preload_scales {
+                let scale = table.scales.as_mut().unwrap();
+                scale.data = Arc::new(resident_copy(scale.bytes(), |_| {})?);
+                scale.range = 0..8 * n;
+            }
             let engram = Engram {
                 first_table: 0,
                 tables: vec![Arc::new(table)],
@@ -604,15 +678,20 @@ mod tests {
             };
             let mut monitor = Monitor::default();
             let counts = monitor.begin(7, true);
-            for short in [true, false, true] {
-                let mut lookup = engram.request(&[1], short, &counts, |_| None);
-                let EngramRows::Host(_, rows) = monitor.take(&engram, 7, true, &mut lookup[0])?
+            let mut window = engram.window(&[[2, 2, 2, 1]; 2], &counts, |_| None);
+            for i in 0..3 {
+                if i == 2 {
+                    window.push(engram.request(&[2, 2, 2, 1], &counts, |_| None));
+                }
+                let EngramRows::Host(_, rows) =
+                    monitor.take(&engram, 7, true, &mut window[i][0])?
                 else {
                     unreachable!()
                 };
                 for (i, row) in rows.iter().enumerate() {
                     assert_eq!(row[..256], [i as u8; 256]);
                     assert_eq!(row[256..264], [100 + i as u8; 8]);
+                    assert_eq!(row[264..], [0; 8]);
                 }
             }
             if !resident {
@@ -621,7 +700,7 @@ mod tests {
                 assert_eq!(counts.hits.load(Relaxed), 48);
                 assert_eq!(counts.evictions.load(Relaxed), 0);
                 let other = monitor.begin(8, true);
-                let mut lookup = engram.request(&[1], true, &other, |key| {
+                let mut lookup = engram.request(&[2, 2, 2, 1], &other, |key| {
                     Some(EngramRows::Cached(key, Arc::new(0)))
                 });
                 assert!(matches!(
@@ -635,6 +714,94 @@ mod tests {
                 assert_eq!(monitor.tracks.len(), 1);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn window_coalesces_rows_and_preserves_layer_and_head_order() -> Result<()> {
+        use candle_core::quantized::GgmlDType;
+        use std::collections::HashSet;
+
+        let n = 24 * 7;
+        let histories: Vec<_> = (0..129).map(|i| [0, i % 5, (i + 2) % 7, i % 3]).collect();
+        for (ty, stride) in [(GgmlDType::IQ4_NL, 144), (GgmlDType::Q8_0, 272)] {
+            let mut w = Weights::default();
+            for layer in [1, 14] {
+                let mut data = memmap2::MmapMut::map_anon(11 + n * stride)?;
+                for (i, byte) in data[11..].iter_mut().enumerate() {
+                    *byte = (layer + i / stride + i % stride) as u8;
+                }
+                w.insert_gguf(
+                    format!("blk.{layer}.engram_embd.weight"),
+                    Arc::new(data.make_read_only()?),
+                    11,
+                    vec![n, 256],
+                    ty,
+                )?;
+            }
+            for budget in [0, MIB] {
+                let mut tables = Vec::new();
+                for layer in [1, 14] {
+                    let mut table = Table::new(w.packed_table(layer, n)?.unwrap(), None, n)?;
+                    assert_eq!(table.stride, stride);
+                    table.set_budget(budget)?;
+                    tables.push(Arc::new(table));
+                }
+                let e = Engram {
+                    first_table: 0,
+                    tables,
+                    ids: (0..7).collect(),
+                    sizes: [7; 48],
+                    pool: rayon::ThreadPoolBuilder::new().num_threads(4).build()?,
+                    resident: false,
+                    preload_bytes: 0,
+                };
+                let mut monitor = Monitor::default();
+                for seq in 0..2 {
+                    let counts = monitor.begin(seq, true);
+                    let mut window = e.window(&histories, &counts, |key| {
+                        (key[0] == 1 && key[1] == 2).then(|| EngramRows::Cached(key, Arc::new(0)))
+                    });
+                    let mut unique = HashSet::new();
+                    let mut gpu = 0;
+                    for (tokens, lookups) in histories.iter().zip(&mut window).rev() {
+                        for (li, lookup) in lookups.iter_mut().enumerate() {
+                            let result = monitor.take(&e, seq, true, lookup)?;
+                            if li == 1 && tokens[3] == 2 {
+                                assert!(matches!(result, EngramRows::Cached(..)));
+                                gpu += 24;
+                                continue;
+                            }
+                            let EngramRows::Host(key, packet) = result else {
+                                unreachable!()
+                            };
+                            assert_eq!(
+                                key,
+                                [li as u32, tokens[3], tokens[2], tokens[1], tokens[0]]
+                            );
+                            for (row, id) in packet.iter().zip(hashes(&e.ids, &e.sizes, li, tokens))
+                            {
+                                assert_eq!(*row, e.tables[li].raw_row(id));
+                                unique.insert((li, id));
+                            }
+                        }
+                    }
+                    let misses = if budget == 0 || seq == 0 {
+                        unique.len() as u64
+                    } else {
+                        0
+                    };
+                    assert_eq!(counts.gpu.load(Relaxed), gpu);
+                    assert_eq!(counts.misses.load(Relaxed), misses);
+                    assert_eq!(
+                        counts.hits.load(Relaxed) + gpu + misses,
+                        histories.len() as u64 * 48
+                    );
+                    assert_eq!(counts.evictions.load(Relaxed), 0);
+                }
+            }
+        }
+        assert!(RowCache::packed(MIB, 144)?.capacity() > RowCache::packed(MIB, 272)?.capacity());
         Ok(())
     }
 
@@ -691,7 +858,11 @@ mod tests {
     #[test]
     fn resident_copy_preserves_unaligned_ranges() -> Result<()> {
         let src = vec![123u8; 32 * MIB + 17];
-        let dst = resident_copy(&src[5..])?;
+        let copied = AtomicUsize::new(0);
+        let dst = resident_copy(&src[5..], |n| {
+            copied.fetch_add(n, Relaxed);
+        })?;
+        assert_eq!(copied.load(Relaxed), src.len() - 5);
         assert_eq!(&dst[..], &src[5..]);
 
         Ok(())

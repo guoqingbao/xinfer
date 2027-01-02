@@ -1065,6 +1065,8 @@ fn web_tools_are_opt_in_per_session() -> Result<()> {
 
 #[tokio::test]
 async fn loading_workspace_is_responsive_until_ready() -> Result<()> {
+    use crate::utils::progress::{reset_loading, ProgressLike, ProgressReporter};
+    reset_loading(40);
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", socket.local_addr()?);
     let ready = serve_workspace(socket)?;
@@ -1087,6 +1089,35 @@ async fn loading_workspace_is_responsive_until_ready() -> Result<()> {
     let counts: Value = progress.json().await?;
     assert_eq!(counts.as_object().unwrap().len(), 2);
     assert!(counts["loaded"].is_u64() && counts["total"].is_u64());
+    let mut reporter = ProgressReporter::new(0);
+    let gib = 1usize << 30;
+    let load = |copied| crate::utils::progress::EngramLoad {
+        copied,
+        total: 8 * gib,
+        full: true,
+    };
+    reporter.set_engram_progress(load(2 * gib));
+    let page = client.get(&url).send().await?.text().await?;
+    assert!(page.contains("Loading Engram into RAM · 2.0 / 8.0 GiB (25.0%)"));
+    assert!(page.contains(r#"value="2147483648" max="8589934592""#));
+    reporter.set_engram_progress(load(5 * gib));
+    let progress = client.get(format!("{url}/api/runtime")).send().await?;
+    assert_eq!(progress.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        progress.json::<Value>().await?,
+        json!({"loaded":40, "total":40, "engram":{"loaded":5 * gib, "total":8 * gib}})
+    );
+    reporter.set_engram_progress(load(8 * gib));
+    assert!(client
+        .get(&url)
+        .send()
+        .await?
+        .text()
+        .await?
+        .contains("Starting the inference API"));
+    reset_loading(0);
+    assert!(crate::utils::progress::engram_bytes().is_none());
+
     let closing = CancellationToken::new();
     let shutdown = closing.clone();
     let app = Router::new().route("/", get(|| async { "ready" })).route(

@@ -219,12 +219,9 @@ impl ModelRunner {
             };
             if let Some(row) = row {
                 let params = &row.sampling_params;
-                if self.mtp_num_speculative > 0
-                    && params.temperature == Some(0.)
-                    && params.frequency_penalty.unwrap_or(0.) == 0.
-                    && params.presence_penalty.unwrap_or(0.) == 0.
-                    && params.grammar.is_none()
-                    && params.grammar_json.is_none()
+                if let Some(strategy) = self
+                    .block_sampling(&seqs)
+                    .filter(|_| self.mtp_num_speculative > 0 && params.grammar_json.is_none())
                 {
                     let remaining = params
                         .max_tokens
@@ -236,6 +233,7 @@ impl ModelRunner {
                         row.len - 1,
                         &row.block_tables,
                         self.mtp_num_speculative.min(remaining.saturating_sub(1)),
+                        |logits| self.sample_block(logits, &strategy),
                     )?;
                     crate::speculative::verify::record_block_step(
                         result.num_proposed,

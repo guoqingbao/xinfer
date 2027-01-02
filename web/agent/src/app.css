@@ -469,6 +469,27 @@ kbd {
 .eyebrow i {
   margin-right: 10px;
 }
+.loadingProgress {
+  flex: none;
+  padding: 12px 20px;
+  background: var(--light);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.loadingProgress div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 12px;
+}
+.loadingProgress progress {
+  display: block;
+  margin-top: 6px;
+  width: 100%;
+  height: 8px;
+  accent-color: var(--accent);
+}
 .surface {
   flex: 1;
   display: flex;

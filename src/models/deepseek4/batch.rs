@@ -89,6 +89,29 @@ impl Split {
     }
 }
 
+// Only the last rank owns the head. Share up to six exact token IDs so
+// every rank commits the same prefix even with independent random seeds.
+fn sample_target(
+    split: Option<&Split>,
+    logits: &Tensor,
+    rows: usize,
+    sample: impl FnOnce(&Tensor) -> candle_core::Result<Vec<u32>>,
+) -> candle_core::Result<Vec<u32>> {
+    let Some(pair) = split else {
+        return sample(logits);
+    };
+    let ids = if pair.is_last() {
+        let tokens = sample(logits)?;
+        Tensor::from_vec(tokens, rows, &pair.device)?.to_dtype(candle_core::DType::F32)?
+    } else {
+        Tensor::zeros(rows, candle_core::DType::F32, &pair.device)?
+    };
+    pair.exchange
+        .apply(&ids)?
+        .to_dtype(candle_core::DType::U32)?
+        .to_vec1()
+}
+
 pub(super) struct Backend {
     pub(super) decoder: Decoder,
     engram: Option<Engram>,
@@ -120,6 +143,11 @@ impl Settings {
             engram_cache_mib: self.ngram_gpu_cache_mib,
         }
     }
+}
+
+pub(super) enum Loading {
+    Layers(usize),
+    Engram(crate::utils::progress::EngramLoad),
 }
 
 impl Backend {
@@ -179,11 +207,13 @@ impl Backend {
         original: &Path,
         device: &Device,
         comm: Rc<Comm>,
-        progress: impl FnMut(usize),
+        progress: impl Fn(Loading) + Sync,
     ) -> Result<Self> {
         let rank = comm.rank();
         let (mut decoder, mut engram) =
-            Self::load_stage(opts, original, device, rank, comm.world_size(), progress)?;
+            Self::load_stage(opts, original, device, rank, comm.world_size(), |n| {
+                progress(Loading::Layers(n))
+            })?;
         let split = comm.world_size() > 1;
         let split = split.then(|| Split {
             exchange: AllReduce::new(comm),
@@ -209,7 +239,7 @@ impl Backend {
         let num_blocks = decoder.num_blocks;
         let max_context = decoder.max_context;
         if let Some(table) = &mut engram {
-            table.preload()?;
+            table.preload(rank, |load| progress(Loading::Engram(load)))?;
         }
         Ok(Self {
             decoder,
@@ -309,7 +339,6 @@ impl Backend {
                 seq,
                 lookup.request(
                     &self.history.append(pages, position, token)?,
-                    true,
                     &counts,
                     |key| self.decoder.cached_rows(key),
                 ),
@@ -345,7 +374,6 @@ impl Backend {
                     seq,
                     lookup.request(
                         &self.history.append(pages, position + i, id)?,
-                        true,
                         &counts,
                         |key| self.decoder.cached_rows(key),
                     ),
@@ -378,23 +406,11 @@ impl Backend {
         &self,
         logits: &Tensor,
         draft: &[u32],
+        sample: impl FnOnce(&Tensor) -> candle_core::Result<Vec<u32>>,
     ) -> candle_core::Result<crate::speculative::MtpVerifyResult> {
-        let Some(pair) = &self.split else {
-            return crate::speculative::verify_draft_greedy(logits, draft);
-        };
-        // Only the final rank owns the head. Exchange at most six exact token IDs
-        // instead of reducing a full vocabulary for each verified position.
-        use candle_core::{DType, D};
-        let ids = if pair.is_last() {
-            logits.argmax(D::Minus1)?.to_dtype(DType::F32)?
-        } else {
-            Tensor::zeros(draft.len() + 1, DType::F32, &pair.device)?
-        };
-        let target = pair
-            .exchange
-            .apply(&ids)?
-            .to_dtype(DType::U32)?
-            .to_vec1::<u32>()?;
+        // Proposals are deterministic. Sample each target row with the request's
+        // normal sampler. Only rows through the first mismatch have valid context.
+        let target = sample_target(self.split.as_ref(), logits, draft.len() + 1, sample)?;
         crate::speculative::verify::verify_sampled_block(&target, draft)
     }
 
@@ -446,8 +462,13 @@ impl Backend {
             None
         };
         let mut logits = self.decoder.logits(tables.len())?;
-        // Pipeline adjacent positions when there is a single prompt. Only the
-        // last position of each row needs a vocabulary projection.
+        // Bound lookahead across sequences. Two 1024-token windows hold
+        // at most 25.5 MiB of host packets beyond the current decoder wave.
+        let window = if is_prefill {
+            (1024 / tables.len()).max(1)
+        } else {
+            1
+        };
         while !queries.is_empty() {
             let mut wave = Vec::with_capacity(queries.len());
             let mut pending = Vec::with_capacity(queries.len());
@@ -462,16 +483,19 @@ impl Backend {
             for (row, pages, range, queue, counts) in &mut queries {
                 for _ in 0..width.min(range.len()) {
                     if let Some(engram) = &self.engram {
-                        while queue.len() < 8.min(range.len()) {
-                            let i = range.start + queue.len();
-                            let history =
-                                self.history.append(pages, positions[i] as usize, ids[i])?;
-                            queue.push_back(engram.request(
-                                &history,
-                                ids.len() < 12,
-                                counts,
-                                |key| self.decoder.cached_rows(key),
-                            ));
+                        // Issue the next window before draining this one.
+                        // History advances exactly once for each queued token.
+                        if queue.len() <= window && queue.len() < range.len() {
+                            let start = range.start + queue.len();
+                            let end = (start + window).min(range.end);
+                            let histories = (start..end)
+                                .map(|i| self.history.append(pages, positions[i] as usize, ids[i]))
+                                .collect::<Result<Vec<_>>>()?;
+                            queue.extend(
+                                engram.window(&histories, counts, |key| {
+                                    self.decoder.cached_rows(key)
+                                }),
+                            );
                         }
                         pending
                             .push((seqs[*row], queue.pop_front().context("empty Engram queue")?));
@@ -570,6 +594,13 @@ mod tests {
                     let mut draft = if rank == 1 { expected.clone() } else { vec![] };
                     pair.share_draft(&mut draft)?;
                     assert_eq!(draft, expected);
+                    let mut target = expected.clone();
+                    target.push(123);
+                    let sampled = sample_target(Some(&pair), &data, target.len(), |_| {
+                        assert_eq!(rank, 1);
+                        Ok(target.clone())
+                    })?;
+                    assert_eq!(sampled, target);
                 }
                 Ok(())
             })
@@ -577,6 +608,69 @@ mod tests {
         for runner in runners {
             runner.join().unwrap()?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dspark_uses_sampled_target_even_on_mismatch_and_cooldown() -> Result<()> {
+        use crate::speculative::verify::verify_sampled_block;
+        use crate::utils::logits_processor::{LogitsProcessor, Sampling};
+        // Both tokens are equally likely, but greedy always chooses the same ID.
+        let strategy = Sampling::All { temperature: 0.7 };
+        let processor = LogitsProcessor::from_sampling(42, strategy.clone());
+        let logits = Tensor::zeros((3, 2), candle_core::DType::F32, &Device::Cpu)?;
+        let mut first = [0; 2];
+        for _ in 0..128 {
+            let ids = sample_target(None, &logits, 3, |rows| {
+                processor.sample_with_strategy(rows, &strategy)
+            })?;
+            let result = verify_sampled_block(&ids, &[0, 0])?;
+            let emitted = result
+                .accepted_tokens
+                .first()
+                .copied()
+                .unwrap_or(result.continuation_token);
+            assert_eq!(emitted, ids[0]);
+            assert_eq!(result.continuation_token, ids[result.num_accepted]);
+            first[emitted as usize] += 1;
+        }
+        assert!(first.iter().all(|&count| count > 0));
+        let one = logits.narrow(0, 0, 1)?;
+        let ids = sample_target(None, &one, 1, |_| Ok(vec![1]))?;
+        assert_eq!(verify_sampled_block(&ids, &[])?.continuation_token, 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_dspark_samples_all_six_target_rows_in_order() -> Result<()> {
+        use crate::speculative::verify::verify_sampled_block;
+        use crate::utils::logits_processor::{LogitsProcessor, Sampling};
+
+        let dev = Device::new_metal(0)?;
+        let strategy = Sampling::All { temperature: 1. };
+        let batched = LogitsProcessor::from_sampling(42, strategy.clone());
+        let serial = LogitsProcessor::from_sampling(42, strategy.clone());
+        let logits = Tensor::zeros((6, V), candle_core::DType::F32, &dev)?;
+        let ids = sample_target(None, &logits, 6, |rows| {
+            batched.sample_with_strategy(rows, &strategy)
+        })?;
+        for (row, &id) in ids.iter().enumerate() {
+            assert_eq!(
+                serial.sample_with_strategy(&logits.narrow(0, row, 1)?, &strategy)?,
+                [id]
+            );
+        }
+        assert!(ids.iter().any(|&id| id >= 256));
+        let mut draft = ids[..5].to_vec();
+        assert_eq!(
+            verify_sampled_block(&ids, &draft)?.continuation_token,
+            ids[5]
+        );
+        draft[2] = (draft[2] + 1) % V as u32;
+        let result = verify_sampled_block(&ids, &draft)?;
+        assert_eq!(result.accepted_tokens, ids[..2]);
+        assert_eq!(result.continuation_token, ids[2]);
         Ok(())
     }
 
@@ -714,7 +808,6 @@ mod tests {
                         for t in &tokens {
                             pending.push(e.request(
                                 &history.append(&pages, t.position, t.id)?,
-                                false,
                                 &counts,
                                 |_| None,
                             ));

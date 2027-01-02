@@ -270,6 +270,10 @@ pub enum MessageType {
     RunLoraDecode(Vec<(DecodeSequence, Vec<String>)>),
     InitCachePlan(crate::utils::kvcache_allocator::KVCacheAllocation),
     CacheStatus(crate::core::CacheStatus),
+    EngramProgress {
+        rank: usize,
+        load: crate::utils::progress::EngramLoad,
+    },
 }
 
 impl MessageType {

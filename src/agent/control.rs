@@ -1036,6 +1036,10 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
                 "Engram controls unavailable"
             );
             let all = req.enabled.context("Choose an Engram memory mode")?;
+            ensure!(
+                !all || crate::utils::progress::engram_preloaded_bytes().is_none(),
+                "All Engram weights are already in RAM"
+            );
             Action::SetEngram {
                 mib: if all {
                     -1
@@ -1098,11 +1102,16 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
         },
     )?;
     #[cfg(unix)]
+    let (scheduler_stopped, watchdog) = std::sync::mpsc::channel::<()>();
+    #[cfg(unix)]
     if action.interrupts_inference() {
-        // A synchronous GPU forward can outlive cancellation and block shutdown.
-        // Give the response and normal cleanup time, independently of Tokio.
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(2));
+        // Only interrupt a stuck forward. Once scheduling stops, release_runners
+        // has its own deadline. Exiting during waitpid can let a replacement
+        // allocate VRAM while the old runner is still tearing down CUDA.
+        std::thread::spawn(move || {
+            if watchdog.recv_timeout(Duration::from_secs(2)).is_ok() {
+                return;
+            }
             // SAFETY: only the disposable worker reaches here, after handoff.
             // Skip driver exit handlers while a kernel may still be running.
             unsafe { libc::_exit(0) }
@@ -1114,6 +1123,7 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
         #[cfg(unix)]
         {
             let _ = LLMEngine::shutdown(&app.engine).await;
+            let _ = scheduler_stopped.send(());
             let _ = tokio::task::spawn_blocking(move || release_runners(&app.engine)).await;
         }
         std::process::exit(0);
