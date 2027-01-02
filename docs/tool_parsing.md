@@ -39,20 +39,23 @@ The inference loop sends token IDs to the HTTP server. Each API request
 owns its incremental decoder. An `ApiEvent::Token` pairs a text fragment
 with every ID consumed since the last fragment. A multibyte character
 can require several tokens. The CLI and library retain their existing
-`StreamItem::Token` interface. Non-streaming requests collect IDs and
-parse the complete output.
+`StreamItem::Token` interface. Non-streaming requests replay generated IDs
+through the same parser when the tokenizer provides native markers.
 
 Both Chat Completions and Anthropic Messages pass these fragments to
 `StreamToolParser::feed`. It selects a parser and marker configuration
 by model. Some formats have dedicated control IDs. Others require text
 matching across fragments.
 
-- DeepSeek V4.1 uses native thinking boundaries when the active tokenizer
-  encodes each marker as one token. Spelling the same text with ordinary
-  tokens does not switch channels. Inside a buffered call the marker is data.
+- When both reasoning markers have dedicated IDs, those IDs select the
+  channel. Spelling the same text with ordinary tokens does not switch
+  channels. A tool example in reasoning stays in reasoning, and a
+  reasoning marker inside a buffered call stays in the argument.
 - Several DSML tags share the token `｜DSML｜`. Fullwidth vertical lines
   (U+FF5C) are required. The two newlines before `<｜DSML｜ calls>` belong
-  to the opener. The chat template adds them back on replay.
+  to the opener. The chat template adds them back on replay. When the
+  tokenizer provides a DSML ID, the parser checks the ID and validates
+  the surrounding tag syntax before accepting a batch.
 - Muse Glimmer uses ATEM tags and preserves the whitespace before a call.
   Other formats retain their existing model parsers and text adapters.
 
@@ -142,6 +145,23 @@ For `type: custom` with text input, use `custom_tool_call` and `custom_tool_call
 
 Send the assistant's structured calls back with their IDs. For Chat Completions, follow each call batch with one `role: tool` message per ID. For Anthropic, put the matching `tool_result` blocks first in the next user message. Results are paired by ID and rendered in call order for templates that omit IDs.
 
-The server escapes literal model control markers in the render copy of user text, tool results and argument values. It inserts a zero-width non-joiner inside the marker. Stored messages and structured protocol delimiters stay intact. Send the original history on each turn. Changing earlier content, tool definitions or reasoning settings can still shorten the shared token prefix.
+Send the original history on each turn. Put reasoning in `reasoning_content`
+when available. Changing earlier content, tool definitions or reasoning
+settings can shorten the shared token prefix.
+
+At model load, xInfer checks byte-level and byte-fallback BPE tokenizers.
+The single-sequence post-processor must preserve the input IDs, and every
+added marker must round-trip as ordinary text without producing reserved
+IDs. For compatible tokenizers, a literal `<think>` in a message,
+tool result, argument or tool description keeps its exact spelling. The
+template's own `<think>` still produces the reasoning control ID. A
+temporary separator distinguishes the two during rendering and is removed
+before tokenization. Stored history stays unchanged.
+
+Use message input when counting chat tokens. Raw text input to
+`/tokenize` uses the native tokenizer directly, so re-encoding a rendered
+string alone can give a different count. Tokenizers that fail the
+compatibility checks retain the existing zero-width non-joiner fallback
+for message text.
 
 The local SDK regression test is described in [the agent test guide](../tests/agent/README.md#tool-protocols).

@@ -14,12 +14,12 @@ use crate::runner::{
     receive_local, send_and_expect_ack, send_local, MessageType, RunnerInitRequest,
 };
 use crate::server::logger::ChatCompletionLogger;
-use crate::server::parser::{detect_prefilled_reasoning_end_marker, ToolConfig};
+use crate::server::parser::{prefilled_reasoning_end, ToolConfig};
 use crate::server::{EmbeddingStrategy, UsageResponse};
 use crate::tools::Tool;
 use crate::transfer::PdRole;
 use crate::transfer::Transfer;
-use crate::utils::chat_template::Message;
+use crate::utils::chat_template::{Message, RenderedPrompt};
 use crate::utils::config::{EngineConfig, EosTokenId, ModelType, SamplingParams};
 use crate::utils::guidance::{build_llg_factory, extract_guidance_tokens, GuidanceTokens};
 use crate::utils::guidance_grammar::{get_reasoning_token_strings, is_reasoning_grammar};
@@ -654,11 +654,10 @@ impl LLMEngine {
             true,
             default_enable_thinking,
         );
-        let escaped_special_tokens = ChatTemplate::collect_escape_tokens(
+        template.configure_prompt_encoding(
             &tokenizer,
             &[&tool_config.start_token_str, &tool_config.end_token_str],
         );
-        template.set_escape_tokens(escaped_special_tokens);
 
         let img_cfg = get_image_config(model_type.clone(), &config)?;
         if let Some(cfg) = img_cfg.as_ref() {
@@ -859,6 +858,7 @@ impl LLMEngine {
                 params.stop_sequences = Some(resolved_stop_sequences);
             }
         }
+        let prefilled = prefilled_reasoning_end(prompt, &token_ids, &self.tokenizer);
         let mut seq = Sequence::new(
             token_ids,
             self.econfig.block_size,
@@ -914,7 +914,7 @@ impl LLMEngine {
             );
         }
         let seq_id = self.scheduler.add(seq);
-        if let Some(end_marker) = detect_prefilled_reasoning_end_marker(prompt) {
+        if let Some(end_marker) = prefilled {
             self.seq_prefilled_reasoning_end.insert(seq_id, end_marker);
         }
         if let Some(replay_ids) = raw_replay_token_ids {
@@ -922,16 +922,8 @@ impl LLMEngine {
         }
 
         if *request_type == RequestType::Stream {
-            self.stream_decoders.insert(
-                seq_id,
-                super::StreamDecoder {
-                    neutrino: matches!(self.model_type, ModelType::Neutrino2)
-                        .then(Default::default),
-                    recipient: matches!(self.model_type, ModelType::MuseGlimmer)
-                        .then(Default::default),
-                    ..Default::default()
-                },
-            );
+            self.stream_decoders
+                .insert(seq_id, super::StreamDecoder::for_model(&self.model_type));
         }
         self.active_requests.insert(seq_id);
         self.work_ready.notify_one();
@@ -1029,16 +1021,20 @@ impl LLMEngine {
         tools: &Vec<Tool>,
         log: bool,
     ) -> Result<PreprocessedRequest> {
-        let (prompt, image_idx) = self.apply_chat_template(params, messages, tools, log);
-        let tokens = self
-            .tokenizer
-            .encode_fast(prompt.as_str(), true)
-            .map_err(candle_core::Error::msg)?;
+        let (prompt, token_ids) = self
+            .render_prompt(params, messages, tools, log)
+            .encode(&self.tokenizer, true)?;
+        if log {
+            log_info!(
+                "Prompt after applying Chat Template: {}",
+                prompt.replace("\n", "")
+            );
+        }
         Ok(PreprocessedRequest {
             params: params.clone(),
             prompt,
-            image_idx,
-            token_ids: tokens.get_ids().to_vec(),
+            image_idx: 0,
+            token_ids,
         })
     }
 
@@ -1853,6 +1849,19 @@ impl LLMEngine {
         tools: &Vec<Tool>,
         log: bool,
     ) -> (String, i32) {
+        (
+            self.render_prompt(params, messages, tools, log).into_text(),
+            0,
+        )
+    }
+
+    pub(crate) fn render_prompt(
+        &self,
+        params: &SamplingParams,
+        messages: &Vec<Message>,
+        tools: &Vec<Tool>,
+        log: bool,
+    ) -> RenderedPrompt {
         let mut prompt_template = self.get_chat_template();
         let default_enable_thinking = self.template.enable_thinking();
         if let Some(grammar) = &params.grammar {
@@ -1875,36 +1884,21 @@ impl LLMEngine {
                 .and_then(|effort| effort.chat_template_value()),
         );
         prompt_template.set_messages(messages);
-        let image_idx: i32 = 0;
-        let prompt_processed = prompt_template
-            .apply_chat_template(tools, log)
-            .map_err(candle_core::Error::wrap);
-        let prompt = if prompt_processed.is_ok() {
-            prompt_processed.unwrap()
-        } else {
-            if log {
-                crate::log_error!(
-                    "Applying Chat Template failed: {:?}, use default template!",
-                    prompt_processed
-                );
-            }
-
-            let mut prompt = "".to_string();
-            for message in messages {
-                if message.role == "user" {
-                    let escaped = prompt_template.escape_text(&message.content);
-                    prompt += &self.default_chat_template.replace("{}", &escaped);
-                    prompt += "\n";
+        let mut rendered = prompt_template
+            .render_prompt(tools, log)
+            .unwrap_or_else(|err| {
+                if log {
+                    crate::log_error!(
+                        "Applying Chat Template failed: {err:?}, using default template"
+                    );
                 }
-            }
-            prompt
-        };
-        if log {
-            log_info!(
-                "Prompt after applying Chat Template: {}",
-                prompt.replace("\n", "")
-            );
-        }
+                prompt_template.render_default(&self.default_chat_template)
+            });
+        rendered.trim_suffix(|prompt| self.aligned_prompt_len(prompt, params));
+        rendered
+    }
+
+    fn aligned_prompt_len(&self, prompt: &str, params: &SamplingParams) -> usize {
         // Generation alignment and open/close parity enforcement
         if let Some(grammar) = &params.grammar {
             if self.guidance_tokens.add_bos_token {
@@ -1917,7 +1911,7 @@ impl LLMEngine {
                 {
                     if prompt.trim_end().ends_with(&bos_string) {
                         if let Some((prefix, _)) = prompt.rsplit_once(&bos_string) {
-                            return (prefix.to_string(), image_idx);
+                            return prefix.len();
                         }
                     }
                 }
@@ -1925,7 +1919,7 @@ impl LLMEngine {
                     if let Ok(bos_string) = self.tokenizer.decode(&[*bos_token], false) {
                         if prompt.trim_end().ends_with(&bos_string) {
                             if let Some((prefix, _)) = prompt.rsplit_once(&bos_string) {
-                                return (prefix.to_string(), image_idx);
+                                return prefix.len();
                             }
                         }
                     }
@@ -1940,7 +1934,7 @@ impl LLMEngine {
                         if prompt.trim().ends_with(&start_str) || prompt.trim().ends_with(&end_str)
                         {
                             if let Some((prompt, _trimmed)) = prompt.rsplit_once(&start_str) {
-                                return (prompt.to_string(), image_idx);
+                                return prompt.len();
                             }
                         }
                     } else if params.guidance_reasoning_end_ids.is_empty() {
@@ -1949,14 +1943,14 @@ impl LLMEngine {
                         // to generate reasoning freely before grammar constraints kick in.
                         if prompt.trim().ends_with(&start_str) {
                             if let Some((prompt, _trimmed)) = prompt.rsplit_once(&start_str) {
-                                return (prompt.to_string(), image_idx);
+                                return prompt.len();
                             }
                         }
                     }
                 }
             }
         }
-        (prompt, image_idx)
+        prompt.len()
     }
 
     pub fn is_idle(&self) -> bool {
@@ -2021,6 +2015,20 @@ impl LLMEngine {
         tokenizer: Arc<Tokenizer>,
         logger: Option<Arc<ChatCompletionLogger>>,
     ) -> Result<Vec<GenerationOutput>> {
+        Ok(Self::collect_results_with_ids(receivers, tokenizer, logger)
+            .await?
+            .into_iter()
+            .map(|(output, _)| output)
+            .collect())
+    }
+
+    // The HTTP adapters need the actual completion IDs for native control
+    // detection. Keep the public GenerationOutput and Python ABI unchanged.
+    pub(crate) async fn collect_results_with_ids(
+        receivers: Vec<(usize, usize, mpsc::Receiver<StreamItem>)>,
+        tokenizer: Arc<Tokenizer>,
+        logger: Option<Arc<ChatCompletionLogger>>,
+    ) -> Result<Vec<(GenerationOutput, Vec<u32>)>> {
         // Create futures for each receiver (do NOT spawn detached tasks)
         let tasks = receivers
             .into_iter()
@@ -2028,7 +2036,7 @@ impl LLMEngine {
                 let tokenizer = Arc::clone(&tokenizer);
                 let logger = logger.clone();
                 async move {
-                    let mut output: Option<GenerationOutput> = None;
+                    let mut output = None;
 
                     // Initialize decoder for incremental logging if needed
                     let mut decoder = logger.as_ref().map(|_| tokenizer.decode_stream(true));
@@ -2062,16 +2070,19 @@ impl LLMEngine {
                                     crate::utils::muse_chat::decode(&tokenizer, &decoded_ids)?
                                 };
 
-                                output = Some(GenerationOutput {
-                                    seq_id,
-                                    prompt_length,
-                                    prompt_start_time: prompt_start,
-                                    decode_start_time: decode_start,
-                                    decode_finish_time: decode_finish,
-                                    decoded_length: decoded_len,
-                                    decode_output,
-                                    stop_sequence,
-                                });
+                                output = Some((
+                                    GenerationOutput {
+                                        seq_id,
+                                        prompt_length,
+                                        prompt_start_time: prompt_start,
+                                        decode_start_time: decode_start,
+                                        decode_finish_time: decode_finish,
+                                        decoded_length: decoded_len,
+                                        decode_output,
+                                        stop_sequence,
+                                    },
+                                    decoded_ids,
+                                ));
                                 break;
                             }
                             StreamItem::Token(_, _) => {}

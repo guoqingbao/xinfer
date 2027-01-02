@@ -117,6 +117,15 @@ pub(crate) struct StreamDecoder {
 }
 
 impl StreamDecoder {
+    pub(crate) fn for_model(model: &crate::utils::config::ModelType) -> Self {
+        use crate::utils::config::ModelType;
+        Self {
+            neutrino: matches!(model, ModelType::Neutrino2).then(Default::default),
+            recipient: matches!(model, ModelType::MuseGlimmer).then(Default::default),
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn step(
         &mut self,
         tokenizer: &tokenizers::Tokenizer,

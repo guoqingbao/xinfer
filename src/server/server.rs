@@ -674,10 +674,7 @@ pub async fn chat_completion(
         );
         tool_parser.set_initial_reasoning_end_marker(prefilled_reasoning_end.clone());
         let separate_reasoning = crate::utils::env::stream_as_reasoning_content();
-        tool_parser.set_detect_tools_in_reasoning(separate_reasoning);
-        if separate_reasoning {
-            tool_parser.bind_reasoning_tokens(stream.tokenizer());
-        }
+        tool_parser.bind_tokens(stream.tokenizer(), separate_reasoning);
         let forced_tool_name = forced_tool_name.clone();
         let stream_tool_schemas = tool_schemas.clone();
         if let Some(ref l) = logger {
@@ -760,7 +757,11 @@ pub async fn chat_completion(
                                 if text.is_empty() {
                                     continue;
                                 }
-                                if should_parse_tools && tool_parser.contains_tool_markup(&text) {
+                                if should_parse_tools
+                                    && !tool_parser.in_reasoning()
+                                    && !tool_parser.has_native_tools()
+                                    && tool_parser.contains_tool_markup(&text)
+                                {
                                     suppressed_tool_markup.push_str(&text);
                                     crate::log_warn!(
                                             "[Seq {}] Suppressing {} tool-markup chars pending final tool parsing",
@@ -938,13 +939,17 @@ pub async fn chat_completion(
                                                     current_seq_id,
                                                     safe_buffer.len()
                                                 );
-                                                reasoning_router.send(&safe_buffer, &stream_ctx);
+                                                reasoning_router.send_delta(
+                                                    &safe_buffer,
+                                                    tool_parser.channel(),
+                                                    &stream_ctx,
+                                                );
                                             }
                                         }
                                     }
                                 }
                             }
-                            if pending_tool_calls.is_empty() {
+                            if pending_tool_calls.is_empty() && tool_parser.allow_text_reparse() {
                                 let accumulated = tool_parser.accumulated_output().to_string();
                                 let reparsed =
                                     tool_parser.parse_complete_with_fallback(&accumulated).await;
@@ -1281,6 +1286,9 @@ pub async fn chat_completion(
                 }
             }
         };
+        let prefilled = preprocessed.first().and_then(|pp| {
+            crate::server::parser::prefilled_reasoning_end(&pp.prompt, &pp.token_ids, &tokenizer)
+        });
         let receivers = {
             let mut e = data.engine.write();
             match e.generate_sync(preprocessed, image_data, &logger) {
@@ -1295,7 +1303,7 @@ pub async fn chat_completion(
             l.log_start_response();
         }
         let results =
-            match LLMEngine::collect_sync_results(receivers, tokenizer.clone(), logger.clone())
+            match LLMEngine::collect_results_with_ids(receivers, tokenizer.clone(), logger.clone())
                 .await
             {
                 Ok(results) => results,
@@ -1308,10 +1316,9 @@ pub async fn chat_completion(
         // Per-seq cached counts and decode_output snapshots read after the
         // loop, summed/scanned into single figures for the response Usage.
         let mut sync_seq_ids: Vec<usize> = Vec::with_capacity(results.len());
-        let mut sync_decode_outputs: Vec<String> = Vec::with_capacity(results.len());
-        for output in results {
+        let mut sync_reasoning = Vec::with_capacity(results.len());
+        for (mut output, ids) in results {
             sync_seq_ids.push(output.seq_id);
-            sync_decode_outputs.push(output.decode_output.clone());
             total_prompt_tokens += output.prompt_length;
             total_decoded_tokens += output.decoded_length;
             let prompt_time_taken =
@@ -1321,19 +1328,46 @@ pub async fn chat_completion(
             total_prompt_time_taken += prompt_time_taken;
             total_decoded_time_taken += decode_time_taken;
 
-            // Parse tool calls from the model output if tools were provided
+            let separate = crate::utils::env::stream_as_reasoning_content();
+            let mut tool_parser = StreamToolParser::new_with_config(
+                &model_type,
+                parser_model_id.clone(),
+                tool_config.clone(),
+                resolved_tools.clone(),
+                enforce_parser.clone(),
+            );
+            tool_parser.set_initial_reasoning_end_marker(prefilled.clone());
+            let parsed = match tool_parser
+                .parse_completion(&tokenizer, &model_type, &ids, separate, has_tools)
+                .await
+            {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    return ChatResponder::InternalError(format!("Decoding completion failed: {e}"))
+                }
+            };
+            let mut native_reasoning = None;
+            let mut native_calls = None;
+            if let Some(parsed) = parsed {
+                native_reasoning = parsed.reasoning;
+                output.decode_output = parsed.content;
+                native_calls = Some(parsed.calls);
+            }
+            sync_reasoning.push(native_reasoning.clone().or_else(|| {
+                crate::utils::chat_template::extract_reasoning_content(&output.decode_output)
+                    .map(|(r, _)| r)
+            }));
             let (content, tool_calls) = if has_tools {
-                let tool_parser = StreamToolParser::new_with_config(
-                    &model_type,
-                    parser_model_id.clone(),
-                    tool_config.clone(),
-                    resolved_tools.clone(),
-                    enforce_parser.clone(),
-                );
-                let mut parsed_calls = tool_parser
-                    .parse_complete_with_fallback(&output.decode_output)
-                    .await;
-                if parsed_calls.is_empty() {
+                let parsed_by_id = native_calls.is_some();
+                let mut parsed_calls = match native_calls {
+                    Some(calls) => calls,
+                    None => {
+                        tool_parser
+                            .parse_complete_with_fallback(&output.decode_output)
+                            .await
+                    }
+                };
+                if !parsed_by_id && parsed_calls.is_empty() {
                     let stripped =
                         crate::server::parser::strip_reasoning_blocks(&output.decode_output);
                     if stripped != output.decode_output && !stripped.trim().is_empty() {
@@ -1375,7 +1409,8 @@ pub async fn chat_completion(
                     let fallback_text = if let Some(feedback) = invalid_feedback {
                         feedback
                     } else {
-                        if tool_parser.contains_tool_markup(&output.decode_output) {
+                        if !parsed_by_id && tool_parser.contains_tool_markup(&output.decode_output)
+                        {
                             tool_parser.sanitize_tool_markup_for_display(&output.decode_output)
                         } else {
                             output.decode_output.clone()
@@ -1393,7 +1428,9 @@ pub async fn chat_completion(
                             function: tc.function,
                         })
                         .collect();
-                    (None, Some(public_calls))
+                    let prose = (parsed_by_id && !output.decode_output.is_empty())
+                        .then_some(output.decode_output);
+                    (prose, Some(public_calls))
                 }
             } else {
                 (Some(output.decode_output), None)
@@ -1401,7 +1438,12 @@ pub async fn chat_completion(
 
             // For external tool calls (not MCP), return to client
             let has_tool_calls = tool_calls.is_some();
-            let (content, reasoning_content) = if crate::utils::env::stream_as_reasoning_content() {
+            let (content, reasoning_content) = if let Some(reasoning) = native_reasoning {
+                (
+                    content.filter(|s| !s.is_empty()),
+                    (!reasoning.is_empty()).then_some(reasoning),
+                )
+            } else if separate {
                 match content {
                     Some(text) => {
                         match crate::utils::chat_template::extract_reasoning_content(&text) {
@@ -1459,16 +1501,10 @@ pub async fn chat_completion(
                 .iter()
                 .filter_map(|sid| engine.get_num_cached_tokens_for_seq(*sid))
                 .sum();
-            // Reasoning text is extracted directly from each choice's
-            // `decode_output` rather than from `message.reasoning_content`,
-            // because the latter is only populated on the env-gated tools
-            // path. Counting from the raw text keeps the figure correct
-            // for plain chat completions too.
-            let reasoning: usize = sync_decode_outputs
+            let reasoning: usize = sync_reasoning
                 .iter()
-                .filter_map(|text| {
-                    crate::utils::chat_template::extract_reasoning_content(text).map(|(r, _)| r)
-                })
+                .flatten()
+                .filter(|s| !s.is_empty())
                 .filter_map(|text| engine.tokenizer.encode(text.as_str(), false).ok())
                 .map(|enc| enc.get_ids().len())
                 .sum();
@@ -1717,7 +1753,10 @@ pub async fn tokenize(
 
     // Get text to tokenize based on input type
     let (text, input_type) = match &request.0.input {
-        TokenizeInput::Text { prompt } => (prompt.clone(), "text"),
+        TokenizeInput::Text { prompt } => (
+            crate::utils::chat_template::RenderedPrompt::direct(prompt.clone()),
+            "text",
+        ),
         TokenizeInput::Messages { messages } => {
             // For messages, we need to apply chat template
             // First convert to internal Message format
@@ -1740,7 +1779,7 @@ pub async fn tokenize(
             let engine = data.engine.read();
             let mut template = engine.get_chat_template();
             template.set_messages(&converted_messages);
-            let prompt = match template.apply_chat_template(&Vec::new(), false) {
+            let prompt = match template.render_prompt(&Vec::new(), false) {
                 Ok(prompt) => prompt,
                 Err(e) => {
                     return ChatResponder::InternalError(format!(
@@ -1753,22 +1792,20 @@ pub async fn tokenize(
         }
     };
 
-    let input_chars = text.len();
-
     // Get tokenizer and tokenize
     let tokenizer = {
         let e = data.engine.read();
         e.tokenizer.clone()
     };
 
-    let encoding = match tokenizer.encode(text.as_str(), add_special_tokens) {
+    let (text, tokens) = match text.encode(&tokenizer, add_special_tokens) {
         Ok(enc) => enc,
         Err(e) => {
             return ChatResponder::InternalError(format!("Tokenization failed: {:?}", e));
         }
     };
 
-    let tokens: Vec<u32> = encoding.get_ids().to_vec();
+    let input_chars = text.len();
     let count = tokens.len();
 
     crate::log_info!(

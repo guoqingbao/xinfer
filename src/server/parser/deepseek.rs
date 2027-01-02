@@ -2,6 +2,7 @@
 use super::*;
 
 // U+FF5C is intentional. The ASCII pipe spelling is ordinary model text.
+pub(super) const MARKER: &str = "｜DSML｜";
 pub(super) const DSML_START: &str = "<｜DSML｜ calls>";
 pub(super) const DSML_END: &str = "</｜DSML｜ calls>";
 
@@ -75,36 +76,6 @@ impl StreamToolParser {
     }
 }
 
-/// Use ID terminals only if this tokenizer actually encodes the complete
-/// markers as single tokens. A byte-by-byte spelling is ordinary prose.
-#[derive(Clone, Copy)]
-pub(super) struct ThinkTokens {
-    open: u32,
-    close: u32,
-}
-
-impl ThinkTokens {
-    pub(super) fn new(tokenizer: &Tokenizer) -> Option<Self> {
-        let single = |marker: &str| {
-            let id = tokenizer.token_to_id(marker)?;
-            let encoded = tokenizer.encode(marker, false).ok()?;
-            (encoded.get_ids() == [id]).then_some(id)
-        };
-        Some(Self {
-            open: single("<think>")?,
-            close: single("</think>")?,
-        })
-    }
-
-    pub(super) fn boundary(self, ids: &[u32], text: &str) -> Option<bool> {
-        match text {
-            "<think>" if ids.last() == Some(&self.open) => Some(true),
-            "</think>" if ids.last() == Some(&self.close) => Some(false),
-            _ => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,7 +95,7 @@ mod tests {
         let tokenizer = Tokenizer::new(model);
         for tools in [true, false] {
             let mut parser = StreamToolParser::new(ModelType::DeepSeekV4, String::new());
-            parser.bind_reasoning_tokens(&tokenizer);
+            parser.bind_tokens(&tokenizer, true);
             parser.set_detect_tools_in_reasoning(true);
             parser.set_initial_reasoning_end_marker(Some("</think>".to_owned()));
             let mut reasoning = String::new();

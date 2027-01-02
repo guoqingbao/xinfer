@@ -15,6 +15,7 @@ use tool_parser::{
 
 mod deepseek;
 mod muse;
+mod native;
 use deepseek::{DSML_END, DSML_START};
 use muse::{ATEM_END, ATEM_START};
 
@@ -603,92 +604,29 @@ impl ToolConfig {
         config
     }
 
-    /// Resolve tool call end token IDs using tokenizer and the validated config.
-    pub fn tool_call_end_ids(&self, tokenizer: &Tokenizer) -> Vec<u32> {
-        let mut tool_call_end_ids: Vec<u32> = Vec::new();
-
-        let mut used_special = false;
-        if self.has_end_tokens() {
-            let mut use_special = true;
-            if !self.end_token_str.is_empty() {
-                if let Ok(encoded) = tokenizer.encode(self.end_token_str.as_str(), false) {
-                    let ids = encoded.get_ids();
-                    if ids.len() != 1 || !self.end_token_ids.contains(&ids[0]) {
-                        use_special = false;
-                    }
-                } else {
-                    use_special = false;
-                }
-            }
-            if use_special {
-                tool_call_end_ids.extend(self.end_token_ids.iter().copied());
-                used_special = true;
-            }
+    /// Only an exact vocabulary entry is a native marker. A single UNK
+    /// token (or one surviving piece of a split tag) is not a control.
+    fn resolved_ids(tokenizer: &Tokenizer, marker: &str, configured: &HashSet<u32>) -> Vec<u32> {
+        if marker.is_empty() {
+            return configured.iter().copied().collect();
         }
-
-        if !used_special && !self.end_token_str.is_empty() && self.end_token_str.starts_with('<') {
-            // Only use text tags that look like explicit tool markers to avoid false positives.
-            if let Ok(encoded) = tokenizer.encode(self.end_token_str.as_str(), false) {
-                let ids = encoded.get_ids();
-                if ids.len() == 1 {
-                    tool_call_end_ids.push(ids[0]);
-                }
-            }
+        match native::single(tokenizer, marker) {
+            Some(id) if configured.contains(&id) => configured.iter().copied().collect(),
+            Some(id) if marker.starts_with('<') => vec![id],
+            _ => vec![],
         }
-
-        tool_call_end_ids
     }
 
-    /// Resolve tool call start token IDs using tokenizer and the validated config.
+    pub fn tool_call_end_ids(&self, tokenizer: &Tokenizer) -> Vec<u32> {
+        Self::resolved_ids(tokenizer, &self.end_token_str, &self.end_token_ids)
+    }
+
     pub fn tool_call_start_ids(&self, tokenizer: &Tokenizer) -> Vec<u32> {
-        let mut tool_call_start_ids: Vec<u32> = Vec::new();
-
-        let mut used_special = false;
-        if self.has_start_tokens() {
-            let mut use_special = true;
-            if !self.start_token_str.is_empty() {
-                if let Ok(encoded) = tokenizer.encode(self.start_token_str.as_str(), false) {
-                    let ids = encoded.get_ids();
-                    if ids.len() != 1 || !self.start_token_ids.contains(&ids[0]) {
-                        use_special = false;
-                    }
-                } else {
-                    use_special = false;
-                }
-            }
-            if use_special {
-                tool_call_start_ids.extend(self.start_token_ids.iter().copied());
-                used_special = true;
-            }
-        }
-
-        if !used_special
-            && !self.start_token_str.is_empty()
-            && self.start_token_str.starts_with('<')
-        {
-            // Only use text tags that look like explicit tool markers to avoid false positives.
-            if let Ok(encoded) = tokenizer.encode(self.start_token_str.as_str(), false) {
-                let ids = encoded.get_ids();
-                if ids.len() == 1 {
-                    tool_call_start_ids.push(ids[0]);
-                }
-            }
-        }
-
-        tool_call_start_ids
+        Self::resolved_ids(tokenizer, &self.start_token_str, &self.start_token_ids)
     }
 
     fn matches_single_token(tokenizer: &Tokenizer, text: &str, token_ids: &HashSet<u32>) -> bool {
-        if text.is_empty() {
-            return false;
-        }
-        match tokenizer.encode(text, false) {
-            Ok(encoded) => {
-                let ids = encoded.get_ids();
-                ids.len() == 1 && token_ids.contains(&ids[0])
-            }
-            Err(_) => false,
-        }
+        native::single(tokenizer, text).is_some_and(|id| token_ids.contains(&id))
     }
 
     fn try_rebind_single_token_id(
@@ -696,26 +634,12 @@ impl ToolConfig {
         text: &str,
         token_ids: &mut HashSet<u32>,
     ) -> bool {
-        if text.is_empty() {
+        let Some(id) = native::single(tokenizer, text) else {
             return false;
-        }
-
-        if let Ok(encoded) = tokenizer.encode(text, false) {
-            let ids = encoded.get_ids();
-            if ids.len() == 1 {
-                token_ids.clear();
-                token_ids.insert(ids[0]);
-                return true;
-            }
-        }
-
-        if let Some(id) = tokenizer.get_vocab(true).get(text).copied() {
-            token_ids.clear();
-            token_ids.insert(id);
-            return true;
-        }
-
-        false
+        };
+        token_ids.clear();
+        token_ids.insert(id);
+        true
     }
 }
 
@@ -733,9 +657,10 @@ pub struct StreamToolParser {
     accumulated_output: String,
     // Reasoning block tracking
     active_reasoning_end: Option<String>,
-    think_tokens: Option<deepseek::ThinkTokens>,
+    native: native::Markers,
     // Code block tracking
     in_code_block: bool,
+    fence_ticks: u8,
     // Set when incremental parsing found ToolCallItem(s) for the latest processed token.
     saw_buffer_parse_activity: bool,
     // Set when any parsing activity occurs during the current buffering window.
@@ -794,13 +719,38 @@ pub fn strip_reasoning_blocks(text: &str) -> String {
 /// This happens for templates that prefill `<think>` in `add_generation_prompt`.
 /// Returns the corresponding end marker if matched.
 pub fn detect_prefilled_reasoning_end_marker(prompt: &str) -> Option<String> {
+    prefilled_pair(prompt).map(|(_, end)| end.to_owned())
+}
+
+fn prefilled_pair(prompt: &str) -> Option<(&'static str, &'static str)> {
     let trimmed = prompt.trim_end();
-    for &(start, end) in REASONING_MARKERS {
-        if trimmed.ends_with(start) {
-            return Some(end.to_string());
+    REASONING_MARKERS
+        .iter()
+        .copied()
+        .find(|(start, _)| trimmed.ends_with(start))
+}
+
+/// Only a template control can prefill reasoning. An ordinary-text suffix
+/// can have exactly the same decoded spelling, even after an earlier turn
+/// containing a real opener.
+pub(crate) fn prefilled_reasoning_end(
+    prompt: &str,
+    ids: &[u32],
+    tokenizer: &Tokenizer,
+) -> Option<String> {
+    let (start, end) = prefilled_pair(prompt)?;
+    if let Some(open) = native::single(tokenizer, start) {
+        for &id in ids.iter().rev() {
+            if id == open {
+                return Some(end.to_owned());
+            }
+            if !tokenizer.decode(&[id], false).ok()?.trim().is_empty() {
+                return None;
+            }
         }
+        return None;
     }
-    None
+    Some(end.to_owned())
 }
 
 impl StreamToolParser {
@@ -872,8 +822,9 @@ impl StreamToolParser {
             streaming_calls: Vec::new(),
             accumulated_output: String::new(),
             active_reasoning_end: None,
-            think_tokens: None,
+            native: Default::default(),
             in_code_block: false,
+            fence_ticks: 0,
             saw_buffer_parse_activity: false,
             buffer_had_parse_activity: false,
             pending_end_marker_candidate: false,
@@ -984,7 +935,10 @@ impl StreamToolParser {
     async fn process_xml_chunk(&mut self, text: &str) -> StreamResult {
         self.buffer.push_str(text);
         if self.state == ParserState::Normal {
-            if self.in_code_block || (self.in_reasoning() && !self.detect_tools_in_reasoning) {
+            if (self.in_code_block && !self.native.has_dsml())
+                || (self.in_reasoning()
+                    && (self.native.has_reasoning() || !self.detect_tools_in_reasoning))
+            {
                 return StreamResult::Content(std::mem::take(&mut self.buffer));
             }
             let (start, end) = if self.config.start_token_str == DSML_START {
@@ -992,6 +946,16 @@ impl StreamToolParser {
             } else {
                 muse::opener(&self.buffer)
             };
+            if let Some(tag) = end {
+                let offset = self.accumulated_output.len() - self.buffer.len() + tag;
+                if !self.native.matches_dsml(&self.buffer[tag..], offset)
+                    || (self.in_code_block
+                        && self.native.has_dsml()
+                        && !self.accumulated_output[..offset].ends_with("\n\n"))
+                {
+                    return StreamResult::Content(std::mem::take(&mut self.buffer));
+                }
+            }
             let prose = self.buffer.drain(..start).collect();
             if let Some(end) = end {
                 self.buffer.drain(..end - start);
@@ -1004,10 +968,30 @@ impl StreamToolParser {
             }
         }
 
+        // Wait for EOS inside a fence. If prose or a closing fence follows,
+        // release the literal example in order, including its separator.
+        if self.in_code_block && self.native.has_dsml() {
+            if self.pending_end_marker_candidate && !text.trim().is_empty() {
+                self.pending_end_marker_candidate = false;
+                self.state = ParserState::Normal;
+                self.fence_ticks = 0;
+                self.update_code_block_state(text);
+                return StreamResult::Content(format!("\n\n{}", std::mem::take(&mut self.buffer)));
+            }
+            if !self.pending_end_marker_candidate && self.buffer.trim_end().ends_with(DSML_END) {
+                self.pending_end_marker_candidate = true;
+            }
+            return StreamResult::Buffering;
+        }
+
         // A chunk may join the close of one call to the start of the next.
         // Retain both until a complete boundary so neither tag is split off.
         if self.buffer.trim_end().ends_with(&self.config.end_token_str)
             && self.has_complete_tool_envelope()
+            && self.native.matches_dsml(
+                &self.buffer,
+                self.accumulated_output.len() - self.buffer.len(),
+            )
         {
             let calls = self.parse_complete_with_fallback(&self.buffer).await;
             if !calls.is_empty() {
@@ -1019,14 +1003,6 @@ impl StreamToolParser {
         StreamResult::Buffering
     }
 
-    /// Bind native controls only for dialects that define their token
-    /// semantics. Other families retain their existing text adapters.
-    pub(crate) fn bind_reasoning_tokens(&mut self, tokenizer: &Tokenizer) {
-        if self.config.start_token_str == DSML_START {
-            self.think_tokens = deepseek::ThinkTokens::new(tokenizer);
-        }
-    }
-
     /// Both API adapters consume the same classification. The XML parser
     /// can hold a few bytes of prose preceding a marker, so route those
     /// bytes using the state before consuming the marker.
@@ -1036,31 +1012,19 @@ impl StreamToolParser {
         text: &str,
         parse_tools: bool,
     ) -> (StreamResult, TextChannel) {
-        let channel = match self.think_tokens {
-            None => TextChannel::Unclassified,
-            Some(_) if self.in_reasoning() => TextChannel::Reasoning,
-            Some(_) => TextChannel::Assistant,
-        };
-        let boundary = self
-            .think_tokens
-            .filter(|_| self.state == ParserState::Normal && !self.in_code_block)
-            .and_then(|tokens| tokens.boundary(ids, text));
-        let mut result = if parse_tools {
+        let channel = self.channel();
+        self.native.saw_reasoning |= self.in_reasoning();
+        if let Some(control) = self.reasoning_control(ids, text) {
+            return (control, channel);
+        }
+        let result = if parse_tools {
             self.process_delta(ids, text).await
         } else {
-            if self.think_tokens.is_some() {
+            if self.native.has_reasoning() {
                 self.update_code_block_state(text);
             }
             StreamResult::Content(text.to_owned())
         };
-        if let Some(open) = boundary {
-            self.active_reasoning_end = open.then(|| "</think>".to_string());
-            if let StreamResult::Content(prose) = &mut result {
-                if prose.ends_with(text) {
-                    prose.truncate(prose.len() - text.len());
-                }
-            }
-        }
         (result, channel)
     }
 
@@ -1074,6 +1038,8 @@ impl StreamToolParser {
     async fn process_delta(&mut self, ids: &[u32], token_text: &str) -> StreamResult {
         let token_id = ids.last().copied().unwrap_or_default();
         self.saw_buffer_parse_activity = false;
+        self.native
+            .record(ids, token_text, self.accumulated_output.len());
         // Always accumulate
         self.accumulated_output.push_str(token_text);
 
@@ -1083,7 +1049,7 @@ impl StreamToolParser {
         // corrupt the reasoning/code-block tracking used for Normal-mode gating.
         if !matches!(self.state, ParserState::Buffering) {
             self.update_code_block_state(token_text);
-            if self.think_tokens.is_none() {
+            if !self.native.has_reasoning() {
                 self.update_reasoning_state(token_text);
             }
         }
@@ -1103,7 +1069,9 @@ impl StreamToolParser {
                 if self.in_code_block {
                     return StreamResult::Content(token_text.to_string());
                 }
-                if self.in_reasoning() && !self.detect_tools_in_reasoning {
+                if self.in_reasoning()
+                    && (self.native.has_reasoning() || !self.detect_tools_in_reasoning)
+                {
                     return StreamResult::Content(token_text.to_string());
                 }
                 // Check for start trigger
@@ -1251,6 +1219,31 @@ impl StreamToolParser {
             return None;
         }
 
+        if self.native.has_dsml() {
+            self.pending_end_marker_candidate = false;
+            let text = std::mem::take(&mut self.buffer);
+            self.state = ParserState::Normal;
+            if text.trim_end().ends_with(DSML_END)
+                && self
+                    .native
+                    .matches_dsml(&text, self.accumulated_output.len() - text.len())
+            {
+                let calls = self.parse_dsml(&text).await;
+                if !calls.is_empty() {
+                    return Some(BufferedFinalizeResult::ToolCalls(calls));
+                }
+            }
+            return Some(BufferedFinalizeResult::FlushBuffer(text));
+        }
+        // A text spelling of a configured closing ID must not turn into a
+        // native end marker during the last-chance parse.
+        if self.config.has_end_tokens()
+            && !self.config.end_token_str.is_empty()
+            && self.buffer.trim_end().ends_with(&self.config.end_token_str)
+            && !self.pending_end_marker_candidate
+        {
+            return Some(BufferedFinalizeResult::FlushBuffer(self.take_buffer()));
+        }
         crate::log_warn!("Stream ended while buffering a tool call; attempting final parse");
 
         let buffered_text = self.buffer.clone();
@@ -1322,15 +1315,13 @@ impl StreamToolParser {
             &self.config.end_token_str,
         );
 
-        // Re-derive code-block state: count fences in full output.
-        let mut code_block_count = 0usize;
-        for line in text.lines() {
-            if line.trim().starts_with("```") {
-                code_block_count += 1;
-            }
-        }
-        self.in_code_block = code_block_count % 2 == 1;
+        self.in_code_block = false;
+        self.fence_ticks = 0;
+        self.update_code_block_state(&text);
 
+        if self.native.has_reasoning() {
+            return;
+        }
         // Re-derive reasoning state: find the last unmatched reasoning start.
         self.active_reasoning_end = None;
         for &(start, end) in REASONING_MARKERS {
@@ -1390,13 +1381,20 @@ impl StreamToolParser {
         masked
     }
 
-    /// Update code-block fence tracking from the current token.
-    /// Only counts fences in the token text itself (incremental) to avoid
-    /// re-scanning the entire accumulated output on every token.
+    /// Count a line-leading fence once even when its backticks arrive
+    /// separately. Three also marks a line whose prefix is already settled.
     fn update_code_block_state(&mut self, token_text: &str) {
-        for line in token_text.lines() {
-            if line.trim().starts_with("```") {
-                self.in_code_block = !self.in_code_block;
+        for byte in token_text.bytes() {
+            match byte {
+                b'\n' => self.fence_ticks = 0,
+                b' ' | b'\t' | b'\r' if self.fence_ticks == 0 => {}
+                b'`' if self.fence_ticks < 3 => {
+                    self.fence_ticks += 1;
+                    if self.fence_ticks == 3 {
+                        self.in_code_block = !self.in_code_block;
+                    }
+                }
+                _ => self.fence_ticks = 3,
             }
         }
     }

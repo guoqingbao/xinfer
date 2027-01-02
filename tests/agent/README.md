@@ -164,6 +164,14 @@ python3 -m venv /tmp/xinfer-sdk-tests
 
 This exercises streaming and non-streaming requests on Responses, Chat Completions and Anthropic Messages, assistant phases, manual and stored history, strict schemas, allowed, named and required tools, automatic and disabled choices, quoted control markers, Anthropic token counting, parallel results in reverse order and invalid histories. The answer checks require a model that can follow the fixture instructions. Tested with Qwen3-4B and Qwen3.5-4B.
 
+For a focused check of prompt encoding and generated control IDs, run
+`/tmp/xinfer-sdk-tests/bin/python tests/agent/marker_roundtrip.py --url http://127.0.0.1:19100`.
+It compares the model's native markers with identical user text, checks
+streamed answers and calls with thinking enabled and disabled, then replays
+a synthetic tool result in streaming and non-streaming chat. This test
+requires a tokenizer with known control IDs and a model that supports
+automatic tool selection. It does not run commands from the model.
+
 ## Agent context and file paging
 
 Use a fresh, disposable project and a server with `--max-model-len 4096`. Generate these two UTF-8 files in the empty project.

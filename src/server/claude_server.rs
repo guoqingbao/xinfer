@@ -2562,10 +2562,7 @@ pub async fn messages(
             let use_claude_thinking_stream = anthropic_thinking_enabled;
             let mut thinking_stream =
                 use_claude_thinking_stream.then(ClaudeThinkingStreamEmitter::new);
-            if use_claude_thinking_stream {
-                tool_parser.bind_reasoning_tokens(stream.tokenizer());
-                tool_parser.set_detect_tools_in_reasoning(true);
-            }
+            tool_parser.bind_tokens(stream.tokenizer(), use_claude_thinking_stream);
 
             let mut current_stream = stream;
             'stream: loop {
@@ -2611,7 +2608,11 @@ pub async fn messages(
                                 if text.is_empty() {
                                     continue;
                                 }
-                                if should_parse_tools && tool_parser.contains_tool_markup(&text) {
+                                if should_parse_tools
+                                    && !tool_parser.in_reasoning()
+                                    && !tool_parser.has_native_tools()
+                                    && tool_parser.contains_tool_markup(&text)
+                                {
                                     suppressed_tool_markup.push_str(&text);
                                     crate::log_warn!(
                                             "[Seq {}] Suppressing {} tool-markup chars pending final tool parsing",
@@ -2840,7 +2841,8 @@ pub async fn messages(
                                                     let _ = thinking_stream
                                                         .as_mut()
                                                         .expect("thinking stream emitter")
-                                                        .push_chunk(
+                                                        .push_delta(
+                                                            tool_parser.channel(),
                                                             &stream_ctx,
                                                             stream_logger
                                                                 .as_ref()
@@ -2860,7 +2862,7 @@ pub async fn messages(
                                     }
                                 }
                             }
-                            if pending_tool_calls.is_empty() {
+                            if pending_tool_calls.is_empty() && tool_parser.allow_text_reparse() {
                                 let accumulated = tool_parser.accumulated_output().to_string();
                                 let reparsed =
                                     tool_parser.parse_complete_with_fallback(&accumulated).await;
@@ -3316,6 +3318,9 @@ pub async fn messages(
                 }
             }
         };
+        let prefilled = preprocessed.first().and_then(|pp| {
+            crate::server::parser::prefilled_reasoning_end(&pp.prompt, &pp.token_ids, &tokenizer)
+        });
         let receivers = {
             let mut e = data.engine.write();
             match e.generate_sync(preprocessed, image_data, &logger) {
@@ -3338,7 +3343,9 @@ pub async fn messages(
             l.log_start_response();
         }
         let results =
-            match LLMEngine::collect_sync_results(receivers, tokenizer, logger.clone()).await {
+            match LLMEngine::collect_results_with_ids(receivers, tokenizer.clone(), logger.clone())
+                .await
+            {
                 Ok(results) => results,
                 Err(err) => {
                     return ClaudeResponder::Error(
@@ -3354,7 +3361,7 @@ pub async fn messages(
                 }
             };
 
-        let output = match results.into_iter().next() {
+        let (mut output, ids) = match results.into_iter().next() {
             Some(output) => output,
             None => {
                 return ClaudeResponder::Error(
@@ -3370,16 +3377,51 @@ pub async fn messages(
             }
         };
 
-        let tool_parser = StreamToolParser::new_with_config(
+        let mut tool_parser = StreamToolParser::new_with_config(
             &model_type,
             parser_model_id.clone(),
             tool_config.clone(),
             resolved_tools.clone(),
             enforce_parser.clone(),
         );
-        let mut parsed_calls = tool_parser
-            .parse_complete_with_fallback(&output.decode_output)
-            .await;
+        tool_parser.set_initial_reasoning_end_marker(prefilled);
+        let parsed = match tool_parser
+            .parse_completion(
+                &tokenizer,
+                &model_type,
+                &ids,
+                use_claude_thinking_blocks,
+                !resolved_tools.is_empty(),
+            )
+            .await
+        {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                return ClaudeResponder::Error(
+                    ClaudeErrorResponse {
+                        response_type: "error".into(),
+                        error: ClaudeErrorBody {
+                            error_type: "server_error".into(),
+                            message: format!("Decoding completion failed: {e}"),
+                        },
+                    },
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                )
+            }
+        };
+        let parsed_by_id = parsed.is_some();
+        let mut native_reasoning = None;
+        let mut parsed_calls = if let Some(parsed) = parsed {
+            output.decode_output = parsed.content;
+            native_reasoning = parsed.reasoning;
+            parsed.calls
+        } else if resolved_tools.is_empty() {
+            vec![]
+        } else {
+            tool_parser
+                .parse_complete_with_fallback(&output.decode_output)
+                .await
+        };
         let dropped = retain_tool_calls_forced_name(&mut parsed_calls, forced_tool_name.as_deref());
         if dropped > 0 {
             crate::log_warn!(
@@ -3422,7 +3464,26 @@ pub async fn messages(
                 );
             }
         }
-        let content = if has_tool_calls {
+        let content = if parsed_by_id && (native_reasoning.is_some() || !use_claude_thinking_blocks)
+        {
+            let mut blocks = Vec::new();
+            if let Some(thinking) = native_reasoning.filter(|s| !s.is_empty()) {
+                blocks.push(ClaudeContentBlockOut::Thinking {
+                    thinking,
+                    signature: Some(encode_synthetic_thinking_signature(" ")),
+                });
+            }
+            let text = if has_tool_calls {
+                output.decode_output
+            } else {
+                invalid_feedback.unwrap_or(output.decode_output)
+            };
+            if !text.is_empty() || (blocks.is_empty() && !has_tool_calls) {
+                blocks.push(ClaudeContentBlockOut::Text { text });
+            }
+            blocks.extend(tool_calls_to_blocks(&valid_calls));
+            blocks
+        } else if has_tool_calls {
             if use_claude_thinking_blocks {
                 let parsed = parse_claude_assistant_output(&output.decode_output);
                 let mut blocks = parsed
@@ -3586,7 +3647,10 @@ pub async fn count_tokens(
     let engine = data.engine.read();
     let mut template = engine.get_chat_template();
     template.set_messages(&messages);
-    let prompt = match template.apply_chat_template(&Vec::new(), false) {
+    let tools = claude_tools_to_tools(message_request.tools.as_deref().unwrap_or_default());
+    let tokenizer = engine.tokenizer.clone();
+    drop(engine);
+    let prompt = match template.render_prompt(&tools, false) {
         Ok(prompt) => prompt,
         Err(err) => {
             return ClaudeResponder::Error(
@@ -3602,8 +3666,7 @@ pub async fn count_tokens(
         }
     };
 
-    let tokenizer = engine.tokenizer.clone();
-    let encoding = match tokenizer.encode(prompt.as_str(), true) {
+    let (_, ids) = match prompt.encode(&tokenizer, true) {
         Ok(encoding) => encoding,
         Err(err) => {
             return ClaudeResponder::Error(
@@ -3620,7 +3683,7 @@ pub async fn count_tokens(
     };
 
     ClaudeResponder::TokenCount(ClaudeTokenCountResponse {
-        input_tokens: encoding.get_ids().len(),
+        input_tokens: ids.len(),
     })
 }
 
