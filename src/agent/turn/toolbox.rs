@@ -8,7 +8,11 @@ pub(super) fn definitions(write: bool, local: bool, web: bool) -> Vec<Value> {
     if !local {
         return tools;
     }
-    let path = json!({"type":"string","description":"File path relative to the working directory, or an absolute path inside it"});
+    let path = json!({"type":"string","description": if write {
+        "Absolute or relative file path, including ../ for a sibling project"
+    } else {
+        "File path relative to the working directory, or an absolute path inside it"
+    }});
     for tool in &mut tools {
         let f = &mut tool["function"];
         let (name, description, fields, required) = match f["name"].as_str() {
@@ -31,7 +35,7 @@ pub(super) fn definitions(write: bool, local: bool, web: bool) -> Vec<Value> {
             Some("run") => ("bash", "Execute a foreground Bash command for builds, tests, Git and shell operations. Each invocation starts in the working directory. Prefer dedicated file tools. Combine dependent commands with &&. Use start_process for a persistent server.",
                 json!({"command":{"type":"string","description":"Shell command"},
                     "description":{"type":"string","description":"Explain the purpose of this command in a short phrase"},
-                    "workdir":{"type":"string","description":"Optional working directory within this workspace"},
+                    "workdir":{"type":"string","description":"Optional absolute or relative working directory"},
                     "timeout":{"type":"integer","minimum":1,"maximum":600000,"description":"Timeout in milliseconds, default 120000"}}),
                 json!(["command","description"])),
             _ => continue,
