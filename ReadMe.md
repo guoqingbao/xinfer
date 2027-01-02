@@ -189,6 +189,7 @@ See the [MoE expert offloading guide](docs/moe_offload.md) for configuration and
 * ✅ GLM4 MoE (4.6/4.7)
 * ✅ GLM4.7 Flash
 * ✅ GLM 5.2 (DeepSeek V3.2 DSA architecture)
+* [GLM 5.3, 5.3 Flash and 5.4](docs/glm5.md) (experimental text inference, safetensors and GGUF)
 * ✅ DeepSeek V3/R1/V3.2
 * ✅ **[DeepSeek V4.1 Flash](docs/deepseek41.md)** (DSpark-3, expert weight offloading, 1-bit and 2-bit GGUF)
 * ✅ Phi3 / Phi4 (Phi-3, Phi-4, Phi-4-mini, etc.)

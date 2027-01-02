@@ -1087,11 +1087,15 @@ pub enum ModelType {
     LLaMa4,
     MiniMax,
     Neutrino2,
+    Glm5Family,
 }
 impl ModelType {
     /// Convert architecture string to ModelType
     pub fn from_architectures(architectures: &[String]) -> Option<Self> {
         architectures.first().and_then(|arch| match arch.as_str() {
+            "Glm5NextForConditionalGeneration"
+            | "GlmLoopForConditionalGeneration"
+            | "Glm5DsaForCausalLM" => Some(ModelType::Glm5Family),
             "Neutrino2" => Some(ModelType::Neutrino2),
             "Qwen3ForCausalLM" => Some(ModelType::Qwen3),
             "Qwen3MoEForCausalLM" => Some(ModelType::Qwen3MoE),

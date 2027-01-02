@@ -152,7 +152,7 @@ pub fn new_device(ordinal: usize) -> Result<Device> {
 }
 
 /// GGUF integer array elements may be stored as u32 or i32.
-fn gguf_value_u32(v: &candle_core::quantized::gguf_file::Value) -> Option<u32> {
+pub(crate) fn gguf_value_u32(v: &candle_core::quantized::gguf_file::Value) -> Option<u32> {
     v.to_u32()
         .ok()
         .or_else(|| v.to_i32().ok().and_then(|x| u32::try_from(x).ok()))
@@ -170,6 +170,8 @@ pub(crate) fn canonical_gguf_arch(arch: &str) -> String {
         "gemma3" => "Gemma3ForConditionalGeneration".to_string(),
         "gemma4" => "Gemma4ForConditionalGeneration".to_string(),
         "mistral3" => "Mistral3ForConditionalGeneration".to_string(),
+        "glm5-next" => "Glm5NextForConditionalGeneration".into(),
+        "glm-loop" => "GlmLoopForConditionalGeneration".into(),
         "glm-dsa" => "GlmMoeDsaForCausalLM".to_string(),
         "deepseek2" => "DeepseekV3ForCausalLM".to_string(),
         _ => arch.to_owned(),
@@ -189,8 +191,11 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
     let head_count = md_get(format!("{arch}.attention.head_count").as_str())?.to_u32()? as usize;
     let canonical_arch = canonical_gguf_arch(arch);
 
-    let head_count_kv =
-        md_get(format!("{arch}.attention.head_count_kv").as_str())?.to_u32()? as usize;
+    let head_count_kv = if arch == "glm5-next" {
+        1
+    } else {
+        md_get(format!("{arch}.attention.head_count_kv").as_str())?.to_u32()? as usize
+    };
 
     let head_dim = md_get(format!("{arch}.attention.key_length").as_str());
     let head_dim = if head_dim.is_ok() {
@@ -456,7 +461,14 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
         }
     } else if matches!(
         arch.as_str(),
-        "qwen3moe" | "qwen2moe" | "qwen35moe" | "qwen4exp" | "glm-dsa" | "deepseek2"
+        "qwen3moe"
+            | "qwen2moe"
+            | "qwen35moe"
+            | "qwen4exp"
+            | "glm-dsa"
+            | "glm5-next"
+            | "glm-loop"
+            | "deepseek2"
     ) {
         let expert_feed_forward_length =
             md_get(format!("{arch}.expert_feed_forward_length").as_str())?.to_u32()? as usize;
@@ -495,7 +507,10 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
             md_get(format!("{arch}.expert_shared_feed_forward_length").as_str());
         let expert_shared_feed_forward_length = if expert_shared_feed_forward_length.is_ok() {
             Some(expert_shared_feed_forward_length.unwrap().to_u32()? as usize)
-        } else if arch == "glm4moe" || arch == "glm-dsa" || arch == "deepseek2" {
+        } else if matches!(arch.as_str(), "glm4moe" | "glm-loop" | "glm5-next")
+            || arch == "glm-dsa"
+            || arch == "deepseek2"
+        {
             Some(expert_feed_forward_length)
         } else {
             None
@@ -842,6 +857,7 @@ pub fn config_from_gguf<R: std::io::Seek + std::io::Read>(
         expert_dtype: None,
     };
 
+    crate::models::glm5::config::apply_gguf(&mut cfg, ct, arch)?;
     if arch == "deepseek41" {
         // The metadata-only first shard has no output tensors.
         cfg.tie_word_embeddings = Some(false);
@@ -1731,6 +1747,26 @@ pub fn init_config_tokenizer(
                 merge_multimodal_top_level_config(&mut config, &root)?;
                 config.extra_config_json = Some(raw);
                 config
+            } else if matches!(
+                cfg.architectures
+                    .as_deref()
+                    .and_then(ModelType::from_architectures),
+                Some(ModelType::Glm5Family)
+            ) {
+                let raw =
+                    std::fs::read_to_string(&config_path).map_err(candle_core::Error::wrap)?;
+                let root: serde_json::Value =
+                    serde_json::from_str(&raw).map_err(candle_core::Error::wrap)?;
+                let mut text = root["text_config"].clone();
+                text["architectures"] = root["architectures"].clone();
+                let mut config: Config =
+                    serde_json::from_value(text.clone()).map_err(candle_core::Error::wrap)?;
+                config.moe_cfg =
+                    Some(serde_json::from_value(text).map_err(candle_core::Error::wrap)?);
+                merge_multimodal_top_level_config(&mut config, &root)?;
+                config.extra_config_json = Some(raw);
+                config.is_multi_model = Some(false);
+                config
             } else if cfg.text_config.is_some() && cfg.vision_config.is_some() {
                 crate::log_warn!("Multimodel model {:?} detected!", cfg.architectures);
                 let raw_config = std::fs::read(&config_path).map_err(candle_core::Error::wrap)?;
@@ -1901,11 +1937,18 @@ pub fn init_config_tokenizer(
                     );
                 }
             }
+            let glm_mx = qcfg.quant_method == "mxfp8"
+                && config
+                    .architectures
+                    .as_ref()
+                    .and_then(|v| v.first())
+                    .is_some_and(|s| s == "GlmLoopForConditionalGeneration");
             assert!(
                 qcfg.quant_method == "gptq"
                     || qcfg.quant_method == "awq"
                     || qcfg.quant_method == "compressed-tensors"
                     || qcfg.quant_method == "fp8"
+                    || glm_mx
                     || qcfg.quant_method == "mxfp4"
                     || qcfg.quant_method == "nvfp4",
                 "Invalid quantization format! Only `gptq`, `awq`, `compressed-tensors`, `fp8`, `mxfp4` and `nvfp4` supported, got `{}`",
@@ -1974,6 +2017,17 @@ pub fn init_config_tokenizer(
             }
         }
 
+        crate::models::glm5::config::normalize_dsa(&mut config)?;
+        if matches!(
+            config
+                .architectures
+                .as_deref()
+                .and_then(ModelType::from_architectures),
+            Some(ModelType::Glm5Family)
+        ) {
+            let p = crate::models::glm5::config::Plan::parse(&config)?;
+            config.head_dim = Some(p.qk_nope_head_dim + p.qk_rope_head_dim);
+        }
         config.quant = econfig.isq.clone();
         let tokenizer_config_path = model_pathes.get_tokenizer_config_filename();
         let mut config_tokenizer: TokenizerConfig = {
@@ -2386,6 +2440,9 @@ pub fn is_no_cuda_graph_supprt(architectures: String) -> bool {
         "HYV4FlashForCausalLM",
         "HYV4FlashForConditionalGeneration",
         "hy_v4_flash",
+        "Glm5NextForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
+        "Glm5DsaForCausalLM",
     ];
 
     #[cfg(not(feature = "flashinfer"))]
@@ -2550,6 +2607,12 @@ pub fn get_arch_rope(
         "Glm4MoeLiteForCausalLM" | "glm4moelite" => (
             ModelType::GLM4MoeLite,
             "[gMASK]<sop><|user|>{}<|assistant|>".to_string(),
+        ),
+        "Glm5NextForConditionalGeneration"
+        | "GlmLoopForConditionalGeneration"
+        | "Glm5DsaForCausalLM" => (
+            ModelType::Glm5Family,
+            "[gMASK]<sop><|user|>{}<|assistant|><think>".into(),
         ),
         "GlmMoeDsaForCausalLM" => (
             ModelType::GLM5,

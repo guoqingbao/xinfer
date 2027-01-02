@@ -479,6 +479,7 @@ impl ToolConfig {
             | ModelType::GLM4
             | ModelType::GLM4MoE
             | ModelType::GLM4MoeLite
+            | ModelType::Glm5Family
             | ModelType::GLM5
             | ModelType::Yi
             | ModelType::StableLM
@@ -769,6 +770,7 @@ impl StreamToolParser {
         enforce_parser: Option<String>,
     ) -> Self {
         let parse_strategy = match model_type {
+            ModelType::Glm5Family => "glm47_moe",
             ModelType::Mistral | ModelType::Mistral3VL => "mistral_list",
             ModelType::Gemma4 => "gemma4",
             ModelType::LLaMa4 => "pythonic",
@@ -1923,9 +1925,11 @@ impl StreamToolParser {
             | ModelType::MuseGlimmer => "json",
             ModelType::LLaMa4 => "pythonic",
             ModelType::Phi | ModelType::Phi4 => "qwen",
-            ModelType::GLM4 | ModelType::GLM4MoE | ModelType::GLM4MoeLite | ModelType::GLM5 => {
-                "glm47_moe"
-            }
+            ModelType::GLM4
+            | ModelType::GLM4MoE
+            | ModelType::GLM4MoeLite
+            | ModelType::Glm5Family
+            | ModelType::GLM5 => "glm47_moe",
             ModelType::Yi | ModelType::StableLM => "qwen",
             ModelType::DeepSeek => "deepseek",
             ModelType::DeepSeekV4 => "deepseek_v41",
@@ -2591,7 +2595,7 @@ impl StreamToolParser {
 
     fn uses_glm_xml(&self) -> bool {
         let id = self.model_id.to_ascii_lowercase();
-        id.contains("glm")
+        (self.parse_strategy == "glm47_moe" || id.contains("glm"))
             && !self.uses_minimax_xml()
             && self.config.start_token_str == "<tool_call>"
             && self.config.end_token_str == "</tool_call>"
@@ -2966,8 +2970,7 @@ mod tests {
             .contains("Beijing"));
     }
 
-    async fn muse_stream(chunks: &[&str]) -> (String, Vec<ToolCall>) {
-        let model = ModelType::MuseGlimmer;
+    async fn stream_calls(model: ModelType, chunks: &[&str]) -> (String, Vec<ToolCall>) {
         let search = crate::tools::function_tool("search", "Search files")
             .param("query", "string", "Pattern", true)
             .param("context", "integer", "Lines", false)
@@ -3024,7 +3027,7 @@ mod tests {
                 .step_by(width)
                 .map(|i| &input[chars[i]..chars[(i + width).min(chars.len() - 1)]])
                 .collect();
-            let (text, calls) = muse_stream(&chunks).await;
+            let (text, calls) = stream_calls(ModelType::MuseGlimmer, &chunks).await;
             assert_eq!(text, progress, "width {width}");
             assert_eq!(calls.len(), 2, "width {width}");
             for (call, pattern) in calls.iter().zip(["lenient", query]) {
@@ -3048,7 +3051,7 @@ mod tests {
             "\n```",
             "\ntrailing <",
         ];
-        let (text, calls) = muse_stream(&chunks).await;
+        let (text, calls) = stream_calls(ModelType::MuseGlimmer, &chunks).await;
         assert!(calls.is_empty());
         assert_eq!(text, chunks.concat());
     }
@@ -3410,6 +3413,54 @@ abc
             .to_string();
 
         assert!(!parser.has_complete_tool_envelope());
+    }
+
+    #[tokio::test]
+    async fn glm5_stream_handles_split_xml_tags() {
+        let (text, calls) = stream_calls(
+            ModelType::Glm5Family,
+            &[
+                "<tool_",
+                "call>search<arg_key>que",
+                "ry</arg_key><arg_value>東京",
+                "</arg_value></tool_",
+                "call>",
+            ],
+        )
+        .await;
+        assert!(text.is_empty(), "{text}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "search");
+        let args: serde_json::Value =
+            serde_json::from_str(calls[0].function.arguments.as_ref().unwrap()).unwrap();
+        assert_eq!(args["query"], "東京");
+    }
+
+    #[tokio::test]
+    async fn glm5_xml_without_model_id() {
+        let model = ModelType::Glm5Family;
+        let tool = crate::tools::function_tool("weather", "Forecast")
+            .param("city", "string", "City", true)
+            .build();
+        let mut parser = StreamToolParser::new_with_config(
+            &model,
+            "local".into(),
+            ToolConfig::for_model_type(&model),
+            vec![tool],
+            None,
+        );
+        assert!(parser.uses_glm_xml());
+        parser.buffer =
+            "<tool_call>weather<arg_key>city</arg_key><arg_value>Paris</arg_value>".into();
+        assert!(!parser.has_complete_tool_envelope());
+        parser.buffer.push_str("</tool_call>");
+        assert!(parser.has_complete_tool_envelope());
+        let calls = parser.parse_complete_with_fallback(&parser.buffer).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "weather");
+        let args: serde_json::Value =
+            serde_json::from_str(calls[0].function.arguments.as_ref().unwrap()).unwrap();
+        assert_eq!(args["city"], "Paris");
     }
 
     #[test]
