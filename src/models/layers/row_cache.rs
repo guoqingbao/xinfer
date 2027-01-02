@@ -1,62 +1,82 @@
 //! Bounded cache of packed n-gram rows. Four-way sets grow lazily, and a
 //! cold read locks only its own set to coalesce concurrent misses.
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-pub(crate) const WAYS: usize = 4;
-struct Set<const N: usize> {
+const WAYS: usize = 4;
+struct Set {
     keys: [u32; WAYS],
-    rows: [[u8; N]; WAYS],
+    rows: Box<[u8]>,
     credit: [u8; WAYS],
     hand: usize,
 }
-impl<const N: usize> Set<N> {
-    fn empty() -> Self {
+impl Set {
+    fn empty(stride: usize) -> Self {
         Self {
             keys: [u32::MAX; WAYS],
-            rows: [[0; N]; WAYS],
+            rows: vec![0; stride * WAYS].into_boxed_slice(),
             credit: [0; WAYS],
             hand: 0,
         }
     }
-    fn get(&mut self, key: u32) -> Option<[u8; N]> {
+    fn get<const N: usize>(&mut self, key: u32) -> Option<[u8; N]> {
         let i = self.keys.iter().position(|&k| k == key)?;
         // Retain recurring n-grams across scans of unrelated text, but
         // bound the work needed to replace a previously popular entry.
         self.credit[i] = (self.credit[i] + 1).min(3);
-        Some(self.rows[i])
+        let stride = self.rows.len() / WAYS;
+        let mut row = [0; N];
+        row[..stride].copy_from_slice(&self.rows[i * stride..(i + 1) * stride]);
+        Some(row)
     }
-    fn put(&mut self, key: u32, row: [u8; N]) -> bool {
+    fn put(&mut self, key: u32, row: &[u8]) -> bool {
         while self.credit[self.hand] > 0 {
             self.credit[self.hand] -= 1;
             self.hand = (self.hand + 1) % WAYS;
         }
         let evicted = self.keys[self.hand] != u32::MAX;
         self.keys[self.hand] = key;
-        self.rows[self.hand] = row;
+        let stride = self.rows.len() / WAYS;
+        let start = self.hand * stride;
+        self.rows[start..start + stride].copy_from_slice(&row[..stride]);
         self.hand = (self.hand + 1) % WAYS;
         evicted
     }
 }
-type Bucket<const N: usize> = Mutex<Option<Box<Set<N>>>>;
+type Bucket = Mutex<Option<Box<Set>>>;
+/// N is the consumer's row width. Only the packed prefix is retained in RAM.
 pub(crate) struct RowCache<const N: usize> {
-    sets: Vec<Bucket<N>>,
+    sets: Vec<Bucket>,
+    stride: usize,
     pub(crate) used: AtomicU64,
     pub(crate) hits: AtomicU64,
     pub(crate) misses: AtomicU64,
 }
 impl<const N: usize> RowCache<N> {
-    // Charge the directory as well as payload, keys, and allocation padding.
-    pub(crate) const COST: usize =
-        std::mem::size_of::<Set<N>>() + std::mem::size_of::<Bucket<N>>() + 32;
+    // Account for the directory, keys, packed bytes and both allocations.
+    const fn cost(stride: usize) -> usize {
+        std::mem::size_of::<Set>() + std::mem::size_of::<Bucket>() + stride * WAYS + 64
+    }
+    #[cfg(test)]
+    pub(crate) const COST: usize = Self::cost(N);
+
     pub(crate) fn new(bytes: usize) -> Result<Self> {
-        let count = bytes / Self::COST;
+        Self::packed(bytes, N)
+    }
+
+    pub(crate) fn packed(bytes: usize, stride: usize) -> Result<Self> {
+        ensure!(
+            (1..=N).contains(&stride),
+            "invalid n-gram row size {stride} for {N}-byte output"
+        );
+        let count = bytes / Self::cost(stride);
         let mut sets = Vec::new();
         sets.try_reserve_exact(count)?;
         sets.resize_with(count, Default::default);
         Ok(Self {
             sets,
+            stride,
             used: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -65,7 +85,7 @@ impl<const N: usize> RowCache<N> {
     pub(crate) fn capacity(&self) -> usize {
         self.sets.len() * WAYS
     }
-    fn bucket(&self, key: u32) -> &Bucket<N> {
+    fn bucket(&self, key: u32) -> &Bucket {
         let hash = key.wrapping_mul(0x9e3779b9);
         &self.sets[(u64::from(hash) * self.sets.len() as u64 >> 32) as usize]
     }
@@ -80,11 +100,12 @@ impl<const N: usize> RowCache<N> {
         load: impl FnOnce() -> [u8; N],
     ) -> [u8; N] {
         if self.sets.is_empty() {
+            self.misses.fetch_add(1, Relaxed);
             counts.misses.fetch_add(1, Relaxed);
             return load();
         }
         let mut guard = self.bucket(key).lock();
-        let set = guard.get_or_insert_with(|| Box::new(Set::empty()));
+        let set = guard.get_or_insert_with(|| Box::new(Set::empty(self.stride)));
         if let Some(row) = set.get(key) {
             self.hits.fetch_add(1, Relaxed);
             counts.hits.fetch_add(1, Relaxed);
@@ -93,7 +114,7 @@ impl<const N: usize> RowCache<N> {
         self.misses.fetch_add(1, Relaxed);
         counts.misses.fetch_add(1, Relaxed);
         let row = load();
-        if set.put(key, row) {
+        if set.put(key, &row) {
             counts.evictions.fetch_add(1, Relaxed);
         } else {
             self.used.fetch_add(1, Relaxed);
@@ -253,5 +274,23 @@ fn packed_rows_reuse_across_queries_and_preserve_order() -> candle_core::Result<
     assert!(cache
         .gather(&data, &[64], &mut [0; 136], 136, true)
         .is_err());
+    Ok(())
+}
+
+#[test]
+fn packed_stride_is_independent_of_output_width() -> Result<()> {
+    assert!(RowCache::<64>::packed(4096, 0).is_err());
+    assert!(RowCache::<64>::packed(4096, 65).is_err());
+    for stride in [1, 13, 32, 63, 64] {
+        let bytes = RowCache::<64>::cost(stride);
+        let cache = RowCache::<64>::packed(bytes, stride)?;
+        assert_eq!(cache.capacity(), WAYS);
+        for i in 0..WAYS {
+            let mut row = [0; 64];
+            row[..stride].fill(1 + i as u8);
+            assert_eq!(cache.read(i as u32, || row), row);
+            assert_eq!(cache.try_read(i as u32), Some(row));
+        }
+    }
     Ok(())
 }

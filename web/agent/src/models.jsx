@@ -479,6 +479,7 @@ export function ServerSettings({ db, notify }) {
   const afterStop = db.desktop
     ? t('The app will return to model selection.', '应用将返回模型选择界面。')
     : t('Start xInfer from the terminal to reconnect.', '请在终端中重新启动 xInfer 后再连接。')
+  const preloaded = data?.engram_preloaded_bytes
   const disabled = !db.managed || !!status
   return (
     <>
@@ -542,23 +543,34 @@ export function ServerSettings({ db, notify }) {
             </button>
           </div>
         )}
-        {data?.engram_suggested_mib != null && (
+        {(preloaded != null || data?.engram_suggested_mib != null) && (
           <div className="draftOptions">
             <strong><Cpu />{t('Engram host memory', 'Engram 主机内存')}</strong>
-            <small>
-              {t('Cache rows on demand using 20% of available RAM, or load all weights at startup. Both options restart the server.',
-                 '按需缓存，使用 20% 的可用内存，或在启动时载入全部权重。两种操作均会重启服务。')}
-            </small>
-            <div className="modelLine">
-              <button className="secondary" disabled={disabled || busy || !!pending}
-                onClick={() => ask({ action: 'set_engram', enabled: false })}>
-                {t('Cache', '缓存')} · {memory(data.engram_suggested_mib * 1048576)}
-              </button>
-              <button className="secondary" disabled={disabled || busy || !!pending}
-                onClick={() => ask({ action: 'set_engram', enabled: true })}>
-                {t('Load all into RAM', '全部载入内存')}
-              </button>
-            </div>
+            {preloaded != null ? (
+              <strong>
+                <Check />
+                {t('All Engram weights preloaded into RAM', '全部 Engram 权重已预载入内存')} · {memory(preloaded)}
+              </strong>
+            ) : (
+              <small>
+                {t('Cache rows on demand using 20% of available RAM, or load all weights at startup. Both options restart the server.',
+                   '按需缓存，使用 20% 的可用内存，或在启动时载入全部权重。两种操作均会重启服务。')}
+              </small>
+            )}
+            {data.engram_suggested_mib != null && (
+              <div className="modelLine">
+                <button className="secondary" disabled={disabled || busy || !!pending}
+                  onClick={() => ask({ action: 'set_engram', enabled: false })}>
+                  {preloaded != null ? t('Switch to on-demand cache', '切换至按需缓存') : t('Cache', '缓存')} · {memory(data.engram_suggested_mib * 1048576)}
+                </button>
+                {preloaded == null && (
+                  <button className="secondary" disabled={disabled || busy || !!pending}
+                    onClick={() => ask({ action: 'set_engram', enabled: true })}>
+                    {t('Load all into RAM', '全部载入内存')}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
         {data?.active_draft ? (
@@ -566,7 +578,7 @@ export function ServerSettings({ db, notify }) {
             <strong>
               <Zap />
               {data.dspark_tokens
-                ? t('DSpark-3 active', 'DSpark-3 已启用')
+                ? t('DSpark-3 loaded', 'DSpark-3 已加载')
                 : t('DFlash2 active', 'DFlash2 已启用')}
             </strong>
             {data.dspark_tokens && (
@@ -575,6 +587,9 @@ export function ServerSettings({ db, notify }) {
                   `Adaptive · Up to ${data.dspark_tokens} draft tokens per step`,
                   `自适应 · 每步最多提议 ${data.dspark_tokens} 个 token`,
                 )}
+                <br />
+                {t('DSpark supports greedy decoding and temperature, top-p and top-k sampling.',
+                   'DSpark 支持贪心解码以及温度、top-p 和 top-k 采样。')}
               </small>
             )}
             <code>{data.active_draft}</code>

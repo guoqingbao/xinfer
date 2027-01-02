@@ -162,7 +162,7 @@ pub async fn prepare(
     );
     let (db, data) = workspaces::open(&root, data)?;
     let address = listener.local_addr()?;
-    *crate::utils::progress::LOAD_PROGRESS.lock() = (0, 0);
+    crate::utils::progress::reset_loading(0);
     let ready = serve_workspace(listener)?;
     if address.ip().is_loopback() {
         println!("Agent startup progress at http://{address}/");
@@ -303,6 +303,31 @@ impl Prepared {
     }
 }
 
+fn loading_stage(layers: (usize, usize), engram: Option<(usize, usize)>) -> (String, String) {
+    let (done, total) = engram.unwrap_or(layers);
+    let stage = if total == 0 {
+        "Connecting to the model runner".to_owned()
+    } else if done >= total {
+        "Starting the inference API".to_owned()
+    } else if engram.is_some() {
+        let gib = (1u64 << 30) as f64;
+        format!(
+            "Loading Engram into RAM · {:.1} / {:.1} GiB ({:.1}%)",
+            done as f64 / gib,
+            total as f64 / gib,
+            100. * done as f64 / total as f64
+        )
+    } else {
+        format!("Loaded {done} of {total} layers")
+    };
+    let bar = if done < total {
+        format!(r#"<progress aria-label="{stage}" value="{done}" max="{total}"></progress>"#)
+    } else {
+        format!(r#"<progress aria-label="{stage}"></progress>"#)
+    };
+    (stage, bar)
+}
+
 // Keep the reserved port responsive during multi-minute weight loading.
 // Drop the temporary accept loop before serving the authenticated workspace.
 fn serve_workspace(
@@ -318,30 +343,24 @@ fn serve_workspace(
         // request statistics are only served by the authenticated router.
         let progress = get(|| async {
             let (loaded, total) = *crate::utils::progress::LOAD_PROGRESS.lock();
+            let mut status = json!({"loaded": loaded, "total": total});
+            if let Some((copied, bytes)) = crate::utils::progress::engram_bytes() {
+                status["loaded"] = json!(total);
+                status["engram"] = json!({"loaded": copied, "total": bytes});
+            }
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 [
                     (header::CACHE_CONTROL, "no-store"),
                     (header::CONNECTION, "close"),
                 ],
-                Json(json!({"loaded": loaded, "total": total})),
+                Json(status),
             )
         });
         let splash = Router::new().route("/api/runtime", progress).fallback(move || async move {
-            let (done,total) = *crate::utils::progress::LOAD_PROGRESS.lock();
             let elapsed = started.elapsed().as_secs();
-            let stage = if total == 0 {
-                "Connecting to the model runner".to_owned()
-            } else if done == total {
-                "Starting the inference API".to_owned()
-            } else {
-                format!("Loaded {done} of {total} layers")
-            };
-            let progress = if total > 0 && done < total {
-                format!(r#"<progress value="{done}" max="{total}"></progress>"#)
-            } else {
-                "<progress></progress>".into()
-            };
+            let layers = *crate::utils::progress::LOAD_PROGRESS.lock();
+            let (stage, progress) = loading_stage(layers, crate::utils::progress::engram_bytes());
             let page = format!(r#"<!doctype html><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="3"><title>xInfer · Starting</title>

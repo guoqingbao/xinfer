@@ -23,7 +23,7 @@ pub struct LogitsProcessor {
     rng: Arc<Mutex<rand::rngs::StdRng>>,
     pub sampling: Sampling,
     #[cfg(feature = "cuda")]
-    fast_sampler: Arc<std::sync::Mutex<attention_rs::sampler::Sampler>>, // Use Mutex because Sampler has interior mutability (Mutex) but Rust needs to know who owns it. Wait, Sampler contains Mutexes, so it's thread-safe?
+    fast_sampler: attention_rs::sampler::Sampler,
 }
 
 impl LogitsProcessor {
@@ -33,7 +33,7 @@ impl LogitsProcessor {
             rng: Arc::new(Mutex::new(rng)),
             sampling,
             #[cfg(feature = "cuda")]
-            fast_sampler: Arc::new(std::sync::Mutex::new(attention_rs::sampler::Sampler::new())),
+            fast_sampler: attention_rs::sampler::Sampler::new(),
         }
     }
 
@@ -57,6 +57,8 @@ impl LogitsProcessor {
 
         let temperature: Option<f32> = temperature.filter(|&t| t > 0.0);
 
+        // With top-p disabled, avoid the CUDA nucleus sampler's 256-token cap.
+        let top_p = top_p.filter(|&p| p != 1.);
         match (temperature, top_k, top_p) {
             (None, _, _) => Sampling::ArgMax,
             (Some(temperature), None, None) => Sampling::All { temperature },
@@ -438,36 +440,24 @@ impl LogitsProcessor {
         }
 
         #[cfg(feature = "cuda")]
-        {
-            // Extract k, p, and temperature based on the sampling strategy.
-            // For strategies that don't specify k or p, we use sensible defaults that
-            // preserve the intended behavior:
-            // - TopK: Use p=1.0 to disable top-p filtering (only top-k applies)
-            // - TopP: Use k=256 (kernel's max) so top-p can select from a wide candidate pool
-            // - TopKThenTopP: Use both user-specified k and p
-            let (k, p, t) = match sampling {
-                Sampling::TopKThenTopP { k, p, temperature } => (*k, *p, *temperature),
-                // Pure top-k: disable top-p by setting p=1.0 (100% of mass allowed)
-                Sampling::TopK { k, temperature } => (*k, 1.0, *temperature),
-                // Pure top-p: use max k=256 so top-p can consider enough candidates
-                Sampling::TopP { p, temperature } => (256, *p, *temperature),
-                _ => (0, 0.0, 0.0), // Marker for unsupported strategies
+        if logits.device().is_cuda() {
+            use rand::RngCore;
+            let seed = || self.rng.lock().next_u64();
+            let (k, p, temperature) = match *sampling {
+                Sampling::ArgMax => return self.sample_argmax(&logits.to_dtype(DType::F32)?),
+                Sampling::All { temperature } => {
+                    return self
+                        .fast_sampler
+                        .sample_full_cuda(logits, temperature, seed());
+                }
+                Sampling::TopKThenTopP { k, p, temperature } => (k, p, temperature),
+                Sampling::TopK { k, temperature } => (k, 1., temperature),
+                // The existing CUDA nucleus kernel considers up to 256 candidates.
+                Sampling::TopP { p, temperature } => (256, p, temperature),
             };
-
-            // Only use CUDA fast path for supported sampling strategies
-            let should_run = matches!(
-                sampling,
-                Sampling::TopKThenTopP { .. } | Sampling::TopK { .. } | Sampling::TopP { .. }
-            );
-
-            if should_run && k > 0 {
-                let seed = {
-                    use rand::RngCore;
-                    self.rng.lock().next_u64()
-                };
-                let sampler = self.fast_sampler.lock().unwrap();
-                return sampler.sample_cuda(logits, k, p as f32, t, seed);
-            }
+            return self
+                .fast_sampler
+                .sample_cuda(logits, k, p, temperature, seed());
         }
 
         let logits = logits.to_dtype(DType::F32)?;
@@ -580,6 +570,51 @@ impl LogitsProcessor {
 mod tests {
     use super::*;
     use candle_core::Device;
+
+    #[test]
+    fn top_p_one_does_not_truncate_the_vocabulary() {
+        assert_eq!(
+            LogitsProcessor::get_strategy(Some(1.), None, Some(1.)),
+            Sampling::All { temperature: 1. }
+        );
+        assert_eq!(
+            LogitsProcessor::get_strategy(Some(1.), Some(32), Some(1.)),
+            Sampling::TopK {
+                k: 32,
+                temperature: 1.
+            }
+        );
+        assert_eq!(
+            LogitsProcessor::get_strategy(Some(0.), None, Some(1.)),
+            Sampling::ArgMax
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn full_cuda_sampling_uses_the_entire_vocabulary_and_respects_filters() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let logits = Tensor::zeros((128, 1024), DType::F32, &dev)?;
+        let strategy = LogitsProcessor::get_strategy(Some(1.), None, Some(1.));
+        let sampler = LogitsProcessor::from_sampling(42, strategy.clone());
+        let ids = sampler.sample_with_strategy(&logits, &strategy)?;
+        assert!(ids.iter().any(|&id| id >= 512));
+        assert_eq!(
+            ids,
+            LogitsProcessor::new(42, Some(1.), None, None).sample(&logits, &None)?
+        );
+        let scores = Tensor::from_slice(&[0f32, 1., 3., 2.], (1, 4), &dev)?;
+        for filter in [
+            Sampling::ArgMax,
+            Sampling::TopK {
+                k: 1,
+                temperature: 1.,
+            },
+        ] {
+            assert_eq!(sampler.sample_with_strategy(&scores, &filter)?, [2]);
+        }
+        Ok(())
+    }
 
     fn check_penalties(dev: &Device) -> Result<()> {
         let sampler = LogitsProcessor::from_sampling(42, Sampling::ArgMax);

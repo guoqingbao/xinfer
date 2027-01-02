@@ -2254,7 +2254,9 @@ pub fn init_config_tokenizer(
         };
         let archs = config.architectures.as_ref().unwrap();
 
-        let generation_cfg = if require_model_penalty(archs[0].clone()) {
+        let generation_cfg = if deepseek {
+            Some(crate::models::deepseek4::gguf_sampling(&content.metadata)?)
+        } else if require_model_penalty(archs[0].clone()) {
             Some(GenerationConfig {
                 temperature: Some(0.7),
                 top_p: Some(0.9),

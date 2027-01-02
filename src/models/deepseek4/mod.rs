@@ -6,7 +6,7 @@ use crate::{
         VarBuilderX,
     },
     utils::{
-        config::{Config, EngineConfig},
+        config::{Config, EngineConfig, GenerationConfig},
         progress::ProgressLike,
     },
 };
@@ -243,8 +243,9 @@ impl DeepSeekV4ForCausalLM {
                 .ok_or_else(|| candle_core::Error::msg("missing V4.1 model settings"))?,
         )
         .map_err(candle_core::Error::wrap)?;
-        let loaded = batch::Backend::new(&settings, original, device, comm, |n| {
-            reporter.write().set_progress(n)
+        let loaded = batch::Backend::new(&settings, original, device, comm, |event| match event {
+            batch::Loading::Layers(n) => reporter.write().set_progress(n),
+            batch::Loading::Engram(load) => reporter.write().set_engram_progress(load),
         });
         reporter.write().set_progress(model.num_hidden_layers);
         let state = loaded.map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
@@ -292,6 +293,7 @@ impl DeepSeekV4ForCausalLM {
         position: usize,
         pages: &[u32],
         width: usize,
+        sample: impl FnOnce(&Tensor) -> Result<Vec<u32>>,
     ) -> Result<crate::speculative::MtpVerifyResult> {
         let mut state = self.state.lock();
         let active = width > 0 && state.policy.enable(request);
@@ -305,7 +307,7 @@ impl DeepSeekV4ForCausalLM {
                 if active { width } else { 0 },
             )
             .map_err(|e| candle_core::Error::Msg(format!("{e:#}")))?;
-        let result = state.verify_result(&logits, &draft)?;
+        let result = state.verify_result(&logits, &draft, sample)?;
         if width > 0 {
             state.policy.observe(start.elapsed(), result.num_accepted);
         }
@@ -401,12 +403,40 @@ pub(crate) fn configure(mut config: Config, engine: &EngineConfig) -> Result<Con
 
 pub(crate) use attention_rs::deepseek_v4::decoder::page_bytes;
 
+pub(crate) fn gguf_sampling(
+    metadata: &std::collections::HashMap<String, candle_core::quantized::gguf_file::Value>,
+) -> Result<GenerationConfig> {
+    use candle_core::quantized::gguf_file::Value;
+    let top_k = match metadata.get("general.sampling.top_k") {
+        Some(Value::I32(k)) => Some(*k as isize),
+        Some(value) => Some(value.to_u32()? as isize),
+        None => None,
+    };
+    Ok(GenerationConfig {
+        temperature: metadata
+            .get("general.sampling.temp")
+            .map(Value::to_f32)
+            .transpose()?,
+        top_p: metadata
+            .get("general.sampling.top_p")
+            .map(Value::to_f32)
+            .transpose()?,
+        top_k,
+        ..Default::default()
+    })
+}
+
 pub(crate) fn plan_cache(engine: &mut EngineConfig, layers: usize) {
     // The model settings already own this path. Use the engine's native
     // MTP scheduler and avoid loading a second, generic DFlash model.
     if engine.draft_model.take().is_some() {
         engine.num_speculative_tokens.get_or_insert(5);
     }
+    // Official V4.1 Flash defaults for both ordinary and speculative decoding.
+    // Preserve configured checkpoint and launch values. Requests override both.
+    let generation = engine.generation_cfg.get_or_insert_with(Default::default);
+    generation.temperature.get_or_insert(1.);
+    generation.top_p.get_or_insert(1.);
     engine.config_model_len = Some(MAX_CONTEXT);
     engine.block_size = attention_rs::deepseek_v4::decoder::BLOCK_SIZE;
     engine.disable_cuda_graph = true;
@@ -489,6 +519,39 @@ mod tests {
     }
 
     #[test]
+    fn dspark_preserves_model_sampling_and_uses_official_fallback() -> Result<()> {
+        use candle_core::quantized::gguf_file::Value;
+        for width in [None, Some(3)] {
+            let mut cfg = EngineConfig {
+                num_speculative_tokens: width,
+                ..Default::default()
+            };
+            plan_cache(&mut cfg, FIXTURE_DEPTH);
+            let generation = cfg.generation_cfg.as_ref().unwrap();
+            assert_eq!(generation.temperature, Some(1.));
+            assert_eq!(generation.top_p, Some(1.));
+            assert_eq!(generation.top_k, None);
+            cfg.generation_cfg = Some(gguf_sampling(
+                &[
+                    ("general.sampling.temp".into(), Value::F32(0.7)),
+                    ("general.sampling.top_p".into(), Value::F32(0.95)),
+                    ("general.sampling.top_k".into(), Value::U32(32)),
+                ]
+                .into(),
+            )?);
+            plan_cache(&mut cfg, FIXTURE_DEPTH);
+            let generation = cfg.generation_cfg.as_ref().unwrap();
+            assert_eq!(generation.temperature, Some(0.7));
+            assert_eq!(generation.top_p, Some(0.95));
+            assert_eq!(generation.top_k, Some(32));
+            cfg.generation_cfg.as_mut().unwrap().temperature = Some(0.);
+            plan_cache(&mut cfg, FIXTURE_DEPTH);
+            assert_eq!(cfg.generation_cfg.unwrap().temperature, Some(0.));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dspark_uses_native_scheduler_for_both_weight_sources() -> Result<()> {
         let mut cfg = EngineConfig {
             weight_path: Some("original".into()),
@@ -508,6 +571,7 @@ mod tests {
         );
         plan_cache(&mut cfg, FIXTURE_DEPTH);
         assert_eq!(cfg.num_speculative_tokens, Some(5));
+        assert_eq!(cfg.generation_cfg.as_ref().unwrap().temperature, Some(1.));
         assert!(crate::speculative::uses_builtin_mtp(&cfg));
         assert!(!crate::speculative::uses_dflash(&cfg));
         cfg.num_speculative_tokens = Some(6);

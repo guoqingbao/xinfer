@@ -125,6 +125,7 @@ pub(super) struct Catalog {
     hub: PathBuf,
     modelscope: PathBuf,
     engram_suggested_mib: Option<usize>,
+    engram_preloaded_bytes: Option<usize>,
     folders: Vec<PathBuf>,
     gpus: Vec<Gpu>,
     metal: bool,
@@ -282,6 +283,10 @@ pub(super) async fn catalog(app: &App) -> Result<Catalog> {
         modelscope,
         engram_suggested_mib: (inv.has_engram && app.control.engram_actions())
             .then(crate::models::deepseek4::host_cache::suggested_mib),
+        engram_preloaded_bytes: inv
+            .has_engram
+            .then(crate::utils::progress::engram_preloaded_bytes)
+            .flatten(),
         folders,
         models,
         active_draft: inv.draft.clone(),
