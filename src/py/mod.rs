@@ -435,7 +435,7 @@ impl EngineConfig {
         num_nodes=1, node_rank=0, master_addr=None, master_port=29500,
         enable_tool_grammar=false, num_speculative_tokens=None,
         draft_model=None, *, lora=None, lora_max_tenants=None, lora_max_bytes=None,
-        lora_admin_dir=None, lora_allow_base_fallback=false))]
+        lora_admin_dir=None, lora_allow_base_fallback=false, qos_profile_persist=None))]
     fn py_new(
         model_id: Option<String>,
         weight_path: Option<String>,
@@ -482,6 +482,7 @@ impl EngineConfig {
         lora_max_bytes: Option<u64>,
         lora_admin_dir: Option<PathBuf>,
         lora_allow_base_fallback: bool,
+        qos_profile_persist: Option<String>,
     ) -> PyResult<Self> {
         let mut cfg = Self::new(
             model_id,
@@ -524,6 +525,8 @@ impl EngineConfig {
             enable_tool_grammar,
             num_speculative_tokens,
             draft_model,
+            crate::utils::config::LoraConfig::default(),
+            qos_profile_persist,
         );
         if let Some(max) = lora_max_tenants {
             cfg.lora.max_tenants = max;
@@ -701,12 +704,12 @@ impl GenerationConfig {
 #[pymethods]
 impl PdConfig {
     #[new]
-    #[pyo3(signature = (role, method, url=None))]
-    pub fn new(role: PdRole, method: PdMethod, url: Option<String>) -> Self {
+    #[pyo3(signature = (role, method, url=None, prefiller_urls=None))]
+    pub fn new(role: PdRole, method: PdMethod, url: Option<String>, prefiller_urls: Option<Vec<String>>) -> Self {
         #[cfg(not(feature = "cuda"))]
         if url.is_none() {
             panic!("Non-CUDA platform does not support LocalIPC, please provide pd-url (e.g., server: 0.0.0.0:8100, client: server_id:8100)!");
         }
-        Self { role, method, url }
+        Self { role, method, url, prefiller_urls: prefiller_urls.unwrap_or_default() }
     }
 }

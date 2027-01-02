@@ -15,6 +15,7 @@ use super::{
     Usage, UsageQuery,
 };
 use crate::core::engine::LLMEngine;
+use crate::core::qos::SeqStats;
 
 use crate::server::parser::{BufferedFinalizeResult, StreamResult, StreamToolParser, TextChannel};
 use crate::tools::helpers::{
@@ -403,6 +404,8 @@ pub async fn chat_completion(
     State(data): State<Arc<ServerData>>,
     request: Json<ChatCompletionRequest>,
 ) -> ChatResponder {
+    // Start the master's profiler at the first request (idempotent).
+    crate::utils::profiler::start();
     // Create logger for this request (None if XINFER_CHAT_LOGGER not set to true)
     let logger = ChatCompletionLogger::new();
     if let Some(ref l) = logger {
@@ -1175,41 +1178,69 @@ pub async fn chat_completion(
                         }
                         let _ = response_tx.try_send(ChatResponse::Chunk(final_chunk));
 
-                        // Performance metrics
+                        // Performance metrics (unified emission)
                         let prompt_time_taken = if decode_start_time_done > prompt_start_time {
-                            (decode_start_time_done - prompt_start_time) as f32 / 1000.0
+                            (decode_start_time_done - prompt_start_time) as f64 / 1000.0
                         } else {
                             0.0
                         };
                         let decode_time_taken = if decode_finish_time > decode_start_time_done {
-                            (decode_finish_time - decode_start_time_done) as f32 / 1000.0
+                            (decode_finish_time - decode_start_time_done) as f64 / 1000.0
                         } else {
                             0.0
                         };
-
+                        let report_lines = {
+                            let mut engine = engine_clone.write();
+                            let cached = engine.get_num_cached_tokens_for_seq(current_seq_id).unwrap_or(0);
+                            let actual = prompt_length.saturating_sub(cached);
+                            let gain_start = engine.scheduler.take_qos_gain_at_admission(current_seq_id);
+                            let policy = engine.scheduler.policy();
+                            let stats = SeqStats {
+                                prompt_tokens_total: prompt_length,
+                                prompt_tokens_cached: cached,
+                                prompt_tokens_actual: actual,
+                                prompt_time_s: prompt_time_taken,
+                                prompt_tps_actual: if prompt_time_taken > 0.0 { actual as f64 / prompt_time_taken } else { 0.0 },
+                                prompt_tps_synthetic: if prompt_time_taken > 0.0 { prompt_length as f64 / prompt_time_taken } else { 0.0 },
+                                decode_tokens: total_decoded_tokens,
+                                decode_time_s: decode_time_taken,
+                                decode_tps: if decode_time_taken > 0.0 { total_decoded_tokens as f64 / decode_time_taken } else { 0.0 },
+                                qos_active: policy.active(),
+                                qos_class: Default::default(),
+                                prefill_steps: 0,
+                                chunk_shrunk: 0,
+                                preempted: 0,
+                                swapped: 0,
+                                gain_start,
+                                gain_end: policy.gain(),
+                                itl_ms: policy.itl_ms(),
+                                itl_slo_ms: Some(policy.slo_ms()),
+                                output_len: total_decoded_tokens,
+                                lora_active: false,
+                                lora_tenant: String::new(),
+                                lora_modules: 0,
+                                lora_layers: 0,
+                                lora_delta_time_us: 0,
+                                lora_delta_mem_bytes: 0,
+                                lora_activation_time_us: 0,
+                                lora_moe_delta_time_us: 0,
+                                lora_embed_delta_time_us: 0,
+                                lora_mla_correction_time_us: 0,
+                                lora_stacked_time_us: 0,
+                                pd_line: engine.scheduler.get_pd_line_for_seq(current_seq_id).unwrap_or_default(),
+                                model_label: String::new(),
+                                pd_stats: engine.scheduler.get_pd_stats_for_seq(current_seq_id),
+                            };
+                            engine.metrics.push(stats.clone());
+                            stats.format_report(current_seq_id)
+                        };
                         crate::log_warn!("--- Performance Metrics ---");
-                        if prompt_time_taken > 0.0 {
-                            crate::log_info!(
-                                "[Seq {}] ⏱️ Prompt: {} tokens in {:.2}s ({:.2} t/s)",
-                                current_seq_id,
-                                prompt_length,
-                                prompt_time_taken,
-                                prompt_length as f32 / prompt_time_taken.max(0.001)
-                            );
-                        } else {
-                            crate::log_info!(
-                                "[Seq {}] ⏱️ Prompt: {} tokens (cached)",
-                                current_seq_id,
-                                prompt_length
-                            );
+                        for line in report_lines {
+                            crate::log_info!("{line}");
                         }
-                        crate::log_info!(
-                            "[Seq {}] ⏱️ Decoded: {} tokens in {:.2}s ({:.2} t/s)",
-                            current_seq_id,
-                            total_decoded_tokens,
-                            decode_time_taken,
-                            total_decoded_tokens as f32 / decode_time_taken.max(0.001)
-                        );
+                        // The master-side flamegraph for this sequence (the
+                        // profile feature; a no-op twin when off).
+                        crate::utils::profiler::dump("master", current_seq_id);
 
                         break;
                     }
@@ -1259,8 +1290,6 @@ pub async fn chat_completion(
         let current_params = params.clone();
         let mut total_prompt_tokens = 0;
         let mut total_decoded_tokens = 0;
-        let mut total_prompt_time_taken = 0f32;
-        let mut total_decoded_time_taken = 0f32;
         let mut choices = Vec::new();
         let tokenizer = {
             let e = data.engine.read();
@@ -1302,7 +1331,7 @@ pub async fn chat_completion(
         if let Some(ref l) = logger {
             l.log_start_response();
         }
-        let results =
+        let mut results =
             match LLMEngine::collect_results_with_ids(receivers, tokenizer.clone(), logger.clone())
                 .await
             {
@@ -1317,16 +1346,13 @@ pub async fn chat_completion(
         // loop, summed/scanned into single figures for the response Usage.
         let mut sync_seq_ids: Vec<usize> = Vec::with_capacity(results.len());
         let mut sync_reasoning = Vec::with_capacity(results.len());
-        for (mut output, ids) in results {
+        // Non-consuming tuple iteration: #559 parses by token id, while the
+        // QoS metrics loop after this one still borrows `results` for the
+        // per-seq SeqStats report (hence `iter_mut`, not `into_iter`).
+        for (output, ids) in results.iter_mut() {
             sync_seq_ids.push(output.seq_id);
             total_prompt_tokens += output.prompt_length;
             total_decoded_tokens += output.decoded_length;
-            let prompt_time_taken =
-                (output.decode_start_time - output.prompt_start_time) as f32 / 1000.0;
-            let decode_time_taken =
-                (output.decode_finish_time - output.decode_start_time) as f32 / 1000.0;
-            total_prompt_time_taken += prompt_time_taken;
-            total_decoded_time_taken += decode_time_taken;
 
             let separate = crate::utils::env::stream_as_reasoning_content();
             let mut tool_parser = StreamToolParser::new_with_config(
@@ -1429,11 +1455,11 @@ pub async fn chat_completion(
                         })
                         .collect();
                     let prose = (parsed_by_id && !output.decode_output.is_empty())
-                        .then_some(output.decode_output);
+                        .then_some(output.decode_output.clone());
                     (prose, Some(public_calls))
                 }
             } else {
-                (Some(output.decode_output), None)
+                (Some(output.decode_output.clone()), None)
             };
 
             // For external tool calls (not MCP), return to client
@@ -1480,20 +1506,36 @@ pub async fn chat_completion(
         }
 
         crate::log_warn!("--- Performance Metrics ---");
-        crate::log_info!(
-            "[{} requests] ⏱️ Prompt tokens: {} in {:.2}s ({:.2} t/s)",
-            choices.len(),
-            total_prompt_tokens,
-            total_prompt_time_taken,
-            total_prompt_tokens as f32 / total_prompt_time_taken.max(0.001)
-        );
-        crate::log_info!(
-            "[{} requests] ⏱️ Decoded tokens: {} in {:.2}s ({:.2} t/s)",
-            choices.len(),
-            total_decoded_tokens,
-            total_decoded_time_taken,
-            total_decoded_tokens as f32 / total_decoded_time_taken.max(0.001)
-        );
+        // #559 made `results` a Vec<(GenerationOutput, Vec<u32>)>; destructure
+        // so the per-seq SeqStats fields resolve on the output element.
+        for (output, _) in &results {
+            let prompt_time_s = (output.decode_start_time as f64 - output.prompt_start_time as f64) / 1000.0;
+            let decode_time_s = (output.decode_finish_time as f64 - output.decode_start_time as f64) / 1000.0;
+            let report_lines = {
+                let mut e = data.engine.write();
+                let cached = e.get_num_cached_tokens_for_seq(output.seq_id).unwrap_or(0);
+                let actual = output.prompt_length.saturating_sub(cached);
+                let stats = SeqStats {
+                    prompt_tokens_total: output.prompt_length,
+                    prompt_tokens_cached: cached,
+                    prompt_tokens_actual: actual,
+                    prompt_time_s,
+                    prompt_tps_actual: if prompt_time_s > 0.0 { actual as f64 / prompt_time_s } else { 0.0 },
+                    prompt_tps_synthetic: if prompt_time_s > 0.0 { output.prompt_length as f64 / prompt_time_s } else { 0.0 },
+                    decode_tokens: output.decoded_length,
+                    decode_time_s,
+                    decode_tps: if decode_time_s > 0.0 { output.decoded_length as f64 / decode_time_s } else { 0.0 },
+                    pd_line: e.scheduler.get_pd_line_for_seq(output.seq_id).unwrap_or_default(),
+                    pd_stats: e.scheduler.get_pd_stats_for_seq(output.seq_id),
+                    ..Default::default()
+                };
+                e.metrics.push(stats.clone());
+                stats.format_report(output.seq_id)
+            };
+            for line in report_lines {
+                crate::log_info!("{line}");
+            }
+        }
 
         let (cached_tokens_total, reasoning_tokens_total): (usize, usize) = {
             let engine = data.engine.read();

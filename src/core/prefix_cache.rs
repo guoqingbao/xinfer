@@ -188,14 +188,36 @@ impl PrefixCache {
         last_hash
     }
 
+    /// Insert the full prompt prefix from the root (the common case).
     pub fn insert_prefix(&mut self, tokens: &[u32], blocks: &[usize]) -> PrefixCacheUpdate {
-        self.insert_prefix_with_seed(tokens, blocks, None, None)
+        self.insert_prefix_at(tokens, blocks, 0, None, None)
     }
 
+    /// Insert the block chain from the root, with an optional image seed.
     pub fn insert_prefix_with_seed(
         &mut self,
         tokens: &[u32],
         blocks: &[usize],
+        seed: Option<u64>,
+        seed_block: Option<usize>,
+    ) -> PrefixCacheUpdate {
+        self.insert_prefix_at(tokens, blocks, 0, seed, seed_block)
+    }
+
+    /// The chain graft (the delta ShipState absorb): insert `blocks` at the
+    /// prompt positions `[start_block, start_block + n)` - the receiver's own
+    /// cache holds `[0, start_block)` (the package's `delta_start`), and the
+    /// package's blocks cover the rest. The content-addressed chain makes the
+    /// graft point computable locally: the parent is the chain hash at depth
+    /// `start_block` (a pure function of the token chain the receiver holds).
+    /// When the preceding chain is not present, the grafted segment becomes a
+    /// fresh chain (it matches only once the full chain is present) - a safe
+    /// no-op for routing.
+    pub fn insert_prefix_at(
+        &mut self,
+        tokens: &[u32],
+        blocks: &[usize],
+        start_block: usize,
         seed: Option<u64>,
         seed_block: Option<usize>,
     ) -> PrefixCacheUpdate {
@@ -207,25 +229,32 @@ impl PrefixCache {
         }
 
         let full_blocks = tokens.len() / self.block_size;
-        let max_blocks = std::cmp::min(full_blocks, blocks.len());
-        if max_blocks == 0 {
+        let start = start_block.min(full_blocks);
+        let n_blocks = blocks.len().min(full_blocks.saturating_sub(start));
+        if n_blocks == 0 {
             return PrefixCacheUpdate {
                 inserted: Vec::new(),
                 evicted: Vec::new(),
             };
         }
 
+        // The graft parent: the chain hash at depth `start` (the receiver's
+        // cached prefix). The seed mixes in at its absolute block position,
+        // so the parent walk accounts for seeds below `start` too.
+        let mut parent_hash: Option<u64> = if start == 0 {
+            None
+        } else {
+            self.hash_for_blocks_with_seed(tokens, start, seed, seed_block)
+        };
+
         let mut inserted = Vec::new();
-        let mut parent_hash: Option<u64> = None;
-        for (i, (block_id, block_tokens)) in blocks
-            .iter()
-            .zip(tokens.chunks(self.block_size))
-            .take(max_blocks)
-            .enumerate()
-        {
+        for j in 0..n_blocks {
+            let pos = start + j;
+            let block_tokens = &tokens[pos * self.block_size..(pos + 1) * self.block_size];
+            let block_id = blocks[j];
             let mut base = parent_hash.unwrap_or(0);
             if let Some(s) = seed {
-                if seed_block.map_or(false, |sb| i == sb) {
+                if seed_block.map_or(false, |sb| sb == pos) {
                     base = Self::mix_seed(base, s);
                 }
             }
@@ -256,7 +285,7 @@ impl PrefixCache {
                     hash,
                     PrefixEntry {
                         parent: parent_hash,
-                        block_id: *block_id,
+                        block_id: block_id,
                         children: 0,
                         access_id,
                         content_hash: fingerprint,
@@ -264,7 +293,7 @@ impl PrefixCache {
                 );
                 self.leaf_set.insert(hash);
                 self.leaf_lru.push_back((hash, access_id));
-                inserted.push(*block_id);
+                inserted.push(block_id);
             }
             parent_hash = Some(hash);
         }
@@ -275,7 +304,7 @@ impl PrefixCache {
             .saturating_sub(self.config.max_cached_blocks);
         let evicted = if excess > 0 {
             // Prefer older branches when the new path fits in the cache.
-            let keep = parent_hash.filter(|_| max_blocks <= self.config.max_cached_blocks);
+            let keep = parent_hash.filter(|_| n_blocks <= self.config.max_cached_blocks);
             self.evict_blocks_except(excess, keep)
         } else {
             Vec::new()

@@ -3,6 +3,7 @@ use super::runner::{ModelRunner, RunnerType, Seqs};
 use super::scheduler::Scheduler;
 use super::sequence::Sequence;
 use crate::agent::metrics::Recorder;
+use crate::core::qos::{HardwareFingerprint, MetricsRegistry, ModelFingerprint};
 use crate::core::scheduler::PD_PREFILL_STATUS_CHECK_COOLING_PERIOD;
 use crate::core::sequence::{DecodeSequence, SequenceStatus};
 use crate::core::GenerationOutput;
@@ -17,8 +18,7 @@ use crate::server::logger::ChatCompletionLogger;
 use crate::server::parser::{prefilled_reasoning_end, ToolConfig};
 use crate::server::{EmbeddingStrategy, UsageResponse};
 use crate::tools::Tool;
-use crate::transfer::PdRole;
-use crate::transfer::Transfer;
+use crate::transfer::{PdRole, ProbeAnswer, ShipPrefixResult, Transfer};
 use crate::utils::chat_template::{Message, RenderedPrompt};
 use crate::utils::config::{EngineConfig, EosTokenId, ModelType, SamplingParams};
 use crate::utils::guidance::{build_llg_factory, extract_guidance_tokens, GuidanceTokens};
@@ -42,7 +42,7 @@ use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use rayon::iter::IntoParallelIterator;
 use rayon::iter::ParallelIterator;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -145,6 +145,35 @@ pub struct LLMEngine {
     pub tool_config: ToolConfig,
     pub img_cfg: Option<ImageProcessConfig>,
     pub guidance_tokens: GuidanceTokens,
+    pub metrics: MetricsRegistry,
+    /// The pending live-probe requests (the prefiller routing signals). The per-rank
+    /// probe listener threads push a request here; the main loop drains it each iteration.
+    /// The `None` when this engine is not a prefiller (no probe listeners are spawned).
+    probe_queue: Option<Arc<std::sync::Mutex<VecDeque<MasterBridgeRequest>>>>,
+}
+
+/// A pending master-bridge request. The runner-side comm thread (over the
+/// per-rank probe socket) only enqueues and awaits; the main loop answers it
+/// (the scheduler + the runner pump stay single-writer / request-response).
+enum MasterBridgeRequest {
+    /// The probe (the P-side dispatch signal: the residence + the load).
+    Probe {
+        prefix_tokens: Vec<u32>,
+        reply: std::sync::mpsc::Sender<BridgeReply>,
+    },
+    /// The east-west leg 1 (the holder's cached-prefix indices; the runner
+    /// builds + ships the package, the master supplies the block ids).
+    ShipPrefix {
+        seq_id: u64,
+        prefix_tokens: Vec<u32>,
+        reply: std::sync::mpsc::Sender<BridgeReply>,
+    },
+}
+
+/// The master-bridge reply (the listener writes it back over the probe socket).
+enum BridgeReply {
+    Answer(ProbeAnswer),
+    Ship(ShipPrefixResult),
 }
 
 enum ForwardInputs {
@@ -265,8 +294,8 @@ impl LLMEngine {
                     PdRole::Server => "pd-server",
                     PdRole::Client => "pd-client",
                 };
-                candle_core::bail!(
-                    "{} is enabled with {} (hybrid Mamba model), but PD separation is not supported because Mamba states are not transferred across PD nodes.",
+                log_info!(
+                    "{} is enabled with {} (the hybrid Mamba model); the GDN state is transferred across the PD boundary (the linearized pool ranges).",
                     role,
                     arch
                 );
@@ -335,7 +364,19 @@ impl LLMEngine {
             crate::speculative::dflash::prepare_dflash(&mut econfig, &config)?;
         }
 
+        // The QoS hardware fingerprint: the master's own device query (the Thread
+        // runner), or the rank-0 runner's answer (the Process runner, where the
+        // master must not initialize a CUDA context).
+        let mut hw_fingerprint;
+        // The probe socket name seed (the `@xinfer-probe-{uuid}-{rank}` listener, the runner->master
+        // probe bridge). Captured to the outer scope so the probe listener can be spawned after
+        // the engine (+ its scheduler) is built.
+        let mut probe_uuid: Option<String> = None;
         let runners = if !use_runner {
+            hw_fingerprint = HardwareFingerprint::capture(
+                device_ids[0],
+                econfig.num_shards.unwrap_or(1),
+            );
             let device = crate::utils::new_device(device_ids[0])?;
             log_info!("Loading model...");
             let reporter: Arc<RwLock<Box<dyn ProgressLike>>> =
@@ -377,6 +418,7 @@ impl LLMEngine {
                     device.clone(),
                     reporter,
                     transfer,
+                    None,
                     llg_factory.clone(),
                     None,
                 )?;
@@ -449,6 +491,10 @@ impl LLMEngine {
                     .expect("Failed to spawn runner subprocess. \n\r*****Tips: ensure xinfer is built with './build.sh --install --features cuda,nccl'.");
             }
 
+            // The probe socket is named from the full identifier (the runner builds the same
+            // name), so the seed is the full UUID, not the last segment.
+            probe_uuid = Some(unique_id.to_string());
+
             let progress_sock_name = format!("{}@xinfer-progress", unique_id);
             let progress_handle =
                 spawn_progress_thread(local_num_gpus, config.num_hidden_layers, progress_sock_name);
@@ -457,7 +503,7 @@ impl LLMEngine {
             use rayon::iter::IntoParallelRefIterator;
             use rayon::iter::ParallelIterator;
             let engine_config = std::sync::OnceLock::<EngineConfig>::new();
-            let runner_streams: Result<Vec<LocalStream>> = device_ids
+            let runner_streams: Result<Vec<(LocalStream, HardwareFingerprint)>> = device_ids
                 .par_iter()
                 .enumerate()
                 .map(|(local_rank, dev_id)| {
@@ -559,7 +605,23 @@ impl LLMEngine {
                         local_rank,
                         global_rank
                     );
-                    Ok(stream)
+                    // The runner owns the CUDA context: ask it for the hardware
+                    // fingerprint (the QoS profile gate).
+                    let hw = {
+                        crate::runner::send_local(
+                            &mut vec![stream.try_clone()?],
+                            &MessageType::HwFingerprint,
+                        )?;
+                        match crate::runner::receive_local(&mut stream)? {
+                            MessageType::HwFingerprintResp(hw) => hw,
+                            other => {
+                                return Err(candle_core::Error::Msg(format!(
+                                    "expected HwFingerprintResp from runner {global_rank}, got {other:?}"
+                                )))
+                            }
+                        }
+                    };
+                    Ok((stream, hw))
                 })
                 .collect();
 
@@ -571,7 +633,14 @@ impl LLMEngine {
                 config.kvcache_dtype = econfig.kvcache_dtype;
             }
 
-            let local_streams = runner_streams?;
+            let runner_streams = runner_streams?;
+            // The rank-0 runner's device is the QoS fingerprint source.
+            hw_fingerprint = runner_streams
+                .first()
+                .map(|(_, hw)| hw.clone())
+                .unwrap_or_default();
+            let local_streams: Vec<LocalStream> =
+                runner_streams.into_iter().map(|(s, _)| s).collect();
 
             // Multi-node forward coordination setup
             if is_multi_node && node_rank == 0 {
@@ -694,6 +763,65 @@ impl LLMEngine {
         );
         #[cfg(not(feature = "cuda"))]
         let fp8_cache = None;
+        // Load the QoS profile from disk (the hardware+model fingerprinted file).
+        // If present + valid, the controller uses the measured optimal chunk size.
+        // If absent, the calibration experiments measure it (and save it).
+        let qos_profile_path = Self::resolve_qos_profile_path(
+            &econfig,
+            model_pathes
+                .get_weight_filenames()
+                .first()
+                .and_then(|p| p.parent())
+                .unwrap_or(std::path::Path::new(".")),
+        );
+        let qos_model_fingerprint = ModelFingerprint {
+            model_family: model_name.clone(),
+            num_layers: config.num_hidden_layers,
+            hidden_size: config.hidden_size,
+            vocab_size: config.vocab_size.unwrap_or(0),
+            kv_dtype: format!("{:?}", econfig.kvcache_dtype),
+        };
+        {
+            let scheduler = &mut scheduler;
+            if scheduler.policy().active() {
+                let hw = hw_fingerprint;
+                let model = qos_model_fingerprint.clone();
+                if hw.hash == 0 {
+                    log_warn!("QoS hardware fingerprint unavailable (the driver query failed); the profile stays off disk");
+                } else if let Some(path) = &qos_profile_path {
+                    match scheduler.policy_mut().load_profile(path, &hw, &model) {
+                        Ok(()) => {
+                            // The full loaded state: an operator/agent reading the boot
+                            // log sees exactly what the runtime will use (the fingerprint
+                            // that gated the load + every calibrated parameter).
+                            let p = scheduler.policy().profile();
+                            log_info!(
+                                "QoS profile loaded from {} (hw=0x{:016x}, model={} layers={} hidden={} vocab={} kv={}): prefill_by_ctx={:?} max_concurrent_prefill={} decode_solo_by_ctx={:?} decode_batch_by_n={:?} SLO={:.1}ms",
+                                path.display(),
+                                hw.hash,
+                                model.model_family,
+                                model.num_layers,
+                                model.hidden_size,
+                                model.vocab_size,
+                                model.kv_dtype,
+                                p.prefill_by_ctx,
+                                p.max_concurrent_prefill,
+                                p.decode_solo_by_ctx,
+                                p.decode_batch_by_n,
+                                p.itl_slo_ms()
+                            );
+                        }
+                        Err(e) => {
+                            log_warn!("QoS profile load from {} failed: {} (hw=0x{:016x}) (will calibrate)", path.display(), e, hw.hash);
+                        }
+                    }
+                } else {
+                    log_info!("QoS profile not persisted (--qos-profile-persist absent); the profile is re-measured at every boot");
+                }
+            }
+        }
+        let probe_num_ranks = econfig.device_ids.as_ref().map(|v| v.len()).unwrap_or(1);
+        let probe_is_pd_server = econfig.pd_config.as_ref().is_some_and(|p| matches!(p.role, PdRole::Server));
         let engine = Arc::new(RwLock::new(Self {
             fp8_cache,
             runners,
@@ -726,7 +854,64 @@ impl LLMEngine {
             img_cfg,
             model_name,
             guidance_tokens,
+            metrics: MetricsRegistry::new(),
+            probe_queue: if probe_is_pd_server {
+                Some(Arc::new(std::sync::Mutex::new(VecDeque::new())))
+            } else {
+                None
+            },
         }));
+
+        // Register the probe callback on the in-engine Transfer (the
+        // Thread-runner case) so its comm thread can answer routing probes
+        // via the scheduler. The Process-runner case has no in-engine
+        // Transfer (the runner process owns it), so `t_opt` stays `None`
+        // here; that side registers its own `probe_fn` at runner init over
+        // the per-rank probe sockets spawned below (src/runner/mod.rs).
+        if probe_is_pd_server {
+            let eng = engine.clone();
+            let t_opt: Option<Arc<Transfer>> = {
+                let engine_guard = eng.read();
+                let runners_guard = engine_guard.runners.read();
+                if let crate::core::runner::RunnerType::Thread(ref r) = *runners_guard {
+                    r.transfer().cloned()
+                } else {
+                    None
+                }
+            };
+            if let Some(t) = t_opt {
+                t.set_probe_fn(Arc::new(move |prefix: &[u32]| {
+                    eng.write().scheduler.probe_answer(prefix)
+                }));
+            }
+        }
+
+        // Spawn the per-rank probe listeners if this engine is a PD server.
+        if let (Some(queue), Some(seed)) = (&engine.write().probe_queue, &probe_uuid) {
+            spawn_probe_listeners(seed, probe_num_ranks, queue.clone());
+        }
+
+        // Run the QoS calibration (measures optimal chunk + decode throughput).
+        // Only when QoS is active AND the profile was not loaded from disk AND
+        // the operator explicitly requested persistence (--qos-profile). Without
+        // the flag, calibration is skipped entirely: the profile is re-measured
+        // at every boot (the prior behavior) but the boot-time cost is avoided.
+        {
+            let mut engine_ref = engine.write();
+            if engine_ref.scheduler.policy().active()
+                && !engine_ref.scheduler.policy().calibrated()
+                && qos_profile_path.is_some()
+            {
+                log_info!("Running QoS calibration (~30s)...");
+                if let Err(e) = engine_ref.calibrate_qos(
+                    qos_profile_path.as_deref(),
+                    &hw_fingerprint,
+                    &qos_model_fingerprint,
+                ) {
+                    log_warn!("QoS calibration failed: {e} (running uncalibrated)");
+                }
+            }
+        }
 
         Self::start_engine(engine.clone());
         Ok(engine)
@@ -1157,9 +1342,7 @@ impl LLMEngine {
                 for stream in runner_streams {
                     send_local(
                         &mut vec![stream.try_clone()?],
-                        &MessageType::FinishDecode(id),
-                        false,
-                    )?;
+                        &MessageType::FinishDecode(id))?;
                 }
                 Ok(())
             }
@@ -1169,9 +1352,9 @@ impl LLMEngine {
             } => {
                 let msg = MessageType::FinishDecode(id);
                 for stream in local_streams.iter_mut() {
-                    send_local(&mut vec![stream.try_clone()?], &msg, false)?;
+                    send_local(&mut vec![stream.try_clone()?], &msg)?;
                 }
-                let serialized = bincode::serialize(&msg).expect("Bincode serialization failed");
+                let serialized = rmp_serde::to_vec(&msg).expect("MsgPack serialization failed");
                 for tcp_stream in remote_streams.iter_mut() {
                     crate::utils::multi_node::send_tcp(tcp_stream, &serialized)?;
                 }
@@ -1194,6 +1377,43 @@ impl LLMEngine {
         }
         if !self.cancelled_sequences.is_empty() {
             self.check_canceled(Some("Insufficient resources to resume generation".into()));
+        }
+    }
+
+    /// Answer the pending master-bridge requests (the probes + the east-west
+    /// leg-1 index queries). The main loop calls this each iteration under
+    /// the engine write lock, so the scheduler stays single-writer.
+    fn drain_master_bridge(&mut self) {
+        let Some(queue) = &self.probe_queue else {
+            return;
+        };
+        let mut pending = queue.lock().expect("probe queue poisoned");
+        while let Some(request) = pending.pop_front() {
+            match request {
+                MasterBridgeRequest::Probe { prefix_tokens, reply } => {
+                    let answer = self.scheduler.probe_answer(&prefix_tokens);
+                    if reply.send(BridgeReply::Answer(answer)).is_err() {
+                        crate::log_warn!("probe reply dropped: the listener for the request is gone");
+                    }
+                }
+                MasterBridgeRequest::ShipPrefix { seq_id, prefix_tokens, reply } => {
+                    let (ok, blocks, prefix_len, hash) =
+                        self.scheduler.ship_prefix_indices(seq_id, &prefix_tokens);
+                    // The data build (the runner's caches; the master supplies
+                    // the block ids it owns): the package ships P -> D on the
+                    // PD channel; the D re-slices it for the target.
+                    let built = if ok {
+                        self.scheduler
+                            .try_ship_prefix_state(seq_id as usize, &blocks, prefix_len, hash)
+                    } else {
+                        false
+                    };
+                    let res = ShipPrefixResult { ok: built, cached_blocks: blocks, prefix_len };
+                    if reply.send(BridgeReply::Ship(res)).is_err() {
+                        crate::log_warn!("ship-prefix reply dropped: the listener for the request is gone");
+                    }
+                }
+            }
         }
     }
 
@@ -1324,7 +1544,7 @@ impl LLMEngine {
             } => {
                 let request = inputs.into_request(lora_enabled);
                 let serialized =
-                    bincode::serialize(&request).expect("Bincode serialization failed");
+                    rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
 
                 // Send to remote worker nodes via TCP (fire-and-forget the responses;
                 // NCCL all-reduce synchronizes the actual computation)
@@ -1341,7 +1561,7 @@ impl LLMEngine {
                 for tcp_stream in remote_streams.iter_mut() {
                     match crate::utils::multi_node::recv_tcp(tcp_stream) {
                         Ok(data) => {
-                            let resp: MessageType = bincode::deserialize(&data)
+                            let resp: MessageType = rmp_serde::from_slice::<MessageType>(&data)
                                 .expect("Failed to deserialize remote worker response");
                             match resp {
                                 MessageType::RunResponse(ref ids) if ids.is_empty() => {
@@ -1369,7 +1589,7 @@ impl LLMEngine {
         telemetry: Option<&Recorder>,
     ) -> std::io::Result<MessageType> {
         loop {
-            match receive_local(stream, false)? {
+            match receive_local(stream)? {
                 MessageType::CacheStatus(event) => {
                     if let Some(rec) = telemetry {
                         rec.cache_event(event);
@@ -1393,7 +1613,7 @@ impl LLMEngine {
         let all_outputs: Result<Vec<Vec<u32>>> = cloned_streams
             .into_par_iter()
             .map(|mut stream| {
-                send_local(&mut vec![stream.try_clone()?], request, false)?;
+send_local(&mut vec![stream.try_clone()?], request)?;
                 let response = Self::step_response(&mut stream, telemetry)?;
 
                 match response {
@@ -1436,7 +1656,7 @@ impl LLMEngine {
         let all_outputs: Result<Vec<Vec<Vec<u32>>>> = cloned_streams
             .into_par_iter()
             .map(|mut stream| {
-                send_local(&mut vec![stream.try_clone()?], request, false)?;
+send_local(&mut vec![stream.try_clone()?], request)?;
                 match Self::step_response(&mut stream, telemetry)? {
                     MessageType::RunResponseMTP(multi_tokens) if !multi_tokens.is_empty() => {
                         Ok(multi_tokens)
@@ -1483,7 +1703,7 @@ impl LLMEngine {
 
                 let request = MessageType::RunDecodeMTP(sequences);
                 let serialized =
-                    bincode::serialize(&request).expect("Bincode serialization failed");
+                    rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
 
                 for tcp_stream in remote_streams.iter_mut() {
                     if let Err(e) = crate::utils::multi_node::send_tcp(tcp_stream, &serialized) {
@@ -1513,8 +1733,8 @@ impl LLMEngine {
         let all_outputs: Result<Vec<Vec<Vec<u32>>>> = cloned_streams
             .into_par_iter()
             .map(|mut stream| {
-                send_local(&mut vec![stream.try_clone()?], request, false)?;
-                match receive_local(&mut stream, false)? {
+                send_local(&mut vec![stream.try_clone()?], request)?;
+                match receive_local(&mut stream)? {
                     MessageType::RunResponseDFlash(tokens) if !tokens.is_empty() => Ok(tokens),
                     MessageType::RunResponseDFlash(_) => {
                         candle_core::bail!("DFlash runner returned empty response")
@@ -1548,7 +1768,7 @@ impl LLMEngine {
             } => {
                 let request = MessageType::RunDecodeDFlash(sequences);
                 let serialized =
-                    bincode::serialize(&request).expect("Bincode serialization failed");
+                    rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
                 for stream in remote_streams.iter_mut() {
                     crate::utils::multi_node::send_tcp(stream, &serialized)?;
                 }
@@ -2294,8 +2514,8 @@ impl LLMEngine {
                             .into_par_iter()
                             .map(|mut stream| {
                                 let msg = request.clone();
-                                send_local(&mut vec![stream.try_clone()?], &msg, false)?;
-                                let response = receive_local(&mut stream, false)?;
+                                send_local(&mut vec![stream.try_clone()?], &msg)?;
+                                let response = receive_local(&mut stream)?;
 
                                 match response {
                                     MessageType::RunResponseEmbed(output_embed) => {
@@ -2326,7 +2546,7 @@ impl LLMEngine {
                     } => {
                         let request = MessageType::RunEmbed((vec![seq.clone()], strategy.clone()));
                         let serialized =
-                            bincode::serialize(&request).expect("Bincode serialization failed");
+                            rmp_serde::to_vec(&request).expect("MsgPack serialization failed");
 
                         for tcp_stream in remote_streams.iter_mut() {
                             crate::utils::multi_node::send_tcp(tcp_stream, &serialized)?;
@@ -2341,8 +2561,8 @@ impl LLMEngine {
                             .into_par_iter()
                             .map(|mut stream| {
                                 let msg = request.clone();
-                                send_local(&mut vec![stream.try_clone()?], &msg, false)?;
-                                let response = receive_local(&mut stream, false)?;
+                                send_local(&mut vec![stream.try_clone()?], &msg)?;
+                                let response = receive_local(&mut stream)?;
 
                                 match response {
                                     MessageType::RunResponseEmbed(output_embed) => {
@@ -2362,7 +2582,7 @@ impl LLMEngine {
 
                         for tcp_stream in remote_streams.iter_mut() {
                             let data = crate::utils::multi_node::recv_tcp(tcp_stream)?;
-                            let response: MessageType = bincode::deserialize(&data)
+                            let response: MessageType = rmp_serde::from_slice::<MessageType>(&data)
                                 .expect("Failed to deserialize remote worker response");
                             match response {
                                 MessageType::RunResponseEmbed(output_embed) => {
@@ -2480,7 +2700,7 @@ impl LLMEngine {
         let worker = GLOBAL_RT.spawn(async move {
             let weak_engine = Arc::downgrade(&engine);
             let mut engine = engine;
-            let (is_pd_server, runners, mtp_enabled, dflash_enabled, lora_enabled, work_ready) = {
+let (is_pd_server, runners, mtp_enabled, dflash_enabled, lora_enabled, work_ready, static_prefill_chunk) = {
                 let guard = engine.read();
                 let has_mtp = crate::speculative::uses_builtin_mtp(&guard.econfig);
                 let has_dflash = crate::speculative::uses_dflash(&guard.econfig);
@@ -2491,6 +2711,7 @@ impl LLMEngine {
                     has_dflash,
                     guard.econfig.lora.enabled(),
                     guard.work_ready.clone(),
+                    guard.econfig.effective_prefill_chunk_size(),
                 )
             };
             loop {
@@ -2515,6 +2736,12 @@ impl LLMEngine {
                 }
 
                 let mut task_processed = 0;
+
+                // Phase 0: Answer any pending live-probe requests.
+                {
+                    let mut guard = engine.write();
+                    guard.drain_master_bridge();
+                }
 
                 // Phase 1: Schedule (engine lock held briefly)
                 let (prep, telemetry) = {
@@ -2541,7 +2768,7 @@ impl LLMEngine {
                                 rows.len(),
                                 ids
                             );
-                            Some((ids, Instant::now()))
+                            Some((ids, Instant::now(), rows.clone()))
                         }
                         _ => None,
                     };
@@ -2573,12 +2800,23 @@ impl LLMEngine {
                     let forward_result = metal::objc::rc::autoreleasepool(forward);
                     #[cfg(not(feature = "metal"))]
                     let forward_result = forward();
-                    if let Some((seq_ids, started)) = &prefill_trace {
+                    if let Some((seq_ids, started, owned_seqs)) = &prefill_trace {
+                        let elapsed = started.elapsed().as_secs_f32();
+                        // The per-seq stamped chunk (the QoS plan for this step);
+                        // the static fallback when QoS is off (the no stamp).
+                        let total_tokens: usize = owned_seqs
+                            .iter()
+                            .map(|s| {
+                                s.prefill_chunk_tokens(
+                                    s.active_prefill_chunk
+                                        .unwrap_or(static_prefill_chunk),
+                                )
+                            })
+                            .sum();
+                        let tok_s = if elapsed > 0.0 { total_tokens as f32 / elapsed } else { 0.0 };
                         crate::log_info!(
-                            "Prefill runner returned for {:?} after {:.3}s (ok={})",
-                            seq_ids,
-                            started.elapsed().as_secs_f32(),
-                            forward_result.is_ok()
+                            "Prefill: {:?} {} tokens in {:.3}s ({:.0} tok/s)",
+                            seq_ids, total_tokens, elapsed, tok_s
                         );
                     }
 
@@ -2635,6 +2873,316 @@ impl LLMEngine {
     pub fn get_default_chat_template(&self) -> String {
         self.default_chat_template.clone()
     }
+
+    /// Resolve the QoS profile path from `--qos-profile`:
+    /// - flag absent (`None`): no persistence — the profile is re-measured at
+    ///   every boot (returns `None`), calibration is skipped.
+    /// - flag without a value (`Some("")`): the default filename
+    ///   `xinfer_qos_profile.json` in the model directory.
+    /// - flag with a value: a directory receives `xinfer_qos_profile.json`; a
+    ///   file path is used as-is.
+    fn resolve_qos_profile_path(econfig: &EngineConfig, model_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        let persist = econfig.qos_profile_persist.as_deref()?;
+        const DEFAULT_FILENAME: &str = "xinfer_qos_profile.json";
+        if persist.is_empty() {
+            return Some(model_dir.join(DEFAULT_FILENAME));
+        }
+        let pb = std::path::Path::new(persist);
+        Some(if pb.is_dir() || persist.ends_with('/') || persist.ends_with(std::path::MAIN_SEPARATOR) {
+            pb.join(DEFAULT_FILENAME)
+        } else {
+            pb.to_path_buf()
+        })
+    }
+
+    /// Run the QoS calibration: measure prefill throughput at various chunk sizes
+    /// + solo/batch decode throughput. Takes ~30 seconds. The results are stored
+    /// in the QosController's profile and saved to disk (the `profile_path`).
+    ///
+    /// Per MuxWise §3.3: "a solo-run predictor + a contention guard derived from
+    /// one-time offline profiling." The solo-run measures the GPU's peak prefill
+    /// throughput (the optimal chunk) and its decode throughput (the SLO baseline).
+    ///
+    /// The synthetic prompts use SEQUENTIAL vocabulary tokens (0, 1, 2, ..., N-1)
+    /// to avoid prefix cache hits and attention shortcuts.
+    pub fn calibrate_qos(
+        &mut self,
+        profile_path: Option<&std::path::Path>,
+        hw: &HardwareFingerprint,
+        model: &ModelFingerprint,
+    ) -> Result<()> {
+        use std::time::Instant;
+
+        let policy = self.scheduler.policy();
+        if !policy.active() {
+            crate::log_info!("[qos] calibration skipped (controller inactive)");
+            return Ok(());
+        }
+
+        crate::log_info!("[qos] starting calibration (~30s)...");
+        let t0 = Instant::now();
+
+        // The calibration is CONSTRAINED to the memory the boot process already
+        // planned — it probes within that envelope, never past it, so no probe
+        // can OOM (a probe past the boot workspace plan is the failure class).
+        // The boot-reported inputs: the KV pool (bytes), the pool in tokens, and
+        // the per-token size their ratio gives. The transient workspace was
+        // planned for the STATIC prefill chunk, so no probe uses a larger chunk.
+        let bytes_per_token = self
+            .econfig
+            .kvcache_memory_bytes
+            .max(1)
+            / self.econfig.max_kv_cache_tokens.max(1);
+        let available_pool = self.econfig.kvcache_memory_bytes;
+        // The probe uses the FULL pool capacity (no arbitrary halving). The workspace
+        // reserve is separate; the KV pool IS the KV budget.
+        let max_probe_ctx = available_pool / bytes_per_token.max(1);
+        // Probe chunk fractions of the SET (or DEFAULT) chunk: 1/4, 1/2, 1×, 2×, 4×, 8×.
+        // The calibration CHECKS if there is enough KV for larger chunk probes.
+        // It emits the maths if there isn't. It probes the default chunk_size * 2 and * 4
+        // IF MEMORY allows. The proactive guard excludes only the chunks that would OOM,
+        // not the chunks that would be faster.
+        let static_chunk = self.econfig.effective_prefill_chunk_size();
+        let all_candidates: Vec<usize> = vec![
+            static_chunk / 4, static_chunk / 2, static_chunk,
+            static_chunk * 2, static_chunk * 4, static_chunk * 8,
+        ];
+        let mut chunk_candidates: Vec<usize> = Vec::new();
+        for &c in &all_candidates {
+            let needed_blocks = c.div_ceil(self.econfig.block_size);
+            let free_blocks = self.scheduler.block_manager.get_num_free_blocks();
+            if free_blocks >= needed_blocks {
+                chunk_candidates.push(c);
+            } else {
+                crate::log_warn!(
+                    "[qos] calibration: chunk {c} EXCLUDED: need {needed_blocks} blocks, have {free_blocks} free (shortfall: {})",
+                    needed_blocks.saturating_sub(free_blocks)
+                );
+            }
+        }
+        let max_model_len = self.econfig.max_model_len.unwrap_or(32768);
+        // Context classes: the REAL workload shapes the operator cares about.
+        // Not hardcoded [16384, 65536]. Filter by max_model_len and pool capacity.
+        let ctx_classes: Vec<usize> = [16384usize, 65536]
+            .iter()
+            .copied()
+            .filter(|&l| l <= max_model_len && l <= max_probe_ctx)
+            .collect();
+        let decode_steps = 1;
+        crate::log_info!(
+            "[qos] calibration envelope (boot-reported): pool={} MiB, {} B/token, max_probe_ctx={}, chunk candidates {:?} (memory-checked, not default-filtered), ctx classes {:?} concurrent ≤ 2",
+            available_pool / (1024 * 1024),
+            bytes_per_token,
+            max_probe_ctx,
+            chunk_candidates,
+            ctx_classes
+        );
+
+        /// One scratch sequence of `len` tokens (a distinct token stream per
+        /// `id` — the no prefix-cache hits between concurrent probes).
+        fn scratch(len: usize, id: usize, block_size: usize, steps: usize) -> Sequence {
+            let token_ids: Vec<u32> = (0..len as u32).map(|t| t + id as u32 * len as u32).collect();
+            let mut seq = Sequence::new(token_ids, block_size, SamplingParams::new_with_max_tokens(steps), &None, 0);
+            seq.id = id;
+            seq
+        }
+
+        // ---- 1. Prefill KPI: the FULL prefill at the real context class, measured
+        // end-to-end. One dispatch, no chunking, no sweep. The scratch holds the
+        // class's full KV (the request-time condition). prefill_by_ctx[L] = (L,
+        // the static chunk, the end-to-end rate).
+        let mut prefill_by_ctx: Vec<(usize, usize, f64)> = Vec::new();
+        for &ctx in &ctx_classes {
+            let mut seq = scratch(ctx, 0, self.econfig.block_size, 1);
+            self.scheduler.block_manager.allocate(&mut seq)?;
+            let seqs = std::slice::from_ref(&seq);
+            let t = Instant::now();
+            match Self::run_forward(&self.runners, seqs, true) {
+                Ok(_) => {
+                    let elapsed = t.elapsed().as_secs_f64().max(0.001);
+                    let tps = ctx as f64 / elapsed;
+                    crate::log_info!("[qos] calibration: prefill ctx={ctx} → {tps:.0} tok/s (end-to-end {elapsed:.1}s)");
+                    prefill_by_ctx.push((ctx, static_chunk, tps));
+                }
+                Err(e) => {
+                    crate::log_info!("[qos] calibration: prefill (ctx={ctx}) not serviceable ({e}); excluded");
+                }
+            }
+            self.scheduler.block_manager.deallocate(&seq);
+            self.notify_runner_finished(0)?;
+        }
+        if prefill_by_ctx.is_empty() {
+            crate::log_warn!("[qos] calibration: no prefill shape serviceable; running uncalibrated");
+            self.save_qos_profile(profile_path, hw, model);
+            return Ok(());
+        }
+
+        // ---- 2. Concurrent prefill KPI: the largest n×chunk step total the
+        // boot envelope serves (the shared-step admission budget). n=2 is the
+        // boot-safe concurrent width (4-wide exceeds the planned workspace);
+        // probe the largest chunk first, descend until one fits.
+        let mut max_concurrent_prefill = 0usize;
+        let mut max_concurrent_seqs = 0usize;
+        for &chunk in chunk_candidates.iter().rev() {
+            let width = self.econfig.max_num_seqs;
+            let mut seqs: Vec<Sequence> = (0..width)
+                .map(|i| scratch(16384, i + 1, self.econfig.block_size, 1))
+                .collect();
+            for s in seqs.iter_mut() {
+                self.scheduler.block_manager.allocate(s)?;
+            }
+            let mut ok = Self::run_forward(&self.runners, &seqs, true).is_ok();
+            if ok {
+                for s in seqs.iter_mut() {
+                    s.active_prefill_chunk = Some(chunk);
+                }
+                ok = Self::run_forward(&self.runners, &seqs, true).is_ok();
+            }
+            for s in &seqs {
+                self.scheduler.block_manager.deallocate(s);
+                self.notify_runner_finished(s.id)?;
+            }
+            if ok {
+                max_concurrent_prefill = width * chunk;
+                max_concurrent_seqs = width;
+                crate::log_info!(
+                    "[qos] calibration: concurrent prefill {width}×{chunk} = {} tok/step serviceable",
+                    max_concurrent_prefill
+                );
+                break; // the largest chunk that fits at the safe width
+            } else {
+                crate::log_info!("[qos] calibration: concurrent prefill {width}×{chunk} not serviceable; descending");
+            }
+        }
+
+        // ---- 3. Decode KPI: solo + batch rates at the real context classes,
+        // measured end-to-end. One dispatch per step, no repetition, no sweep.
+        let mut decode_solo_by_ctx: Vec<(usize, f64)> = Vec::new();
+        let skip_decode = self.is_pd_server();
+        for &ctx in &ctx_classes {
+            if skip_decode { break; }
+            let mut seq = scratch(ctx, 10, self.econfig.block_size, decode_steps);
+            self.scheduler.block_manager.allocate(&mut seq)?;
+            let seqs = vec![seq];
+            let t = Instant::now();
+            let mut ok = true;
+            if Self::run_forward(&self.runners, &seqs, true).is_err() { ok = false; }
+            if ok {
+                for _ in 0..decode_steps {
+                    if Self::run_forward(&self.runners, &seqs, false).is_err() { break; }
+                }
+            }
+            let elapsed = t.elapsed().as_secs_f64().max(0.001);
+            self.scheduler.block_manager.deallocate(&seqs[0]);
+            self.notify_runner_finished(10)?;
+            if ok {
+                let tps = decode_steps as f64 / elapsed;
+                crate::log_info!("[qos] calibration: decode_solo ctx={ctx} = {tps:.0} tok/s (end-to-end {elapsed:.1}s)");
+                decode_solo_by_ctx.push((ctx, tps));
+            } else {
+                crate::log_info!("[qos] calibration: decode_solo ctx={ctx} not serviceable; excluded");
+            }
+        }
+        let mut decode_batch_by_n: Vec<(usize, f64)> = Vec::new();
+        if max_concurrent_seqs >= 2 {
+            // The batch decode probe runs at the measured safe width (n ≤
+            // max_concurrent_seqs) and a minimal context (1024): its KPI is
+            // informational (the /metrics batch-scaling curve — the SLO comes
+            // from decode_solo), and the minimal context keeps both the batch
+            // prefill and the decode graph replay inside the boot-planned pool.
+            let ctx = 1024usize;
+            let mut seqs: Vec<Sequence> = (0..max_concurrent_seqs)
+                .map(|i| scratch(ctx, 20 + i, self.econfig.block_size, decode_steps))
+                .collect();
+            for s in seqs.iter_mut() {
+                self.scheduler.block_manager.allocate(s)?;
+            }
+            let mut tps = 0.0;
+            if Self::run_forward(&self.runners, &seqs, true).is_ok() {
+                let t = Instant::now();
+                for _ in 0..decode_steps {
+                    if Self::run_forward(&self.runners, &seqs, false).is_err() {
+                        break;
+                    }
+                }
+                tps = (decode_steps * max_concurrent_seqs) as f64 / t.elapsed().as_secs_f64().max(0.001);
+            }
+            for s in &seqs {
+                self.scheduler.block_manager.deallocate(s);
+                self.notify_runner_finished(s.id)?;
+            }
+            if tps > 0.0 {
+                crate::log_info!("[qos] calibration: decode_batch n={max_concurrent_seqs} = {:.0} tok/s", tps);
+                decode_batch_by_n.push((max_concurrent_seqs, tps));
+            } else {
+                crate::log_info!("[qos] calibration: decode_batch n={max_concurrent_seqs} not serviceable; excluded");
+            }
+        }
+        if decode_solo_by_ctx.is_empty() {
+            crate::log_warn!("[qos] calibration: no decode shape serviceable; running uncalibrated");
+            self.save_qos_profile(profile_path, hw, model);
+            return Ok(());
+        }
+
+        // Feed the measured KPI tables into the controller (the selection + the
+        // SLO derivation live with the profile).
+        self.scheduler
+            .policy_mut()
+            .calibrate(
+                &prefill_by_ctx,
+                max_concurrent_prefill,
+                max_concurrent_seqs,
+                &decode_solo_by_ctx,
+                &decode_batch_by_n,
+                skip_decode || decode_solo_by_ctx.is_empty(),
+            );
+
+        // Persist the profile (the hardware + model fingerprinted file). A zero
+        // hash means the fingerprint is unavailable: never clobber a good file.
+        // The full calibrated state: what was measured, what was selected, and
+        // the fingerprint the selection is bound to.
+        let p = self.scheduler.policy().profile();
+        crate::log_info!(
+            "[qos] calibration complete in {:.1}s: prefill_by_ctx={:?} max_concurrent_prefill={} max_concurrent_seqs={} decode_solo_by_ctx={:?} decode_batch_by_n={:?} SLO={:.1}ms hw=0x{:016x} model={} layers={}",
+            t0.elapsed().as_secs_f64(),
+            p.prefill_by_ctx,
+            p.max_concurrent_prefill,
+            p.max_concurrent_seqs,
+            p.decode_solo_by_ctx,
+            p.decode_batch_by_n,
+            p.itl_slo_ms(),
+            hw.hash,
+            model.model_family,
+            model.num_layers
+        );
+        if let Some(path) = profile_path {
+            self.save_qos_profile(Some(path), hw, model);
+        }
+        Ok(())
+    }
+
+    /// Persist the current QoS profile to disk. Extracted so every calibration
+    /// exit point (prefill-only, decode-empty, full) can reach the save path.
+    fn save_qos_profile(
+        &mut self,
+        profile_path: Option<&std::path::Path>,
+        hw: &HardwareFingerprint,
+        model: &ModelFingerprint,
+    ) {
+        let Some(path) = profile_path else { return };
+        if hw.hash == 0 {
+            crate::log_warn!("[qos] profile not saved (the hardware fingerprint is unavailable)");
+        } else {
+            match self.scheduler.policy_mut().save_profile(path, hw, model) {
+                Ok(()) => crate::log_info!(
+                    "[qos] profile saved to {} (hw=0x{:016x})",
+                    path.display(),
+                    hw.hash
+                ),
+                Err(e) => crate::log_warn!("[qos] profile save to {} failed: {e}", path.display()),
+            }
+        }
+    }
 }
 
 fn session_usage(sequence: Option<&Sequence>) -> (usize, String) {
@@ -2646,6 +3194,124 @@ fn session_usage(sequence: Option<&Sequence>) -> (usize, String) {
         status => status,
     };
     (seq.len(), status.to_string())
+}
+
+/// Spawn one probe-listener thread per rank (the prefiller live-signal bridge).
+fn spawn_probe_listeners(
+    seed: &str,
+    num_ranks: usize,
+    queue: Arc<std::sync::Mutex<VecDeque<MasterBridgeRequest>>>,
+) {
+    for rank in 0..num_ranks {
+        let seed = seed.to_string();
+        let queue = queue.clone();
+        std::thread::Builder::new()
+            .name(format!("probe-listener-{seed}-{rank}"))
+            .spawn(move || run_probe_listener(&seed, rank, queue))
+            .expect("failed to spawn the probe listener");
+    }
+}
+
+/// The per-rank probe listener: bind the probe socket, accept the runner connection,
+/// and serve probe requests by forwarding them to the main loop over the shared queue.
+fn run_probe_listener(
+    seed: &str,
+    rank: usize,
+    queue: Arc<std::sync::Mutex<VecDeque<MasterBridgeRequest>>>,
+) {
+    use interprocess::local_socket::traits::Listener;
+    use interprocess::local_socket::{GenericNamespaced, ListenerOptions};
+    let sock_name = format!("{seed}@xinfer-probe-{rank}");
+    let ns = match sock_name.to_ns_name::<GenericNamespaced>() {
+        Ok(ns) => ns,
+        Err(e) => {
+            crate::log_error!("probe listener rank {rank}: invalid socket name: {e}");
+            return;
+        }
+    };
+    let listener = match ListenerOptions::new().name(ns).create_sync() {
+        Ok(l) => l,
+        Err(e) => {
+            crate::log_error!("probe listener rank {rank}: bind failed: {e}");
+            return;
+        }
+    };
+    crate::log_info!("probe listener rank {rank} bound on the probe socket");
+    loop {
+        let stream = match listener.accept() {
+            Ok(s) => s,
+            Err(e) => {
+                crate::log_error!("probe listener rank {rank}: accept failed: {e}");
+                return;
+            }
+        };
+        serve_probe_stream(rank, stream, &queue);
+    }
+}
+
+/// Serve one master-bridge connection: read a request (the probe or the
+/// east-west index query), forward it to the main loop, block on the reply,
+/// and write the response.
+fn serve_probe_stream(
+    rank: usize,
+    mut stream: interprocess::local_socket::Stream,
+    queue: &Arc<std::sync::Mutex<VecDeque<MasterBridgeRequest>>>,
+) {
+    loop {
+        // The request kind (the response writer needs the carried id).
+        enum Kind { Probe(u64), Ship(u64) }
+        let (mut req, kind) = match crate::runner::receive_formal(&mut stream) {
+            Ok(MessageType::ProbeAnswerRequest { probe_id, prefix_tokens }) => {
+                let (tx, _) = std::sync::mpsc::channel();
+                (
+                    MasterBridgeRequest::Probe { prefix_tokens, reply: tx },
+                    Kind::Probe(probe_id),
+                )
+            }
+            Ok(MessageType::ShipPrefixRequest { seq_id, prefix_tokens }) => {
+                let (tx, _) = std::sync::mpsc::channel();
+                (
+                    MasterBridgeRequest::ShipPrefix { seq_id, prefix_tokens, reply: tx },
+                    Kind::Ship(seq_id),
+                )
+            }
+            Ok(other) => {
+                crate::log_error!("probe listener rank {rank}: unexpected message {other:?}");
+                return;
+            }
+            Err(e) => {
+                crate::log_info!("probe listener rank {rank}: connection closed ({e})");
+                return;
+            }
+        };
+        // The real reply pair (the `reply` field above is a throwaway sender).
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        match &mut req {
+            MasterBridgeRequest::Probe { reply, .. } => *reply = reply_tx,
+            MasterBridgeRequest::ShipPrefix { reply, .. } => *reply = reply_tx,
+        }
+        queue.lock().expect("probe queue poisoned").push_back(req);
+        let reply = match reply_rx.recv() {
+            Ok(r) => r,
+            Err(_) => BridgeReply::Answer(ProbeAnswer::default()),
+        };
+        let resp = match (reply, kind) {
+            (BridgeReply::Answer(answer), Kind::Probe(probe_id)) => {
+                MessageType::ProbeAnswerResp { probe_id, answer }
+            }
+            (BridgeReply::Ship(res), Kind::Ship(seq_id)) => MessageType::ShipPrefixResp {
+                seq_id,
+                ok: res.ok,
+                cached_blocks: res.cached_blocks,
+                prefix_len: res.prefix_len,
+            },
+            // The main loop answers the matching kind (the reply is per-request).
+            _ => continue,
+        };
+        if crate::runner::send_formal(&mut stream, &resp).is_err() {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]

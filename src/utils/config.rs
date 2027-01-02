@@ -107,11 +107,11 @@ impl<'de> Deserialize<'de> for EosTokenId {
 
             deserializer.deserialize_any(EosTokenIdVisitor)
         } else {
-            // For Bincode: deserialize as "tagged"
-            let bincode_id = BincodeEosTokenId::deserialize(deserializer)?;
-            let id = match bincode_id {
-                BincodeEosTokenId::Single(v) => EosTokenId::Single(v),
-                BincodeEosTokenId::Multiple(v) => EosTokenId::Multiple(v),
+            // For non-human-readable formats (MsgPack): deserialize as "tagged"
+            let tagged_id = TaggedEosTokenId::deserialize(deserializer)?;
+            let id = match tagged_id {
+                TaggedEosTokenId::Single(v) => EosTokenId::Single(v),
+                TaggedEosTokenId::Multiple(v) => EosTokenId::Multiple(v),
             };
             Ok(id)
         }
@@ -130,12 +130,12 @@ impl Serialize for EosTokenId {
                 EosTokenId::Multiple(v) => v.serialize(serializer),
             }
         } else {
-            // For Bincode: serialize as "tagged"
-            let bincode_id = match self {
-                EosTokenId::Single(v) => BincodeEosTokenId::Single(*v),
-                EosTokenId::Multiple(v) => BincodeEosTokenId::Multiple(v.clone()),
+            // For non-human-readable formats (MsgPack): serialize as "tagged"
+            let tagged_id = match self {
+                EosTokenId::Single(v) => TaggedEosTokenId::Single(*v),
+                EosTokenId::Multiple(v) => TaggedEosTokenId::Multiple(v.clone()),
             };
-            bincode_id.serialize(serializer)
+            tagged_id.serialize(serializer)
         }
     }
 }
@@ -221,10 +221,11 @@ where
     }
 }
 
-// To make the "tagged" logic work for bincode, we need a separate
-// definition of the enum with derived traits. We keep it private inside this module.
+// For non-human-readable formats (MsgPack), the untagged visitor above is not
+// available, so we round-trip through a plain derived enum (externally tagged).
+// We keep it private inside this module.
 #[derive(Serialize, Deserialize)]
-enum BincodeEosTokenId {
+enum TaggedEosTokenId {
     Single(u32),
     Multiple(Vec<u32>),
 }
@@ -557,6 +558,16 @@ pub struct EngineConfig {
     #[serde(default)]
     pub lora: LoraConfig,
     pub enable_tool_grammar: bool,
+    /// QoS profile persistence (the `--qos-profile-persist` flag): `None` =
+    /// re-measure at every boot; `Some("")` = alongside the model weights;
+    /// `Some(path)` = the given directory or file.
+    #[serde(default)]
+    pub qos_profile_persist: Option<String>,
+    /// The QoS controller configuration (the prefill/decode balancer).
+    /// When `enabled` is false (the default), the controller is inert and the
+    /// scheduler uses static chunk sizes.
+    #[serde(default)]
+    pub qos: crate::core::qos::QosConfig,
 }
 
 fn default_num_nodes() -> usize {
@@ -686,6 +697,13 @@ pub struct EngineConfig {
     pub lora: LoraConfig,
     #[pyo3(get, set)]
     pub enable_tool_grammar: bool,
+    /// QoS profile persistence (the `--qos-profile-persist` flag).
+    #[pyo3(get)]
+    #[serde(default)]
+    pub qos_profile_persist: Option<String>,
+    /// The QoS controller configuration (the prefill/decode balancer).
+    #[serde(default)]
+    pub qos: crate::core::qos::QosConfig,
 }
 
 impl EngineConfig {
@@ -748,6 +766,8 @@ impl EngineConfig {
         enable_tool_grammar: bool,
         num_speculative_tokens: Option<usize>,
         draft_model: Option<String>,
+        lora: LoraConfig,
+        qos_profile_persist: Option<String>,
     ) -> Self {
         let mut device_ids = device_ids.unwrap_or_default();
         if device_ids.is_empty() {
@@ -816,8 +836,10 @@ impl EngineConfig {
             master_port,
             num_speculative_tokens,
             draft_model,
-            lora: Default::default(),
+            lora,
             enable_tool_grammar,
+            qos_profile_persist,
+            qos: crate::core::qos::QosConfig::default(),
         }
     }
 }

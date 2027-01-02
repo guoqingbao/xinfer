@@ -5,6 +5,7 @@ pub(crate) mod lora;
 #[cfg(test)]
 pub(crate) mod lora_tests;
 pub mod prefix_cache;
+pub mod qos;
 pub mod runner;
 pub mod scheduler;
 pub mod sequence;

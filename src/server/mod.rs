@@ -7,6 +7,7 @@ pub mod parser;
 pub mod server;
 pub mod streaming;
 use crate::core::engine::LLMEngine;
+use crate::core::qos::{PdServed, SeqStats};
 use crate::server::streaming::Streamer;
 use crate::transfer::PdRole;
 use crate::utils::chat_template::Message;
@@ -17,7 +18,7 @@ use crate::utils::image::{
     compute_tokens_per_image, get_tensor_raw_data, load_image_from_base64, load_image_from_url,
     ImageData, ImageProcessConfig, ImageProcessTrait, IMAGE_PLACEHOLDER,
 };
-use axum::extract::ConnectInfo;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{self, StatusCode};
 use axum::response::{sse::KeepAliveStream, IntoResponse, Sse};
 use axum::routing::{get, post};
@@ -942,6 +943,12 @@ pub struct Args {
     #[arg(long)]
     pub pd_url: Option<String>, //Url for PD server mode (server in remote)
 
+    /// The D-side prefiller endpoints (the multi-prefiller pool). Repeatable: each
+    /// `--prefiller ADDR` adds one prefiller the decoder routes prefills across.
+    /// When absent, the single `--pd-url` is used (the 1:1 behavior).
+    #[arg(long = "prefiller", value_name = "ADDR")]
+    pub prefiller: Vec<String>,
+
     #[arg(long, default_value_t = false)]
     pub ui_server: bool, //Start the web chat
 
@@ -1038,6 +1045,13 @@ pub struct Args {
     /// Enable grammar-based generation: tool grammar, structured outputs, and client constraints
     #[arg(long, default_value = "false")]
     pub enable_tool_grammar: bool,
+
+    /// QoS profile persistence. Without the flag: the profile is re-measured
+    /// at every boot (no persistence). With the flag and no value: stored
+    /// alongside the model weights. With a value (a directory or a file
+    /// path): stored there.
+    #[arg(long = "qos-profile", num_args = 0..=1, default_value = None, default_missing_value = "")]
+    pub qos_profile_persist: Option<String>,
 }
 
 impl Args {
@@ -1976,6 +1990,134 @@ pub async fn run_server(
     let app = app
         .route("/tokenize", post(server::tokenize))
         .route("/detokenize", post(server::detokenize))
+        .route(
+            "/metrics",
+            get(|state: State<Arc<ServerData>>| async move {
+                let lines = {
+                    let engine = state.engine.read();
+                    let scheduler = &engine.scheduler;
+                    let policy = scheduler.policy();
+                    let profile = policy.profile();
+                    let metrics_snapshot: Vec<SeqStats> =
+                        engine.metrics.history().iter().cloned().collect();
+                    let bm_total = scheduler.block_manager.get_num_total_blocks();
+                    let bm_free = scheduler.block_manager.get_num_free_blocks();
+                    let running = scheduler.num_running();
+                    let mut lines = vec![
+                        format!("# HELP xinfer_qos_active Whether the QoS controller is active"),
+                        format!("# TYPE xinfer_qos_active gauge"),
+                        format!("xinfer_qos_active {}", if policy.active() { 1 } else { 0 }),
+                        format!("# HELP xinfer_qos_suppress Current prefill suppression level [0,1]"),
+                        format!("# TYPE xinfer_qos_suppress gauge"),
+                        format!("xinfer_qos_suppress {}", policy.suppress()),
+                        format!("# HELP xinfer_qos_itl_ms Current ITL EMA (ms)"),
+                        format!("# TYPE xinfer_qos_itl_ms gauge"),
+                        format!("xinfer_qos_itl_ms {}", policy.itl_ms()),
+                        format!("# HELP xinfer_qos_slo_ms The ITL SLO target (ms)"),
+                        format!("# TYPE xinfer_qos_slo_ms gauge"),
+                        format!("xinfer_qos_slo_ms {}", policy.slo_ms()),
+                        format!("# HELP xinfer_qos_calibrated Whether the profile is calibrated"),
+                        format!("# TYPE xinfer_qos_calibrated gauge"),
+                        format!("xinfer_qos_calibrated {}", if policy.calibrated() { 1 } else { 0 }),
+                        format!("# HELP xinfer_qos_prefill_peak_tps Measured peak prefill throughput"),
+                        format!("# TYPE xinfer_qos_prefill_peak_tps gauge"),
+                        format!("xinfer_qos_prefill_peak_tps {}", profile.prefill_peak_tps),
+                        format!("# HELP xinfer_qos_max_concurrent_prefill The largest served concurrent prefill step (tokens)"),
+                        format!("# TYPE xinfer_qos_max_concurrent_prefill gauge"),
+                        format!("xinfer_qos_max_concurrent_prefill {}", profile.max_concurrent_prefill),
+                    ];
+                    for (ctx, chunk, tps) in &profile.prefill_by_ctx {
+                        lines.push(format!("# HELP xinfer_qos_prefill_chunk The measured optimal prefill chunk for the context class"));
+                        lines.push(format!("# TYPE xinfer_qos_prefill_chunk gauge"));
+                        lines.push(format!("xinfer_qos_prefill_chunk{{ctx=\"{ctx}\"}} {chunk}"));
+                        lines.push(format!("# HELP xinfer_qos_prefill_tps The measured prefill throughput for the context class"));
+                        lines.push(format!("# TYPE xinfer_qos_prefill_tps gauge"));
+                        lines.push(format!("xinfer_qos_prefill_tps{{ctx=\"{ctx}\"}} {tps}"));
+                    }
+                    for (ctx, tps) in &profile.decode_solo_by_ctx {
+                        lines.push(format!("# HELP xinfer_qos_decode_solo_tps Measured solo decode throughput per context class"));
+                        lines.push(format!("# TYPE xinfer_qos_decode_solo_tps gauge"));
+                        lines.push(format!("xinfer_qos_decode_solo_tps{{ctx=\"{ctx}\"}} {tps}"));
+                    }
+                    for (n, tps) in &profile.decode_batch_by_n {
+                        lines.push(format!("# HELP xinfer_qos_decode_batch_tps Measured batch decode throughput per concurrency"));
+                        lines.push(format!("# TYPE xinfer_qos_decode_batch_tps gauge"));
+                        lines.push(format!("xinfer_qos_decode_batch_tps{{n=\"{n}\"}} {tps}"));
+                    }
+                    for (i, s) in metrics_snapshot.iter().enumerate() {
+                        let idx = i;
+                        lines.push(format!("# HELP xinfer_seq_prompt_tokens_total Total prompt tokens per completed sequence"));
+                        lines.push(format!("# TYPE xinfer_seq_prompt_tokens_total gauge"));
+                        lines.push(format!("xinfer_seq_prompt_tokens_total{{idx=\"{idx}\"}} {}", s.prompt_tokens_total));
+                        lines.push(format!("# HELP xinfer_seq_prompt_tokens_cached Prefix-cache hits per completed sequence"));
+                        lines.push(format!("# TYPE xinfer_seq_prompt_tokens_cached gauge"));
+                        lines.push(format!("xinfer_seq_prompt_tokens_cached{{idx=\"{idx}\"}} {}", s.prompt_tokens_cached));
+                        lines.push(format!("# HELP xinfer_seq_prompt_tps_actual Raw prefill compute rate per completed sequence"));
+                        lines.push(format!("# TYPE xinfer_seq_prompt_tps_actual gauge"));
+                        lines.push(format!("xinfer_seq_prompt_tps_actual{{idx=\"{idx}\"}} {}", s.prompt_tps_actual));
+                        lines.push(format!("# HELP xinfer_seq_prompt_tps_synthetic Capacity-planning prefill rate (incl. cache) per completed sequence"));
+                        lines.push(format!("# TYPE xinfer_seq_prompt_tps_synthetic gauge"));
+                        lines.push(format!("xinfer_seq_prompt_tps_synthetic{{idx=\"{idx}\"}} {}", s.prompt_tps_synthetic));
+                        lines.push(format!("# HELP xinfer_seq_decode_tps Decode throughput per completed sequence"));
+                        lines.push(format!("# TYPE xinfer_seq_decode_tps gauge"));
+                        lines.push(format!("xinfer_seq_decode_tps{{idx=\"{idx}\"}} {}", s.decode_tps));
+                        // PD stats (conditional: only when the sequence was served via PD).
+                        if let Some(pd) = &s.pd_stats {
+                            lines.push(format!("# HELP xinfer_pd_served PD serving mode (0=NotPd, 1=Transferred, 2=ServedLocal)"));
+                            lines.push(format!("# TYPE xinfer_pd_served gauge"));
+                            let mode = match pd.served {
+                                PdServed::NotPd => 0,
+                                PdServed::Transferred => 1,
+                                PdServed::ServedLocal => 2,
+                            };
+                            lines.push(format!("xinfer_pd_served{{idx=\"{idx}\"}} {mode}"));
+                            lines.push(format!("# HELP xinfer_pd_local_cached_tokens Tokens held by the D's own prefix cache"));
+                            lines.push(format!("# TYPE xinfer_pd_local_cached_tokens gauge"));
+                            lines.push(format!("xinfer_pd_local_cached_tokens{{idx=\"{idx}\"}} {}", pd.local_cached_tokens));
+                            lines.push(format!("# HELP xinfer_pd_prefiller_idx The prefiller index that served this sequence"));
+                            lines.push(format!("# TYPE xinfer_pd_prefiller_idx gauge"));
+                            lines.push(format!("xinfer_pd_prefiller_idx{{idx=\"{idx}\"}} {}", pd.prefiller_idx.unwrap_or(0)));
+                            lines.push(format!("# HELP xinfer_pd_route_reason Why this prefiller was chosen"));
+                            lines.push(format!("# TYPE xinfer_pd_route_reason gauge"));
+                            lines.push(format!("xinfer_pd_route_reason{{idx=\"{idx}\",reason=\"{}\"}} 1", pd.route_reason));
+                            lines.push(format!("# HELP xinfer_pd_dispatch_ms D-side dispatch wall (ms)"));
+                            lines.push(format!("# TYPE xinfer_pd_dispatch_ms gauge"));
+                            lines.push(format!("xinfer_pd_dispatch_ms{{idx=\"{idx}\"}} {}", pd.dispatch_ms));
+                            lines.push(format!("# HELP xinfer_pd_prefill_ms P-side prefill wall (ms)"));
+                            lines.push(format!("# TYPE xinfer_pd_prefill_ms gauge"));
+                            lines.push(format!("xinfer_pd_prefill_ms{{idx=\"{idx}\"}} {}", pd.prefill_ms));
+                            lines.push(format!("# HELP xinfer_pd_transfer_ms D-side transfer wall (ms)"));
+                            lines.push(format!("# TYPE xinfer_pd_transfer_ms gauge"));
+                            lines.push(format!("xinfer_pd_transfer_ms{{idx=\"{idx}\"}} {}", pd.transfer_ms));
+                            lines.push(format!("# HELP xinfer_pd_kv_bytes KV bytes moved P→D"));
+                            lines.push(format!("# TYPE xinfer_pd_kv_bytes gauge"));
+                            lines.push(format!("xinfer_pd_kv_bytes{{idx=\"{idx}\"}} {}", pd.kv_bytes));
+                            lines.push(format!("# HELP xinfer_pd_gdn_bytes GDN bytes moved P→D"));
+                            lines.push(format!("# TYPE xinfer_pd_gdn_bytes gauge"));
+                            lines.push(format!("xinfer_pd_gdn_bytes{{idx=\"{idx}\"}} {}", pd.gdn_bytes));
+                        }
+                    }
+                    lines.push(format!("# HELP xinfer_kv_pool_total_blocks Total KV cache blocks allocated at boot"));
+                    lines.push(format!("# TYPE xinfer_kv_pool_total_blocks gauge"));
+                    lines.push(format!("xinfer_kv_pool_total_blocks {bm_total}"));
+                    lines.push(format!("# HELP xinfer_kv_pool_free_blocks Currently free KV cache blocks"));
+                    lines.push(format!("# TYPE xinfer_kv_pool_free_blocks gauge"));
+                    lines.push(format!("xinfer_kv_pool_free_blocks {bm_free}"));
+                    lines.push(format!("# HELP xinfer_kv_pool_used_blocks Currently used KV cache blocks"));
+                    lines.push(format!("# TYPE xinfer_kv_pool_used_blocks gauge"));
+                    lines.push(format!("xinfer_kv_pool_used_blocks {}", bm_total.saturating_sub(bm_free)));
+                    lines.push(format!("# HELP xinfer_active_sequences Currently running sequences"));
+                    lines.push(format!("# TYPE xinfer_active_sequences gauge"));
+                    lines.push(format!("xinfer_active_sequences {running}"));
+                    lines
+                };
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+                    lines.join("\n") + "\n",
+                )
+            }),
+        )
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024)) // 100MB body size limit
         .with_state(Arc::new(server_data));
 

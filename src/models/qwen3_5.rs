@@ -847,6 +847,63 @@ impl Qwen3_5ForCausalLM {
             .get_slots_for_sequences(sequence_ids)
     }
 
+    /// The GDN state pool base tensors (layer-major conv + rec). The empty vec
+    /// when the model has no GDN layers.
+    pub fn gdn_pool_bases(&self) -> Vec<Tensor> {
+        self.mamba_cache.read().gdn_pool_bases()
+    }
+
+    /// The per-seq GDN state byte ranges into the `gdn_pool_bases` pools. The
+    /// empty vec when the model has no GDN layers or the seq has no slot.
+    pub fn gdn_pool_ranges(&self, seq_id: usize) -> Vec<attention_rs::GdnPoolRange> {
+        let cache = self.mamba_cache.read();
+        match cache.get_slots_for_sequences(&[seq_id]) {
+            Ok(slots) if !slots.is_empty() => cache.gdn_pool_ranges(slots[0]),
+            Ok(_) => Vec::new(),
+            Err(e) => {
+                crate::log_error!("gdn_pool_ranges: seq {} has no slot: {}", seq_id, e);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Write received GDN state bytes into the local pool at the seq's slot.
+    pub fn gdn_write_slot_bytes(&self, seq_id: usize, range_bytes: &[Vec<u8>]) -> Result<()> {
+        let mut cache = self.mamba_cache.write();
+        let slots = cache.ensure_slots_for_sequences(&[seq_id])?;
+        let slot = slots[0];
+        cache.write_gdn_slot_bytes(slot, range_bytes)
+    }
+
+    /// Write received GDN state blobs (self-describing per-slot tensors) into
+    /// the seq's local pool slot via the batched setters.
+    pub fn gdn_write_slot_blobs(
+        &self,
+        seq_id: usize,
+        blobs: &[crate::transfer::KvTensorBlob],
+    ) -> Result<()> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        let mut cache = self.mamba_cache.write();
+        let slots = cache.ensure_slots_for_sequences(&[seq_id])?;
+        let slot = slots[0];
+        let slot_t = Tensor::from_vec(vec![slot as i64], (1,), &self.device)?;
+        for (i, blob) in blobs.iter().enumerate() {
+            let layer = i / 2;
+            if layer >= cache.num_gdn_layers() {
+                break;
+            }
+            let t = blob.to_cpu_tensor()?.to_device(cache.conv_state(layer).device())?;
+            if i % 2 == 0 {
+                cache.set_batch_conv_state(layer, &slot_t, &t.unsqueeze(0)?)?;
+            } else {
+                cache.set_batch_recurrent_state(layer, &slot_t, &t.unsqueeze(0)?)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn lock_mamba_cache_for_graph(&self) -> RwLockWriteGuard<'_, MambaCache> {
         self.mamba_cache.write()
     }

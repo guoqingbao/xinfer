@@ -660,6 +660,47 @@ impl Qwen3VLForConditionalGeneration {
         }
     }
 
+    /// The GDN state pool base tensors (layer-major conv + rec). The empty vec
+    /// when the model has no GDN layers.
+    pub fn gdn_pool_bases(&self) -> Vec<Tensor> {
+        match &self.text_model {
+            Qwen3TextModel::Dense35(m) => m.gdn_pool_bases(),
+            Qwen3TextModel::MoE35(m) => m.gdn_pool_bases(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The per-seq GDN state byte ranges into the `gdn_pool_bases` pools.
+    pub fn gdn_pool_ranges(&self, seq_id: usize) -> Vec<attention_rs::GdnPoolRange> {
+        match &self.text_model {
+            Qwen3TextModel::Dense35(m) => m.gdn_pool_ranges(seq_id),
+            Qwen3TextModel::MoE35(m) => m.gdn_pool_ranges(seq_id),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Write received GDN state bytes into the local pool at the seq's slot.
+    pub fn gdn_write_slot_bytes(&self, seq_id: usize, range_bytes: &[Vec<u8>]) -> Result<()> {
+        match &self.text_model {
+            Qwen3TextModel::Dense35(m) => m.gdn_write_slot_bytes(seq_id, range_bytes),
+            Qwen3TextModel::MoE35(m) => m.gdn_write_slot_bytes(seq_id, range_bytes),
+            _ => Ok(()),
+        }
+    }
+
+    /// Write received GDN state blobs into the seq's local pool slot.
+    pub fn gdn_write_slot_blobs(
+        &self,
+        seq_id: usize,
+        blobs: &[crate::transfer::KvTensorBlob],
+    ) -> Result<()> {
+        match &self.text_model {
+            Qwen3TextModel::Dense35(m) => m.gdn_write_slot_blobs(seq_id, blobs),
+            Qwen3TextModel::MoE35(m) => m.gdn_write_slot_blobs(seq_id, blobs),
+            _ => Ok(()),
+        }
+    }
+
     pub fn lock_mamba_cache_for_graph(&self) -> Option<RwLockWriteGuard<'_, MambaCache>> {
         match &self.text_model {
             Qwen3TextModel::Dense35(m) => Some(m.lock_mamba_cache_for_graph()),

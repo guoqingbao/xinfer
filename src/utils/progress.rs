@@ -157,7 +157,7 @@ fn disconnected(e: std::io::Error) -> String {
 
 fn read_engram_progress(stream: &mut LocalStream) -> std::result::Result<(usize, usize), String> {
     loop {
-        match receive_local(stream, false).map_err(disconnected)? {
+        match receive_local(stream).map_err(disconnected)? {
             MessageType::EngramProgress { rank, load } => {
                 ENGRAM_PROGRESS.lock().update(rank, load);
             }
@@ -176,7 +176,7 @@ impl ProgressLike for RemoteProgressReporter {
             let mut layers = Vec::with_capacity(self.streams.len());
             let mut readers = Vec::new();
             for stream in &mut self.streams {
-                match receive_local(stream, false).map_err(disconnected)? {
+                match receive_local(stream).map_err(disconnected)? {
                     MessageType::LoadingProgress(layer) => layers.push(layer),
                     MessageType::EngramProgress { rank, load } => {
                         ENGRAM_PROGRESS.lock().update(rank, load);
@@ -203,16 +203,13 @@ impl ProgressLike for RemoteProgressReporter {
                 rank: self.rank,
                 load,
             },
-            false,
         );
     }
 
     fn set_progress(&mut self, p: usize) {
         let _ = send_local(
             &mut self.streams,
-            &MessageType::LoadingProgress((self.rank, p)),
-            false,
-        );
+            &MessageType::LoadingProgress((self.rank, p)));
     }
 }
 
