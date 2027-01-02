@@ -1369,7 +1369,32 @@ impl QuantConfig {
                 candle_core::Error::Msg("Missing compressed-tensors FP8 config_groups".into())
             })?;
             let mut layout = None;
+            let mut packed_nvfp4 = false;
             for (name, group) in groups {
+                if self.format.as_deref() == Some("mixed-precision")
+                    && group["format"] == "nvfp4-pack-quantized"
+                {
+                    let nvfp4 = |q: &serde_json::Value| {
+                        q["type"] == "float"
+                            && q["num_bits"] == 4
+                            && q["strategy"] == "tensor_group"
+                            && q["group_size"] == 16
+                            && q["symmetric"] == true
+                            && q["scale_dtype"] == "torch.float8_e4m3fn"
+                    };
+                    let weights = &group["weights"];
+                    let input = &group["input_activations"];
+                    if !nvfp4(weights)
+                        || weights["dynamic"] != false
+                        || !nvfp4(input)
+                        || input["dynamic"] != "local"
+                        || !group["output_activations"].is_null()
+                    {
+                        candle_core::bail!("Unsupported mixed NVFP4 scheme in group {name}");
+                    }
+                    packed_nvfp4 = true;
+                    continue;
+                }
                 let current = compressed_fp8_layout(name, group)?;
                 if layout.is_some_and(|previous| previous != current) {
                     candle_core::bail!(
@@ -1384,6 +1409,19 @@ impl QuantConfig {
                 .is_some_and(|f| f != "float-quantized" && f != "mixed-precision")
             {
                 candle_core::bail!("Incompatible FP8 checkpoint format {:?}", self.format);
+            }
+            if packed_nvfp4 {
+                // The NVFP4 loader selects packed or FP8 weights per projection
+                // from tensor names, including overrides within the same layer.
+                if layout != Some(None) {
+                    candle_core::bail!("Mixed NVFP4 requires channel-scaled FP8 weights");
+                }
+                self.quant_method = "nvfp4".into();
+                self.bits = 4;
+                self.group_size = 16;
+                self.sym = Some(true);
+                self.weight_block_size = None;
+                return Ok(());
             }
             self.weight_block_size = layout.flatten().map(Vec::from);
             self.quant_method = "fp8".into();
@@ -1439,7 +1477,13 @@ impl QuantConfig {
     pub(crate) fn fp8_block_size(&self, in_dim: usize) -> candle_core::Result<Vec<usize>> {
         match self.weight_block_size.as_deref() {
             Some([y, x]) if *y > 0 && *x > 0 => Ok(vec![*y, *x]),
-            None if self.format.as_deref() == Some("float-quantized") => Ok(vec![1, in_dim]),
+            None if matches!(
+                self.format.as_deref(),
+                Some("float-quantized" | "mixed-precision")
+            ) =>
+            {
+                Ok(vec![1, in_dim])
+            }
             None => Ok(vec![128, 128]),
             _ => candle_core::bail!("FP8 weight_block_size must contain two positive dimensions"),
         }
@@ -1869,6 +1913,31 @@ mod tests {
         assert_eq!(cfg.quant_method, "fp8");
         assert_eq!(cfg.fp8_block_size(256).unwrap(), [1, 256]);
         assert_eq!(cfg.fp8_block_size(768).unwrap(), [1, 768]);
+    }
+
+    #[test]
+    fn mixed_compressed_nvfp4_preserves_channel_fp8() {
+        use serde_json::json;
+        let mut cfg = compressed_fp8(json!({
+            "format":"float-quantized", "weights":{"type":"float","num_bits":8,"strategy":"channel"}
+        }));
+        cfg.format = Some("mixed-precision".into());
+        let weights = json!({"num_bits":4,"type":"float","strategy":"tensor_group",
+            "group_size":16,"symmetric":true,"dynamic":false,"scale_dtype":"torch.float8_e4m3fn"});
+        let mut input = weights.clone();
+        input["dynamic"] = json!("local");
+        cfg.config_groups.as_mut().unwrap()["mlp"] = json!({
+            "format":"nvfp4-pack-quantized","weights":weights,"input_activations":input
+        });
+        let mut invalid = cfg.clone();
+        invalid.config_groups.as_mut().unwrap()["mlp"]["weights"]["group_size"] = json!(32);
+        assert!(invalid.normalize_compressed_tensors().is_err());
+        assert_eq!(invalid.quant_method, "compressed-tensors");
+        cfg.normalize_compressed_tensors().unwrap();
+        assert_eq!(cfg.quant_method, "nvfp4");
+        assert_eq!((cfg.bits, cfg.group_size), (4, 16));
+        assert_eq!(cfg.fp8_block_size(5120).unwrap(), vec![1, 5120]);
+        assert_eq!(cfg.fp8_block_size(17408).unwrap(), vec![1, 17408]);
     }
 
     #[test]

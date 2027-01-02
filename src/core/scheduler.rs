@@ -883,6 +883,21 @@ impl Scheduler {
         }
     }
 
+    // Client disconnects (including agent steering) can arrive mid-prefill
+    // or during decoding. Only the completed prompt is safe to reuse. Do not
+    // publish generated text, unverified drafts, or pages from failed forwards.
+    pub(super) fn cache_interrupted_prompt(&mut self, seq_id: usize) {
+        if let Some(seq) = self
+            .running
+            .iter()
+            .chain(&self.waiting)
+            .find(|s| s.id == seq_id && !s.is_finished())
+        {
+            self.block_manager
+                .cache_computed_prefix(seq, seq.processed_prompt_tokens());
+        }
+    }
+
     pub fn cancel(&mut self, seq_id: usize) {
         // A normal cancellation will release the runner slot itself. Do not
         // leave a scheduler-side release queued for the same sequence.
@@ -1382,6 +1397,17 @@ impl Scheduler {
 
     pub fn get_num_cached_tokens(&self) -> usize {
         self.block_manager.prefix_cache_blocks() * self.block_manager.get_block_size()
+    }
+
+    /// Monotonic progress for the agent's idle timer. During chunked prefill
+    /// the whole input is already in token_ids, but only the cached prefix has
+    /// been processed. Between chunks the sequence returns to the waiting queue.
+    pub(crate) fn processed_tokens(&self, seq_id: usize) -> Option<usize> {
+        self.running
+            .iter()
+            .chain(&self.waiting)
+            .find(|s| s.id == seq_id)
+            .map(|s| s.processed_prompt_tokens() + s.output_len())
     }
 
     /// Per-seq prefix-cache hit count for response finalization. Falls back

@@ -15,7 +15,7 @@ const BOS_TOKEN_STRINGS: &[&str] = &[
     "<|turn>",
 ];
 
-const REASONING_TOKEN_PAIRS: &[(&str, &str)] = &[
+pub(crate) const REASONING_TOKEN_PAIRS: &[(&str, &str)] = &[
     ("<|content_thinking|>", "<|end_message|>"),
     ("<thinking>", "</thinking>"),
     ("[THINK]", "[/THINK]"),
