@@ -159,15 +159,15 @@ impl Call {
             Ok(&self.name)
         }
     }
-    // Reads see the live working tree, including while another session builds.
-    // Serialize mutations and arbitrary shell commands across their before/after
-    // snapshots so each command reports only its own revisions.
-    pub(super) async fn workspace_guard<'a>(
+    // Reads see the live tree. Keep each shell command and its before/after
+    // snapshots together with respect to other mutations in this workspace.
+    pub(super) async fn workspace_guard(
         &self,
-        gate: &'a AsyncMutex<()>,
-    ) -> Option<tokio::sync::MutexGuard<'a, ()>> {
+        gate: &workspaces::Gates,
+        root: &Path,
+    ) -> Option<workspaces::Guard> {
         if self.writes() {
-            Some(gate.lock().await)
+            Some(gate.lock(root).await)
         } else {
             None
         }
@@ -233,7 +233,7 @@ impl LocalTarget<'_> {
 
     pub async fn execute(
         self,
-        gate: &AsyncMutex<()>,
+        gate: &workspaces::Gates,
         session: &Session,
         approved: bool,
     ) -> Result<Outcome> {
@@ -252,8 +252,9 @@ impl LocalTarget<'_> {
                 .remove("workdir");
             return execute_local(gate, &target, ".", call, true).await;
         }
-        let _guard = call.workspace_guard(gate).await;
+        let guard = call.workspace_guard(gate, &target).await;
         tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             // Walk from the volume root with directory handles. Never follow a
             // swapped parent link to a different project after approval.
             let volume = target.ancestors().last().context("Missing path root")?;
@@ -1267,13 +1268,13 @@ async fn repository(root: &Path, cwd: &Path, call: &Call) -> Result<Outcome> {
 }
 
 pub(super) async fn execute_local(
-    gate: &AsyncMutex<()>,
+    gate: &workspaces::Gates,
     root: &Path,
     cwd: &str,
     call: Call,
     write: bool,
 ) -> Result<Outcome> {
-    let _guard = call.workspace_guard(gate).await;
+    let _guard = call.workspace_guard(gate, root).await;
     execute(root, cwd, call, write, true).await
 }
 

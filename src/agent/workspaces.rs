@@ -2,7 +2,50 @@
 //! even when another tab selects a different workspace or the API port changes.
 use super::*;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
-use std::fs;
+use std::{fs, sync::Weak};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock as AsyncRwLock};
+
+// Register only active paths. Sessions, the Git sidebar and paired executors
+// share these locks, independent of which tab selected the workspace.
+#[derive(Default)]
+pub(super) struct Gates {
+    paths: Mutex<HashMap<PathBuf, Weak<AsyncRwLock<()>>>>,
+}
+
+pub(super) struct Guard {
+    _root: OwnedRwLockWriteGuard<()>,
+    _parents: Vec<OwnedRwLockReadGuard<()>>,
+}
+
+impl Gates {
+    pub(super) async fn lock(&self, root: &Path) -> Guard {
+        let mut locks = {
+            let mut paths = self.paths.lock();
+            paths.retain(|_, lock| lock.strong_count() != 0);
+            root.ancestors()
+                .map(|path| {
+                    let entry = paths.entry(path.to_owned()).or_default();
+                    entry.upgrade().unwrap_or_else(|| {
+                        let lock = Arc::new(AsyncRwLock::new(()));
+                        *entry = Arc::downgrade(&lock);
+                        lock
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        // Acquire from the volume root down to avoid deadlocks. Siblings
+        // share their ancestors, but a parent workspace excludes its subtree.
+        let root = locks.remove(0);
+        let mut parents = Vec::with_capacity(locks.len());
+        for lock in locks.into_iter().rev() {
+            parents.push(lock.read_owned().await);
+        }
+        Guard {
+            _root: root.write_owned().await,
+            _parents: parents,
+        }
+    }
+}
 
 fn path_key(path: &Path) -> Result<&str> {
     path.to_str().context("Expected a UTF-8 workspace path")
