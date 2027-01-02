@@ -30,6 +30,18 @@ The browser test redirects a pending write, confirms the original file is absent
 
 The parallel test creates six read-only sessions with a shared long prefix. It checks all 12 responses against distinct tags and requires at least 75% prompt reuse on each follow-up. Run with prefix caching enabled and enough free capacity for the batch. This threshold is a regression check for the fixture.
 
+## DeepSeek V4.1 long-context agent
+
+Use a disposable loopback agent on this host, with a writable test workspace, prefix caching, the 1017 tokenizer and a 1M context. This test writes 23 synthetic audit files and creates a read-only session. It can take tens of minutes on two GPUs.
+
+```bash
+read -rsp "Disposable local agent URL " XINFER_DISPOSABLE_AGENT_URL
+XINFER_DISPOSABLE_AGENT_URL="$XINFER_DISPOSABLE_AGENT_URL" python3 tests/agent/long_context.py
+unset XINFER_DISPOSABLE_AGENT_URL
+```
+
+The model reads the files in batches. Above 220,000 and 524,288 prompt tokens the test interrupts an answer during decode, steers to a retrieval task and checks the returned codes. It requires at least 98% prefix reuse after steering, matched tool results and a fresh pair of reads at each size. Finally, it checks that the agent can find a service with glob and grep, follow a reference into a settings file and report the correct port. A timeout, early compaction or incomplete answer fails the test.
+
 ## Live Stop and Restart during inference
 
 This check **restarts and then stops** a disposable local Agent. Give it a separate workspace and profile. Use an instruction model such as Qwen3.5-4B GGUF with `--max-model-len 8192 --prefill-chunk-size 8192`. The test needs a long enough prefill to observe a GPU request after session cancellation. It checks that Restart saves an interrupted turn, the same browser reconnects, and Stop works even after the session has disappeared from the active jobs.

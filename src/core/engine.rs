@@ -1764,6 +1764,9 @@ impl LLMEngine {
         if !self.cancelled_sequences.is_empty() {
             for i in 0..self.cancelled_sequences.len() {
                 let seq_id = self.cancelled_sequences[i];
+                if reason.is_none() {
+                    self.scheduler.cache_interrupted_prompt(seq_id);
+                }
                 self.scheduler.cancel(seq_id);
                 // Ensure model-side per-sequence state (e.g., Qwen3.5 Mamba cache slot) is released.
                 let _ = self.notify_runner_finished(seq_id);

@@ -928,7 +928,8 @@ impl Interrupted {
 }
 
 // SSE keep-alive comments prove the connection is open, not that the model
-// is making progress. A buffered tool call may only advance the engine counter.
+// is making progress. Long prefills and buffered tools advance only the
+// scheduler counter until the first visible delta.
 struct StreamActivity {
     last: tokio::time::Instant,
     sampled: tokio::time::Instant,
@@ -975,10 +976,7 @@ async fn generate(app: &App, id: Option<&str>, body: Value) -> Result<(Value, Va
         );
     }
     receive(res, id.map(|id| (app, id)), stream_text, |seq| {
-        app.engine
-            .try_read()?
-            .agent_decode_progress(seq, now() as usize)
-            .map(|(tokens, _)| tokens)
+        app.engine.try_read()?.scheduler.processed_tokens(seq)
     })
     .await
 }
@@ -987,7 +985,7 @@ async fn receive(
     mut res: reqwest::Response,
     session: Option<(&App, &str)>,
     stream_text: bool,
-    decoded: impl Fn(usize) -> Option<usize>,
+    processed: impl Fn(usize) -> Option<usize>,
 ) -> Result<(Value, Value, String)> {
     let mut queue = Vec::new();
     let mut content = String::new();
@@ -1064,7 +1062,7 @@ async fn receive(
                 finish = Some(v.to_string());
             }
         }
-        if activity.stalled(tokio::time::Instant::now(), || seq.and_then(&decoded)) {
+        if activity.stalled(tokio::time::Instant::now(), || seq.and_then(&processed)) {
             break;
         }
     }
