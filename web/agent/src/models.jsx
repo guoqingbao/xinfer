@@ -409,6 +409,10 @@ export function ServerSettings({ db, notify }) {
   const cache = db.fp8 ? 'FP8' : 'Q8_0'
   const cacheAction = db.fp8 ? 'set_fp8' : 'set_q8_0'
   const cacheEnabled = db.fp8?.enabled ?? db.q8_0
+  const interruption = t(
+    'This interrupts active inference and agent turns and cancels pending approvals.',
+    '正在进行的推理和智能体任务将中断，待审批的操作将取消。',
+  )
   const labels = {
     stop: t('Stop server', '停止服务'),
     restart: t('Restart server', '重启服务'),
@@ -760,10 +764,7 @@ export function ServerSettings({ db, notify }) {
         >
           <div>
             {action === 'stop'
-              ? t(
-                  'Stop the server? This interrupts active inference and agent turns and cancels pending approvals. ',
-                  '确定停止服务吗？正在进行的推理和智能体任务将中断，待审批的操作将取消。',
-                ) + afterStop
+              ? t('Stop the server?', '确定停止服务吗？')
               : action === 'set_engram'
                 ? pending.enabled
                   ? t('Restart and preload the complete Engram tables? Startup may take several minutes and requires enough available RAM.',
@@ -787,14 +788,17 @@ export function ServerSettings({ db, notify }) {
                     )
                 : action === 'restart'
                   ? t(
-                      'Restart with the same model and settings? This interrupts active inference and agent turns and cancels pending approvals.',
-                      '确定使用相同的模型和配置重启服务吗？正在进行的推理和智能体任务将中断，待审批的操作将取消。',
+                      'Restart with the same model and settings?',
+                      '确定使用相同的模型和配置重启服务吗？',
                     )
                   : t(
                       'Stop the current model and restart the server with the selected model?',
                       '确定停止当前模型并使用所选模型重启服务吗？',
                     )}
           </div>
+          {['stop', 'restart', 'switch'].includes(action) && (
+            <p>{interruption}{action === 'stop' && ' ' + afterStop}</p>
+          )}
           <div className="note">
             {db.model}
             {action === cacheAction && (

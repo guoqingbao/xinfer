@@ -526,7 +526,7 @@ const serve = async (r) => {
     for (const name of ['Restart', 'Stop', 'Switch']) {
       await p.getByRole('button', { name, exact: true }).click()
       await p.locator('dialog').waitFor()
-      assert.equal((await p.locator('dialog').innerText()).includes('interrupts active inference'), name !== 'Switch')
+      assert.match(await p.locator('dialog').innerText(), /interrupts active inference and agent turns and cancels pending approvals/)
       await p.getByRole('button', { name: 'Cancel' }).click()
     }
     assert.deepEqual(changes, [])

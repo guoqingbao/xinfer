@@ -53,6 +53,15 @@ enum Action {
     },
 }
 
+impl Action {
+    fn interrupts_inference(&self) -> bool {
+        matches!(
+            self,
+            Self::Stop | Self::Restart | Self::Switch { .. } | Self::EnableDraft { .. }
+        )
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -984,7 +993,7 @@ fn submit_change(
     submit: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     ensure!(admission.is_some(), "Already shutting down");
-    if matches!(action, Action::Stop | Action::Restart) {
+    if action.interrupts_inference() {
         // Explicit Git mutations have no cancellation handler.
         ensure!(
             !jobs.values().any(|job| job.status == "git"),
@@ -1089,7 +1098,7 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
         },
     )?;
     #[cfg(unix)]
-    if matches!(action, Action::Stop | Action::Restart) {
+    if action.interrupts_inference() {
         // A synchronous GPU forward can outlive cancellation and block shutdown.
         // Give the response and normal cleanup time, independently of Tokio.
         std::thread::spawn(|| {
@@ -1113,8 +1122,22 @@ pub(super) async fn change(State(app): State<App>, Json(req): Json<Request>) -> 
 }
 
 #[test]
-fn stop_and_restart_interrupt_busy_inference_only_after_handoff() {
-    for action in [Action::Stop, Action::Restart] {
+fn stop_restart_and_switch_interrupt_busy_inference_only_after_handoff() {
+    for action in [
+        Action::Stop,
+        Action::Restart,
+        Action::Switch {
+            path: "next.gguf".into(),
+            devices: vec![0],
+            draft: None,
+            engram: None,
+            ngram: None,
+            offload: Offload::default(),
+        },
+        Action::EnableDraft {
+            path: "draft.gguf".into(),
+        },
+    ] {
         let job = |status: &str| Job {
             steer: tokio::sync::mpsc::channel(1).0,
             status: status.into(),
@@ -1150,7 +1173,7 @@ fn stop_and_restart_interrupt_busy_inference_only_after_handoff() {
 }
 
 #[test]
-fn reconfiguration_still_requires_idle_inference() {
+fn cache_changes_still_require_idle_inference() {
     let action = Action::SetQ8_0 { enabled: true };
     let jobs = HashMap::new();
     let mut requests = Some(1);
