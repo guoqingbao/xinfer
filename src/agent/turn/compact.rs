@@ -28,19 +28,13 @@ fn tokens(app: &App, body: &Value) -> Result<usize> {
     let (messages, _) = build_messages_and_images(&req.messages, None)?;
     let mut params = SamplingParams::new_with_max_tokens(1);
     params.thinking = req.thinking;
-    let (prompt, _) = app.engine.read().apply_chat_template(
-        &params,
-        &messages,
-        &req.tools.unwrap_or_default(),
-        false,
-    );
+    let prompt =
+        app.engine
+            .read()
+            .render_prompt(&params, &messages, &req.tools.unwrap_or_default(), false);
     // Tokenization can be expensive for a large tool result. Release the engine
     // lock first so other sessions can keep decoding.
-    Ok(app
-        .tokenizer
-        .encode_fast(prompt, true)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .len())
+    Ok(prompt.encode(&app.tokenizer, true)?.1.len())
 }
 
 // Keep both ends, including the beginning of the task and the latest result.

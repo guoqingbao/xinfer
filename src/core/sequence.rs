@@ -215,6 +215,14 @@ impl Sequence {
         self.output_ids.len()
     }
 
+    pub(super) fn processed_prompt_tokens(&self) -> usize {
+        if self.output_len() == 0 {
+            self.num_cached_tokens
+        } else {
+            self.len() - self.output_len()
+        }
+    }
+
     pub fn is_finished(&self) -> bool {
         self.status == SequenceStatus::Finished
             || self.status == SequenceStatus::Cached
@@ -318,6 +326,20 @@ mod tests {
             &None,
             -1,
         )
+    }
+
+    #[test]
+    fn processed_prompt_excludes_speculative_and_sampled_tokens() {
+        let mut seq = test_sequence(530_000);
+        assert_eq!(seq.processed_prompt_tokens(), 0);
+        for n in [4096, 221_184, 524_288, 528_384] {
+            seq.num_cached_tokens = n;
+            assert_eq!(seq.processed_prompt_tokens(), n);
+        }
+        seq.append_token(42);
+        assert_eq!(seq.processed_prompt_tokens(), 530_000);
+        seq.append_token(24);
+        assert_eq!(seq.processed_prompt_tokens(), 530_000);
     }
 
     #[test]

@@ -111,7 +111,7 @@ mod tests {
 
     #[test]
     fn split_backbone_requires_every_shard_and_matching_engram() -> Result<()> {
-        let dir = std::env::temp_dir().join(uuid());
+        let dir = std::env::temp_dir().canonicalize()?.join(uuid());
         fs::create_dir(&dir)?;
         let shard = |n| {
             dir.join(format!(

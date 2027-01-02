@@ -1582,6 +1582,34 @@ mod tests {
     }
 
     #[test]
+    fn steering_reuses_only_complete_prompt_pages() -> Result<()> {
+        for (prefilled, generated, expected) in [(6, 0, 4), (8, 0, 8), (8, 5, 8)] {
+            let mut pool = pool(6);
+            let mut seq = Sequence::new(vec![1; 11], 4, Default::default(), &None, -1);
+            pool.allocate(&mut seq)?;
+            seq.num_cached_tokens = prefilled;
+            for _ in 0..generated {
+                seq.append_token(2);
+                pool.ensure_allocate(&mut seq)?;
+            }
+            pool.cache_computed_prefix(&seq, seq.processed_prompt_tokens());
+            pool.deallocate(&seq);
+            assert_eq!(pool.prefix_cache_blocks() * 4, expected);
+            // Even if the next instruction happens to match a discarded token,
+            // that generation must never become part of the cached prompt.
+            let mut steered =
+                Sequence::new(seq.token_ids.clone(), 4, Default::default(), &None, -1);
+            steered.append_token(3);
+            pool.allocate(&mut steered)?;
+            assert_eq!(steered.prefix_hit_tokens, expected);
+            pool.deallocate(&steered);
+            pool.clear_prefix_cache();
+            assert_eq!(pool.get_num_free_blocks(), 6);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn never_cache_an_uncomputed_final_token() -> Result<()> {
         let mut pool = pool(2);
         let mut seq = Sequence::new(vec![1; 7], 4, Default::default(), &None, -1);
