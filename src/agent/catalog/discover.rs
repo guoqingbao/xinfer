@@ -1055,7 +1055,7 @@ mod tests {
 
     #[test]
     fn qwen4_shared_ple_and_numbered_shard_precedence() -> Result<()> {
-        let root = std::env::temp_dir().join(uuid());
+        let root = std::env::temp_dir().canonicalize()?.join(uuid());
         let tables = root.join("ngram");
         fs::create_dir_all(&tables)?;
         let first = root.join("Qwen4-35B-A3B-Q4_K-00001-of-00002.gguf");
