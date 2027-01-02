@@ -643,6 +643,39 @@ mod tests {
 
     #[cfg(feature = "metal")]
     #[test]
+    fn metal_dspark_samples_all_six_target_rows_in_order() -> Result<()> {
+        use crate::speculative::verify::verify_sampled_block;
+        use crate::utils::logits_processor::{LogitsProcessor, Sampling};
+
+        let dev = Device::new_metal(0)?;
+        let strategy = Sampling::All { temperature: 1. };
+        let batched = LogitsProcessor::from_sampling(42, strategy.clone());
+        let serial = LogitsProcessor::from_sampling(42, strategy.clone());
+        let logits = Tensor::zeros((6, V), candle_core::DType::F32, &dev)?;
+        let ids = sample_target(None, &logits, 6, |rows| {
+            batched.sample_with_strategy(rows, &strategy)
+        })?;
+        for (row, &id) in ids.iter().enumerate() {
+            assert_eq!(
+                serial.sample_with_strategy(&logits.narrow(0, row, 1)?, &strategy)?,
+                [id]
+            );
+        }
+        assert!(ids.iter().any(|&id| id >= 256));
+        let mut draft = ids[..5].to_vec();
+        assert_eq!(
+            verify_sampled_block(&ids, &draft)?.continuation_token,
+            ids[5]
+        );
+        draft[2] = (draft[2] + 1) % V as u32;
+        let result = verify_sampled_block(&ids, &draft)?;
+        assert_eq!(result.accepted_tokens, ids[..2]);
+        assert_eq!(result.continuation_token, ids[2]);
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
     fn metal_dspark_keeps_matching_prefix_and_target_continuation() -> Result<()> {
         let mut scores = vec![0f32; 6 * V];
         for (row, id) in [11, 12, V - 1, 14, 15, 16].into_iter().enumerate() {

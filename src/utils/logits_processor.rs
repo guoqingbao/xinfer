@@ -4,7 +4,7 @@ use attention_rs::sort::ArgSortOp; //Use our custom sort kernel, fix kernel cras
 use candle_core::D;
 use candle_core::{DType, Error, Result, Tensor};
 use parking_lot::Mutex;
-use rand::{distr::Distribution, SeedableRng};
+use rand::{distr::Distribution, RngCore, SeedableRng};
 use rayon::iter::IntoParallelIterator;
 use rayon::iter::ParallelIterator;
 #[cfg(feature = "metal")]
@@ -295,8 +295,24 @@ impl LogitsProcessor {
         Ok(tokens)
     }
 
-    /// Keep one GPU selection for the entire batch even when k, p and
-    /// temperature vary. RNG draws stay in request order and skip greedy rows.
+    #[cfg(feature = "metal")]
+    fn sample_metal_full(
+        &self,
+        logits: &Tensor,
+        temperatures: impl Iterator<Item = f32>,
+    ) -> Result<Vec<u32>> {
+        let draws: Vec<_> = {
+            let mut rng = self.rng.lock();
+            temperatures
+                .enumerate()
+                .map(|(row, t)| (row, t, rng.next_u64()))
+                .collect()
+        };
+        attention_rs::sampler::sample_full_metal(logits, &draws)
+    }
+
+    /// Group rows by selection method even when k, p and temperature vary.
+    /// RNG draws stay in request order and skip greedy rows.
     #[cfg(feature = "metal")]
     pub(crate) fn sample_metal_batch(
         &self,
@@ -310,12 +326,21 @@ impl LogitsProcessor {
         if strategies.iter().all(|s| s == &strategies[0]) {
             return self.sample_with_strategy(logits, &strategies[0]);
         }
+        if strategies.iter().all(|s| matches!(s, Sampling::All { .. })) {
+            return self.sample_metal_full(
+                logits,
+                strategies.iter().filter_map(|s| match s {
+                    Sampling::All { temperature } => Some(*temperature),
+                    _ => None,
+                }),
+            );
+        }
         let dev = logits.device();
         let mut inv_temp = Vec::with_capacity(batch);
         let mut widths = Vec::with_capacity(batch);
         let mut top_p = Vec::with_capacity(batch);
         let mut limited = Vec::new();
-        let mut full = Vec::new();
+        let mut nucleus = Vec::new();
         for (row, strategy) in strategies.iter().enumerate() {
             let (temperature, k, p) = match *strategy {
                 Sampling::ArgMax => (1., Some(1), None),
@@ -332,8 +357,8 @@ impl LogitsProcessor {
             top_p.push(p);
             if k.is_some() {
                 limited.push(row as u32);
-            } else {
-                full.push(row as u32);
+            } else if p.is_some() {
+                nucleus.push(row as u32);
             }
         }
         let scaled = logits
@@ -369,15 +394,15 @@ impl LogitsProcessor {
         let mut tokens = vec![0; batch];
         let mut probabilities = vec![Vec::new(); batch];
         let mut token_ids = vec![Vec::new(); batch];
-        if !full.is_empty() {
+        if !nucleus.is_empty() {
             let mut prs =
-                candle_nn::ops::softmax_last_dim(&select_rows(&full)?)?.to_vec2::<f32>()?;
+                candle_nn::ops::softmax_last_dim(&select_rows(&nucleus)?)?.to_vec2::<f32>()?;
             prs.par_iter_mut().enumerate().for_each(|(i, row)| {
-                if let Some(p) = top_p[full[i] as usize] {
+                if let Some(p) = top_p[nucleus[i] as usize] {
                     Self::retain_nucleus(row, p);
                 }
             });
-            for (&row, row_probs) in full.iter().zip(prs) {
+            for (&row, row_probs) in nucleus.iter().zip(prs) {
                 probabilities[row as usize] = row_probs;
             }
         }
@@ -394,7 +419,14 @@ impl LogitsProcessor {
                 token_ids[i] = ids;
             }
         }
+        // Assign each unrestricted row its key in request order, interleaved
+        // with filtered draws. Gather only the winning IDs from the GPU.
+        let mut draws = Vec::new();
         for i in 0..batch {
+            if let Sampling::All { temperature } = strategies[i] {
+                draws.push((i, temperature, self.rng.lock().next_u64()));
+                continue;
+            }
             tokens[i] = if strategies[i] == Sampling::ArgMax {
                 token_ids[i][0]
             } else {
@@ -405,6 +437,12 @@ impl LogitsProcessor {
                     token_ids[i][index as usize]
                 }
             };
+        }
+        if !draws.is_empty() {
+            let ids = attention_rs::sampler::sample_full_metal(logits, &draws)?;
+            for ((row, _, _), id) in draws.into_iter().zip(ids) {
+                tokens[row] = id;
+            }
         }
         Ok(tokens)
     }
@@ -429,6 +467,12 @@ impl LogitsProcessor {
         #[cfg(feature = "metal")]
         if logits.device().is_metal() {
             match sampling {
+                Sampling::All { temperature } => {
+                    return self.sample_metal_full(
+                        logits,
+                        std::iter::repeat_n(*temperature, logits.dim(0)?),
+                    );
+                }
                 Sampling::TopK { k, temperature } => {
                     return self.sample_metal_topk(logits, *k, *temperature, None);
                 }
@@ -441,7 +485,6 @@ impl LogitsProcessor {
 
         #[cfg(feature = "cuda")]
         if logits.device().is_cuda() {
-            use rand::RngCore;
             let seed = || self.rng.lock().next_u64();
             let (k, p, temperature) = match *sampling {
                 Sampling::ArgMax => return self.sample_argmax(&logits.to_dtype(DType::F32)?),
@@ -590,10 +633,12 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "cuda")]
     #[test]
-    fn full_cuda_sampling_uses_the_entire_vocabulary_and_respects_filters() -> Result<()> {
+    fn full_gpu_sampling_uses_the_entire_vocabulary_and_respects_filters() -> Result<()> {
+        #[cfg(feature = "cuda")]
         let dev = Device::new_cuda(0)?;
+        #[cfg(feature = "metal")]
+        let dev = Device::new_metal(0)?;
         let logits = Tensor::zeros((128, 1024), DType::F32, &dev)?;
         let strategy = LogitsProcessor::get_strategy(Some(1.), None, Some(1.));
         let sampler = LogitsProcessor::from_sampling(42, strategy.clone());
@@ -733,6 +778,7 @@ mod tests {
     fn mixed_sampling_matches_individual_rows_with_seeded_draws() -> Result<()> {
         let dev = Device::new_metal(0)?;
         let mut strategies = strategies();
+        strategies.insert(1, Sampling::All { temperature: 0.7 });
         strategies.push(Sampling::TopP {
             p: 0.75,
             temperature: 0.8,
@@ -755,6 +801,78 @@ mod tests {
                 expected.extend(serial.sample_with_strategy(&logits.narrow(0, row, 1)?, s)?);
             }
             assert_eq!(mixed.sample_metal_batch(&logits, &strategies)?, expected);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_full_sampling_batches_different_temperatures_in_order() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let logits = Tensor::randn(0f32, 2., (5, 8193), &dev)?;
+        let batched = LogitsProcessor::from_sampling(42, Sampling::ArgMax);
+        let serial = LogitsProcessor::from_sampling(42, Sampling::ArgMax);
+        let strategies = [0.1, 1., 0.7, 2., 0.5].map(|temperature| Sampling::All { temperature });
+        let ids = batched.sample_metal_batch(&logits, &strategies)?;
+        for (row, strategy) in strategies.iter().enumerate() {
+            let expected = serial.sample_with_strategy(&logits.narrow(0, row, 1)?, strategy)?;
+            assert_eq!(expected, [ids[row]]);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "compare full-vocabulary Metal sampling with the previous host draw"]
+    fn benchmark_full_metal_sampling() -> Result<()> {
+        let dev = Device::new_metal(0)?;
+        let temperature = 0.8f32;
+        let sampler = LogitsProcessor::new(42, Some(temperature), None, Some(1.));
+        for (batch, vocab) in [
+            (1, 129280),
+            (6, 129280),
+            (1, 131072),
+            (1, 151936),
+            (8, 151936),
+            (32, 151936),
+            (1, 248320),
+        ] {
+            let logits = Tensor::randn(0f32, 3., (batch, vocab), &dev)?;
+            let mut host = Vec::new();
+            let mut metal = Vec::new();
+            for i in 0..110 {
+                // Alternate order and discard the first ten pairs.
+                for gpu in [i % 2 == 0, i % 2 != 0] {
+                    let start = std::time::Instant::now();
+                    let ids = if gpu {
+                        sampler.sample(&logits, &None)?
+                    } else {
+                        let scaled = (&logits / temperature as f64)?;
+                        candle_nn::ops::softmax_last_dim(&scaled)?
+                            .to_vec2::<f32>()?
+                            .iter()
+                            .map(|p| sampler.sample_multinomial(p))
+                            .collect::<Result<Vec<_>>>()?
+                    };
+                    let elapsed = start.elapsed();
+                    assert_eq!(ids.len(), batch);
+                    if i >= 10 {
+                        if gpu {
+                            metal.push(elapsed);
+                        } else {
+                            host.push(elapsed);
+                        }
+                    }
+                }
+            }
+            host.sort();
+            metal.sort();
+            eprintln!(
+                "batch={batch} vocab={vocab} host={:?} metal={:?} speedup={:.2}x",
+                host[50],
+                metal[50],
+                host[50].as_secs_f64() / metal[50].as_secs_f64()
+            );
         }
         Ok(())
     }
